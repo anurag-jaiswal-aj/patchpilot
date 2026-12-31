@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import difflib
 import math
-import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -27,10 +26,10 @@ from agent.schemas import (
     VerificationResult,
 )
 from config import Settings
+from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
+from retrieval.schemas import RetrievalDiagnostics
 from sandbox.base import SandboxPathError, SandboxProvider
 from sandbox.docker_impl import validate_relative_path
-
-_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 
 _TRIAGE_SYSTEM = (
     "You are PatchPilot's CI failure triage parser. Extract the exact failing pytest node ID, "
@@ -72,6 +71,7 @@ class GraphState(TypedDict, total=False):
     deadline: float
     triage: TriageResult | None
     retrieved_files: list[RetrievedFile]
+    retrieval_diagnostics: RetrievalDiagnostics | None
     reproduction: ReproductionResult | None
     current_patch: PatchProposal | None
     current_diff: str
@@ -119,38 +119,6 @@ def build_unified_diff(
         diff = difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{path}", tofile=f"b/{path}")
         chunks.extend(diff)
     return "".join(chunks)
-
-
-def _retrieve_files(
-    workspace_files: Mapping[str, str],
-    raw_trace: str,
-    triage: TriageResult,
-    *,
-    top_k: int = 5,
-) -> list[RetrievedFile]:
-    query_tokens = {tok.lower() for tok in _TOKEN_RE.findall(raw_trace + " " + triage.summary)}
-    suspected = {p.replace("\\", "/").lstrip("./").lower() for p in triage.suspected_files}
-    test_module_hint = triage.failing_test_id.split("::")[0].replace("\\", "/").lower()
-
-    scored: list[RetrievedFile] = []
-    for path, content in sorted(workspace_files.items()):
-        lower_path = path.lower()
-        path_tokens = {tok.lower() for tok in _TOKEN_RE.findall(path)}
-        content_tokens = {tok.lower() for tok in _TOKEN_RE.findall(content)}
-        score = float(len(query_tokens & content_tokens))
-        score += 3.0 * float(len(query_tokens & path_tokens))
-        if lower_path in suspected:
-            score += 20.0
-        if any(s and lower_path.endswith(s) for s in suspected):
-            score += 10.0
-        if lower_path == test_module_hint:
-            score += 8.0
-        if not is_test_path(path) and path.endswith(".py"):
-            score += 1.0
-        scored.append(RetrievedFile(path=path, content=content, score=score))
-
-    scored.sort(key=lambda item: (-item.score, item.path))
-    return scored[:top_k]
 
 
 def _signature_matches(
@@ -206,7 +174,10 @@ def _format_patch_prompt(
     sections.extend(["", "## Relevant Files"])
     for item in retrieved:
         label = " (test file — read-only, DO NOT edit)" if is_test_path(item.path) else ""
-        sections.append(f"### {item.path}{label}\n```python\n{item.content}\n```")
+        symbols = (
+            f" [matched: {', '.join(item.matched_symbols)}]" if item.matched_symbols else ""
+        )
+        sections.append(f"### {item.path}{label}{symbols}\n```python\n{item.content}\n```")
 
     if history:
         sections.extend(["", "## Previous Failed Patch Attempts"])
@@ -228,10 +199,12 @@ def build_graph(
     *,
     router: StructuredLLMClient,
     sandbox: SandboxProvider,
+    retriever: CodeRetriever | None = None,
     budget: BudgetConfig | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> Any:
     cfg = budget or BudgetConfig()
+    active_retriever: CodeRetriever = retriever or HybridCodeRetriever()
 
     def _check_entry_budget(
         state: GraphState, *, min_steps_remaining: int = 1
@@ -296,8 +269,25 @@ def build_graph(
                 "status": RunStatus.REPRODUCTION_FAILED,
                 "abort_reason": "Missing triage result before retrieve",
             }
-        retrieved = _retrieve_files(state["workspace_files"], state["report"].raw_trace, triage)
-        return {"steps": steps, "retrieved_files": retrieved}
+        try:
+            retrieved, diagnostics = active_retriever.retrieve(
+                state["report"].fixture_id,
+                state["workspace_files"],
+                state["report"].raw_trace,
+                triage,
+                deadline=state["deadline"],
+            )
+        except BudgetExceededError as exc:
+            return {
+                "steps": steps,
+                "status": RunStatus.BUDGET_EXCEEDED,
+                "abort_reason": str(exc),
+            }
+        return {
+            "steps": steps,
+            "retrieved_files": retrieved,
+            "retrieval_diagnostics": diagnostics,
+        }
 
     def reproduce_node(state: GraphState) -> dict[str, Any]:
         budget_error = _check_entry_budget(state)
@@ -643,13 +633,20 @@ def run_remediation(
     workspace_files: Mapping[str, str],
     router: StructuredLLMClient,
     sandbox: SandboxProvider,
+    retriever: CodeRetriever | None = None,
     budget: BudgetConfig | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> AgentRunResult:
     cfg = budget or BudgetConfig()
     started_at = clock()
     deadline = started_at + cfg.max_wall_clock_seconds
-    compiled = build_graph(router=router, sandbox=sandbox, budget=cfg, clock=clock)
+    compiled = build_graph(
+        router=router,
+        sandbox=sandbox,
+        retriever=retriever,
+        budget=cfg,
+        clock=clock,
+    )
 
     initial_state: GraphState = {
         "report": report,
@@ -661,6 +658,7 @@ def run_remediation(
         "deadline": deadline,
         "triage": None,
         "retrieved_files": [],
+        "retrieval_diagnostics": None,
         "reproduction": None,
         "current_patch": None,
         "current_diff": "",
@@ -688,5 +686,6 @@ def run_remediation(
         verification=final_state.get("verification"),
         history=list(final_state.get("history", [])),
         usage=list(final_state.get("usage", [])),
+        retrieval_diagnostics=final_state.get("retrieval_diagnostics"),
         abort_reason=abort_reason,
     )

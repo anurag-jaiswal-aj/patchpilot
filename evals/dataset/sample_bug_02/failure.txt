@@ -1,0 +1,15 @@
+..F                                                                      [100%]
+=================================== FAILURES ===================================
+____________________ test_gold_customer_at_exact_threshold _____________________
+
+    def test_gold_customer_at_exact_threshold() -> None:
+        profile = CustomerProfile(customer_id="c-edge", annual_spend_cents=100_000, loyalty_points=250)
+        receipt = create_order_receipt([OrderLine(sku="lamp", unit_price_cents=6000, quantity=1)], profile)
+>       assert receipt.total_cents == 5832
+E       assert 6480 == 5832
+E        +  where 6480 = OrderReceipt(raw_subtotal_cents=6000, rebate_cents=0, net_subtotal_cents=6000, tax_cents=480, shipping_cents=0, total_cents=6480).total_cents
+
+tests/test_orders.py:20: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_orders.py::test_gold_customer_at_exact_threshold - assert 6...
+1 failed, 2 passed in 0.01s

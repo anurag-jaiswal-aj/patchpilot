@@ -10,6 +10,9 @@ from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMRouter
 from agent.schemas import FailureReport, RunStatus
 from config import Settings
+from retrieval.embeddings import GeminiEmbeddingProvider
+from retrieval.hybrid import HybridCodeRetriever
+from retrieval.store import PgVectorRetrievalStore
 from sandbox.base import SandboxConfig
 from sandbox.docker_impl import DockerSandboxProvider
 
@@ -83,8 +86,32 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override AGENT_MAX_WALL_CLOCK_SECONDS.",
     )
+    parser.add_argument(
+        "--hybrid",
+        action="store_true",
+        help="Enable pgvector + FTS hybrid retrieval with RRF fusion (degrades to BM25 on error).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit full AgentRunResult as JSON.")
     return parser.parse_args(argv)
+
+
+def _build_retriever(settings: Settings, *, hybrid: bool) -> HybridCodeRetriever:
+    store: PgVectorRetrievalStore | None = None
+    embedder: GeminiEmbeddingProvider | None = None
+    if hybrid and settings.database_url and settings.gemini_api_key:
+        store = PgVectorRetrievalStore(
+            settings.database_url.get_secret_value(),
+            embedding_dim=settings.embedding_dimensions,
+        )
+        embedder = GeminiEmbeddingProvider(settings=settings)
+    return HybridCodeRetriever(
+        store=store,
+        embedding_provider=embedder,
+        top_k_chunks=settings.retrieval_top_k_chunks,
+        top_k_files=settings.retrieval_top_k_files,
+        rrf_k=settings.retrieval_rrf_k,
+        max_total_chars=settings.retrieval_max_total_chars,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -119,11 +146,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report, workspace_files = load_fixture(args.fixture)
     router = LLMRouter(settings=settings)
+    retriever = _build_retriever(settings, hybrid=bool(args.hybrid))
     result = run_remediation(
         report=report,
         workspace_files=workspace_files,
         router=router,
         sandbox=sandbox,
+        retriever=retriever,
         budget=budget,
     )
 
@@ -137,6 +166,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Elapsed:  {result.elapsed_seconds:.2f}s")
         if result.abort_reason:
             print(f"Reason:   {result.abort_reason}")
+        if result.retrieval_diagnostics:
+            diag = result.retrieval_diagnostics
+            extra = f", degraded={diag.degraded_reason}" if diag.degraded_reason else ""
+            print(
+                f"Retrieval: {diag.mode} (indexed={diag.indexed_chunks}, "
+                f"skipped={diag.skipped_unchanged}, pruned={diag.pruned_chunks}{extra})"
+            )
         if result.usage:
             print("LLM Calls:")
             for item in result.usage:

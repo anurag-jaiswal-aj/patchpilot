@@ -4,6 +4,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from retrieval.schemas import RetrievalDiagnostics
+
 
 class ModelTask(StrEnum):
     TRIAGE = "triage"
@@ -51,6 +53,7 @@ class RetrievedFile(BaseModel):
     path: str
     content: str
     score: float
+    matched_symbols: list[str] = Field(default_factory=list)
 
 
 class ReproductionResult(BaseModel):
@@ -132,4 +135,5 @@ class AgentRunResult(BaseModel):
     verification: VerificationResult | None = None
     history: list[PatchAttemptRecord] = Field(default_factory=list)
     usage: list[LLMUsageRecord] = Field(default_factory=list)
+    retrieval_diagnostics: RetrievalDiagnostics | None = None
     abort_reason: str | None = None

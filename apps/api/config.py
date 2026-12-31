@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+AllowedEmbeddingDim = Literal[768, 1536, 3072]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"
@@ -40,3 +43,15 @@ class Settings(BaseSettings):
     sandbox_nano_cpus: int = Field(default=500_000_000, gt=0)
     sandbox_pids_limit: int = Field(default=64, gt=0)
     sandbox_timeout_seconds: int = Field(default=60, ge=1, le=60)
+
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dimensions: AllowedEmbeddingDim = 768
+    embedding_batch_size: int = Field(default=32, ge=1, le=100)
+    embedding_rpm: float = Field(default=20.0, gt=0)
+
+    retrieval_top_k_chunks: int = Field(default=12, ge=1, le=100)
+    retrieval_top_k_files: int = Field(default=5, ge=1, le=20)
+    retrieval_rrf_k: int = Field(default=60, ge=1)
+    retrieval_max_total_chars: int = Field(default=24_000, ge=500)
+
+    database_url: SecretStr | None = None

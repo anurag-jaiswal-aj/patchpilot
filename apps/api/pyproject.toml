@@ -8,6 +8,8 @@ dependencies = [
     "google-genai>=3.8.0",
     "langgraph>=0.4.0",
     "openai>=1.50.0",
+    "pgvector>=0.3.0",
+    "psycopg[binary]>=3.2.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",
     "requests>=2.32.0",
@@ -27,6 +29,9 @@ package = false
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "pgvector: integration tests requiring a running local pgvector postgres container",
+]
 
 [tool.mypy]
 python_version = "3.13"

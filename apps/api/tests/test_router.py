@@ -307,6 +307,8 @@ def test_rate_limit_error_helpers() -> None:
     for code in (500, 502, 503, 504):
         assert is_transient_error(FakeRateLimitError(code)) is True
     assert is_transient_error(TimeoutError("timed out")) is True
+    genai_timeout = type("APITimeoutError", (Exception,), {})("Request timed out.")
+    assert is_transient_error(genai_timeout) is True
     assert extract_retry_after(FakeRateLimitError(429, retry_after="invalid")) is None
 
 
