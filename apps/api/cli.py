@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from agent.graph import BudgetConfig, run_remediation
+from agent.router import LLMRouter
+from agent.schemas import FailureReport, RunStatus
+from config import Settings
+from sandbox.base import SandboxConfig
+from sandbox.docker_impl import DockerSandboxProvider
+
+_IGNORED_DIRS = {"__pycache__", ".pytest_cache", ".git", ".mypy_cache", ".ruff_cache", ".venv"}
+_FIXTURE_META_FILES = {"failure.txt", "metadata.json"}
+
+
+def load_fixture(fixture_dir: Path) -> tuple[FailureReport, dict[str, str]]:
+    resolved = fixture_dir.resolve()
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"Fixture directory does not exist: {resolved}")
+
+    failure_path = resolved / "failure.txt"
+    if not failure_path.is_file():
+        raise FileNotFoundError(f"Missing failure.txt in fixture: {resolved}")
+
+    metadata: dict[str, object] = {}
+    metadata_path = resolved / "metadata.json"
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+
+    raw_cmd = metadata.get("test_command")
+    test_command = (
+        [str(part) for part in raw_cmd]
+        if isinstance(raw_cmd, list) and raw_cmd
+        else ["pytest", "-q"]
+    )
+    failing_test = metadata.get("failing_test")
+    expected_exc = metadata.get("expected_exception")
+
+    report = FailureReport(
+        fixture_id=str(metadata.get("fixture_id") or resolved.name),
+        raw_trace=failure_path.read_text(encoding="utf-8"),
+        test_command=test_command,
+        failing_test_hint=str(failing_test) if failing_test else None,
+        expected_exception_hint=str(expected_exc) if expected_exc else None,
+    )
+
+    workspace_files: dict[str, str] = {}
+    for file_path in sorted(resolved.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = file_path.relative_to(resolved)
+        if any(part in _IGNORED_DIRS for part in rel.parts):
+            continue
+        if rel.as_posix() in _FIXTURE_META_FILES or file_path.name == ".env":
+            continue
+        workspace_files[rel.as_posix()] = file_path.read_text(encoding="utf-8")
+
+    return report, workspace_files
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="patchpilot",
+        description="Run PatchPilot Milestone 1 local remediation loop inside Docker.",
+    )
+    parser.add_argument(
+        "--fixture",
+        type=Path,
+        required=True,
+        help="Path to a bug fixture directory containing failure.txt and test files.",
+    )
+    parser.add_argument("--max-steps", type=int, default=None, help="Override AGENT_MAX_STEPS.")
+    parser.add_argument(
+        "--max-retries", type=int, default=None, help="Override AGENT_MAX_PATCH_RETRIES."
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=None,
+        help="Override AGENT_MAX_WALL_CLOCK_SECONDS.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit full AgentRunResult as JSON.")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    settings = Settings()
+    budget = BudgetConfig(
+        max_steps=args.max_steps if args.max_steps is not None else settings.agent_max_steps,
+        max_patch_retries=(
+            args.max_retries
+            if args.max_retries is not None
+            else settings.agent_max_patch_retries
+        ),
+        max_wall_clock_seconds=(
+            args.max_seconds
+            if args.max_seconds is not None
+            else settings.agent_max_wall_clock_seconds
+        ),
+        sandbox_timeout_seconds=settings.sandbox_timeout_seconds,
+    )
+    sandbox = DockerSandboxProvider(
+        SandboxConfig(
+            image=settings.sandbox_image,
+            mem_limit=settings.sandbox_mem_limit,
+            nano_cpus=settings.sandbox_nano_cpus,
+            pids_limit=settings.sandbox_pids_limit,
+            timeout_seconds=settings.sandbox_timeout_seconds,
+        )
+    )
+    if not sandbox.is_available():
+        print("Error: Docker daemon is not reachable.", file=sys.stderr)
+        return 2
+
+    report, workspace_files = load_fixture(args.fixture)
+    router = LLMRouter(settings=settings)
+    result = run_remediation(
+        report=report,
+        workspace_files=workspace_files,
+        router=router,
+        sandbox=sandbox,
+        budget=budget,
+    )
+
+    if args.json:
+        print(result.model_dump_json(indent=2))
+    else:
+        print(f"Fixture:  {result.fixture_id}")
+        print(f"Status:   {result.status.value}")
+        print(f"Steps:    {result.steps}/{budget.max_steps}")
+        print(f"Retries:  {result.patch_attempts}/{budget.max_patch_retries}")
+        print(f"Elapsed:  {result.elapsed_seconds:.2f}s")
+        if result.abort_reason:
+            print(f"Reason:   {result.abort_reason}")
+        if result.usage:
+            print("LLM Calls:")
+            for item in result.usage:
+                print(
+                    f"  - {item.task.value}: {item.provider}/{item.model} "
+                    f"(attempts={item.attempts}, in={item.input_tokens}, out={item.output_tokens})"
+                )
+        if result.final_diff:
+            print("\nUnified Diff:")
+            print(result.final_diff.rstrip())
+        if result.verification:
+            print("\nVerification Output:")
+            print(result.verification.stdout.strip() or "(no stdout)")
+
+    return 0 if result.status == RunStatus.VERIFIED else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

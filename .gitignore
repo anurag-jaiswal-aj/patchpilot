@@ -1,0 +1,29 @@
+# Secrets & local env
+.env
+.env.local
+.env.*.local
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Next.js (future milestones)
+node_modules/
+.next/
+out/
+
+# Generated evaluation traces (keep dataset fixtures tracked)
+evals/traces/*.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

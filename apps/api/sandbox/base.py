@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class SandboxPathError(ValueError):
+    """Raised when a file path supplied to a sandbox is unsafe."""
+
+
+class SandboxConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    image: str = "patchpilot-sandbox:py313"
+    mem_limit: str = "256m"
+    nano_cpus: int = Field(default=500_000_000, gt=0)
+    pids_limit: int = Field(default=64, gt=0)
+    timeout_seconds: int = Field(default=60, ge=1, le=60)
+    workdir: str = "/workspace"
+    user: str = "1000:1000"
+    tmpfs_size: str = "32m"
+    max_output_bytes: int = Field(default=65_536, ge=1024)
+
+
+class ExecutionResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    command: list[str]
+    exit_code: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+    duration_seconds: float
+
+
+class SandboxProvider(ABC):
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return True if the sandbox backend is reachable."""
+
+    @abstractmethod
+    def run(
+        self,
+        files: Mapping[str, str],
+        command: Sequence[str],
+        *,
+        timeout_seconds: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> ExecutionResult:
+        """Execute a command over an isolated copy of `files`."""

@@ -1,0 +1,7 @@
+{
+  "fixture_id": "sample_bug_01",
+  "description": "Billing total checks pre-discount subtotal with strict > and floors after shipping instead of before.",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_billing.py::test_free_shipping_uses_discounted_subtotal_and_floors_coupon",
+  "test_command": ["pytest", "-q"]
+}

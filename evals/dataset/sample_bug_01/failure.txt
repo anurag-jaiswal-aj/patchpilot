@@ -1,0 +1,22 @@
+..F                                                                      [100%]
+=================================== FAILURES ===================================
+________ test_free_shipping_uses_discounted_subtotal_and_floors_coupon _________
+
+    def test_free_shipping_uses_discounted_subtotal_and_floors_coupon() -> None:
+>       assert (
+            calculate_order_total_cents(
+                subtotal_cents=6000,
+                discount_pct=20,
+                coupon_cents=0,
+                free_shipping_min_cents=5000,
+                shipping_cents=799,
+            )
+            == 5599
+        )
+E       assert 4800 == 5599
+E        +  where 4800 = calculate_order_total_cents(subtotal_cents=6000, discount_pct=20, coupon_cents=0, free_shipping_min_cents=5000, shipping_cents=799)
+
+tests/test_billing.py:27: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_billing.py::test_free_shipping_uses_discounted_subtotal_and_floors_coupon
+1 failed, 2 passed in 0.01s
