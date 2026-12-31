@@ -10,6 +10,7 @@ from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from agent.risk_gate import assess_patch_risk
 from agent.router import BudgetExceededError, RouterError, StructuredLLMClient
 from agent.schemas import (
     AgentRunResult,
@@ -21,6 +22,8 @@ from agent.schemas import (
     PatchProposal,
     ReproductionResult,
     RetrievedFile,
+    RiskAssessment,
+    RiskLevel,
     RunStatus,
     TriageResult,
     VerificationResult,
@@ -30,6 +33,8 @@ from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
 from retrieval.schemas import RetrievalDiagnostics
 from sandbox.base import SandboxPathError, SandboxProvider
 from sandbox.docker_impl import validate_relative_path
+
+EventCallback = Callable[[str, dict[str, Any]], None]
 
 _TRIAGE_SYSTEM = (
     "You are PatchPilot's CI failure triage parser. Extract the exact failing pytest node ID, "
@@ -42,6 +47,9 @@ _PATCH_SYSTEM = (
     "source files only. Never modify, skip, or delete test files. Return complete updated "
     "contents for each edited source file."
 )
+
+# patch + verify + risk_gate must all fit within remaining step budget.
+_MIN_STEPS_FOR_PATCH_CYCLE = 3
 
 
 @dataclass(frozen=True)
@@ -75,7 +83,9 @@ class GraphState(TypedDict, total=False):
     reproduction: ReproductionResult | None
     current_patch: PatchProposal | None
     current_diff: str
+    patched_files: dict[str, str]
     verification: VerificationResult | None
+    risk_assessment: RiskAssessment | None
     history: list[PatchAttemptRecord]
     usage: list[LLMUsageRecord]
     abort_reason: str | None
@@ -202,9 +212,14 @@ def build_graph(
     retriever: CodeRetriever | None = None,
     budget: BudgetConfig | None = None,
     clock: Callable[[], float] = time.monotonic,
+    on_event: EventCallback | None = None,
 ) -> Any:
     cfg = budget or BudgetConfig()
     active_retriever: CodeRetriever = retriever or HybridCodeRetriever()
+
+    def _emit(event_type: str, payload: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(event_type, payload)
 
     def _check_entry_budget(
         state: GraphState, *, min_steps_remaining: int = 1
@@ -226,12 +241,10 @@ def build_graph(
             return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
 
         steps = state.get("steps", 0) + 1
+        _emit("node.started", {"node": "ingest", "step": steps})
         report = state["report"]
         usage = list(state.get("usage", []))
-        prompt = (
-            f"Fixture ID: {report.fixture_id}\n"
-            f"Failure traceback:\n{report.raw_trace}"
-        )
+        prompt = f"Fixture ID: {report.fixture_id}\nFailure traceback:\n{report.raw_trace}"
         try:
             response = router.generate_structured(
                 ModelTask.TRIAGE,
@@ -241,12 +254,14 @@ def build_graph(
                 deadline=state["deadline"],
             )
         except BudgetExceededError as exc:
+            _emit("node.completed", {"node": "ingest", "step": steps, "ok": False})
             return {
                 "steps": steps,
                 "status": RunStatus.BUDGET_EXCEEDED,
                 "abort_reason": str(exc),
             }
         except RouterError as exc:
+            _emit("node.completed", {"node": "ingest", "step": steps, "ok": False})
             return {
                 "steps": steps,
                 "status": RunStatus.REPRODUCTION_FAILED,
@@ -254,6 +269,16 @@ def build_graph(
             }
 
         usage.append(response.usage)
+        _emit(
+            "node.completed",
+            {
+                "node": "ingest",
+                "step": steps,
+                "ok": True,
+                "exception_type": response.parsed.exception_type,
+                "failing_test_id": response.parsed.failing_test_id,
+            },
+        )
         return {"steps": steps, "triage": response.parsed, "usage": usage}
 
     def retrieve_node(state: GraphState) -> dict[str, Any]:
@@ -262,6 +287,7 @@ def build_graph(
             return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
 
         steps = state.get("steps", 0) + 1
+        _emit("node.started", {"node": "retrieve", "step": steps})
         triage = state["triage"]
         if triage is None:
             return {
@@ -278,11 +304,24 @@ def build_graph(
                 deadline=state["deadline"],
             )
         except BudgetExceededError as exc:
+            _emit("node.completed", {"node": "retrieve", "step": steps, "ok": False})
             return {
                 "steps": steps,
                 "status": RunStatus.BUDGET_EXCEEDED,
                 "abort_reason": str(exc),
             }
+        _emit(
+            "node.completed",
+            {
+                "node": "retrieve",
+                "step": steps,
+                "ok": True,
+                "mode": diagnostics.mode,
+                "files": [item.path for item in retrieved],
+                "indexed_chunks": diagnostics.indexed_chunks,
+                "skipped_unchanged": diagnostics.skipped_unchanged,
+            },
+        )
         return {
             "steps": steps,
             "retrieved_files": retrieved,
@@ -295,6 +334,7 @@ def build_graph(
             return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
 
         steps = state.get("steps", 0) + 1
+        _emit("node.started", {"node": "reproduce", "step": steps})
         triage = state["triage"]
         if triage is None:
             return {
@@ -333,6 +373,10 @@ def build_graph(
                 timed_out=True,
                 reason="Reproduction timed out inside sandbox",
             )
+            _emit(
+                "node.completed",
+                {"node": "reproduce", "step": steps, "reproduced": False, "timed_out": True},
+            )
             return {
                 "steps": steps,
                 "reproduction": repro,
@@ -350,6 +394,10 @@ def build_graph(
                 stderr=result.stderr,
                 timed_out=False,
                 reason="Test suite passed inside sandbox; failure could not be reproduced",
+            )
+            _emit(
+                "node.completed",
+                {"node": "reproduce", "step": steps, "reproduced": False, "exit_code": 0},
             )
             return {
                 "steps": steps,
@@ -371,6 +419,15 @@ def build_graph(
                     f"Sandbox failed with a different error; expected {expected_exception!r}"
                 ),
             )
+            _emit(
+                "node.completed",
+                {
+                    "node": "reproduce",
+                    "step": steps,
+                    "reproduced": False,
+                    "exit_code": result.exit_code,
+                },
+            )
             return {
                 "steps": steps,
                 "reproduction": repro,
@@ -388,6 +445,15 @@ def build_graph(
             timed_out=False,
             reason="Exact failure reproduced inside isolated sandbox",
         )
+        _emit(
+            "node.completed",
+            {
+                "node": "reproduce",
+                "step": steps,
+                "reproduced": True,
+                "exit_code": result.exit_code,
+            },
+        )
         return {"steps": steps, "reproduction": repro}
 
     def patch_node(state: GraphState) -> dict[str, Any]:
@@ -398,7 +464,9 @@ def build_graph(
                 "abort_reason": "Refusing to generate patch before exact failure reproduction",
             }
 
-        budget_error = _check_entry_budget(state, min_steps_remaining=2)
+        budget_error = _check_entry_budget(
+            state, min_steps_remaining=_MIN_STEPS_FOR_PATCH_CYCLE
+        )
         if budget_error:
             return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
 
@@ -411,6 +479,7 @@ def build_graph(
 
         steps = state.get("steps", 0) + 1
         attempt_num = attempts + 1
+        _emit("node.started", {"node": "patch", "step": steps, "attempt": attempt_num})
         triage = state["triage"]
         if triage is None:
             return {
@@ -439,6 +508,10 @@ def build_graph(
                 deadline=state["deadline"],
             )
         except BudgetExceededError as exc:
+            _emit(
+                "node.completed",
+                {"node": "patch", "step": steps, "attempt": attempt_num, "ok": False},
+            )
             return {
                 "steps": steps,
                 "patch_attempts": attempt_num,
@@ -446,6 +519,10 @@ def build_graph(
                 "abort_reason": str(exc),
             }
         except RouterError as exc:
+            _emit(
+                "node.completed",
+                {"node": "patch", "step": steps, "attempt": attempt_num, "ok": False},
+            )
             return {
                 "steps": steps,
                 "patch_attempts": attempt_num,
@@ -470,6 +547,10 @@ def build_graph(
                     error=str(exc),
                 )
             )
+            _emit(
+                "node.completed",
+                {"node": "patch", "step": steps, "attempt": attempt_num, "ok": False},
+            )
             return {
                 "steps": steps,
                 "patch_attempts": attempt_num,
@@ -480,12 +561,24 @@ def build_graph(
             }
 
         unified_diff = build_unified_diff(state["workspace_files"], patched_files)
+        _emit(
+            "node.completed",
+            {
+                "node": "patch",
+                "step": steps,
+                "attempt": attempt_num,
+                "ok": True,
+                "files": sorted(patched_files),
+                "rationale": proposal.rationale,
+            },
+        )
         return {
             "steps": steps,
             "patch_attempts": attempt_num,
             "usage": usage,
             "current_patch": proposal,
             "current_diff": unified_diff,
+            "patched_files": patched_files,
         }
 
     def verify_node(state: GraphState) -> dict[str, Any]:
@@ -494,6 +587,7 @@ def build_graph(
             return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
 
         steps = state.get("steps", 0) + 1
+        _emit("node.started", {"node": "verify", "step": steps})
         proposal = state.get("current_patch")
         if proposal is None:
             return {
@@ -503,9 +597,7 @@ def build_graph(
             }
 
         merged_files = dict(state["workspace_files"])
-        for edit in proposal.edits:
-            normalized = validate_relative_path(edit.path).as_posix()
-            merged_files[normalized] = edit.updated_content
+        merged_files.update(state.get("patched_files", {}))
 
         try:
             timeout = _remaining_sandbox_timeout(
@@ -539,6 +631,16 @@ def build_graph(
                 timed_out=result.timed_out,
             )
         )
+        _emit(
+            "node.completed",
+            {
+                "node": "verify",
+                "step": steps,
+                "passed": passed,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+            },
+        )
         updates: dict[str, Any] = {
             "steps": steps,
             "verification": verification,
@@ -547,6 +649,39 @@ def build_graph(
         if passed:
             updates["status"] = RunStatus.VERIFIED
         return updates
+
+    def risk_gate_node(state: GraphState) -> dict[str, Any]:
+        budget_error = _check_entry_budget(state)
+        if budget_error:
+            return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
+
+        steps = state.get("steps", 0) + 1
+        _emit("node.started", {"node": "risk_gate", "step": steps})
+        patched_files = state.get("patched_files", {})
+        assessment = assess_patch_risk(state.get("current_diff", ""), list(patched_files.keys()))
+        next_status = (
+            RunStatus.AWAITING_APPROVAL
+            if assessment.level == RiskLevel.HIGH
+            else RunStatus.READY_FOR_PR
+        )
+        _emit(
+            "risk_gate.evaluated",
+            {
+                "node": "risk_gate",
+                "step": steps,
+                "level": assessment.level.value,
+                "status": next_status.value,
+                "reasons": assessment.reasons,
+                "files_touched": assessment.files_touched,
+                "lines_added": assessment.lines_added,
+                "lines_deleted": assessment.lines_deleted,
+            },
+        )
+        return {
+            "steps": steps,
+            "risk_assessment": assessment,
+            "status": next_status,
+        }
 
     def _after_ingest(state: GraphState) -> Literal["retrieve", "__end__"]:
         return "__end__" if state.get("status") != RunStatus.RUNNING else "retrieve"
@@ -562,21 +697,24 @@ def build_graph(
             return "__end__"
         if clock() >= state["deadline"]:
             return "__end__"
-        if cfg.max_steps - state.get("steps", 0) < 2:
+        if cfg.max_steps - state.get("steps", 0) < _MIN_STEPS_FOR_PATCH_CYCLE:
             return "__end__"
         return "patch"
 
     def _after_patch(state: GraphState) -> Literal["verify", "__end__"]:
         return "__end__" if state.get("status") != RunStatus.RUNNING else "verify"
 
-    def _after_verify(state: GraphState) -> Literal["patch", "__end__"]:
-        if state.get("status") != RunStatus.RUNNING:
+    def _after_verify(state: GraphState) -> Literal["risk_gate", "patch", "__end__"]:
+        status = state.get("status")
+        if status == RunStatus.VERIFIED:
+            return "risk_gate"
+        if status != RunStatus.RUNNING:
             return "__end__"
         if state.get("patch_attempts", 0) >= cfg.max_patch_retries:
             return "__end__"
         if clock() >= state["deadline"]:
             return "__end__"
-        if cfg.max_steps - state.get("steps", 0) < 2:
+        if cfg.max_steps - state.get("steps", 0) < _MIN_STEPS_FOR_PATCH_CYCLE:
             return "__end__"
         return "patch"
 
@@ -586,6 +724,7 @@ def build_graph(
     workflow.add_node("reproduce", reproduce_node)
     workflow.add_node("patch", patch_node)
     workflow.add_node("verify", verify_node)
+    workflow.add_node("risk_gate", risk_gate_node)
 
     workflow.add_edge(START, "ingest")
     workflow.add_conditional_edges("ingest", _after_ingest, {"retrieve": "retrieve", END: END})
@@ -594,7 +733,12 @@ def build_graph(
     )
     workflow.add_conditional_edges("reproduce", _after_reproduce, {"patch": "patch", END: END})
     workflow.add_conditional_edges("patch", _after_patch, {"verify": "verify", END: END})
-    workflow.add_conditional_edges("verify", _after_verify, {"patch": "patch", END: END})
+    workflow.add_conditional_edges(
+        "verify",
+        _after_verify,
+        {"risk_gate": "risk_gate", "patch": "patch", END: END},
+    )
+    workflow.add_edge("risk_gate", END)
 
     return workflow.compile()
 
@@ -619,10 +763,11 @@ def _finalize_status(final_state: Mapping[str, Any], budget: BudgetConfig, now: 
             RunStatus.BUDGET_EXCEEDED,
             f"Wall-clock budget exceeded ({budget.max_wall_clock_seconds:.0f}s)",
         )
-    if budget.max_steps - steps < 2:
+    if budget.max_steps - steps < _MIN_STEPS_FOR_PATCH_CYCLE:
         return (
             RunStatus.BUDGET_EXCEEDED,
-            f"Step budget exhausted ({steps}/{budget.max_steps} steps used; need 2 remaining)",
+            f"Step budget exhausted ({steps}/{budget.max_steps} steps used; "
+            f"need {_MIN_STEPS_FOR_PATCH_CYCLE} remaining)",
         )
     return RunStatus.BUDGET_EXCEEDED, "Graph terminated before reaching verified state"
 
@@ -636,6 +781,7 @@ def run_remediation(
     retriever: CodeRetriever | None = None,
     budget: BudgetConfig | None = None,
     clock: Callable[[], float] = time.monotonic,
+    on_event: EventCallback | None = None,
 ) -> AgentRunResult:
     cfg = budget or BudgetConfig()
     started_at = clock()
@@ -646,6 +792,7 @@ def run_remediation(
         retriever=retriever,
         budget=cfg,
         clock=clock,
+        on_event=on_event,
     )
 
     initial_state: GraphState = {
@@ -662,7 +809,9 @@ def run_remediation(
         "reproduction": None,
         "current_patch": None,
         "current_diff": "",
+        "patched_files": {},
         "verification": None,
+        "risk_assessment": None,
         "history": [],
         "usage": [],
         "abort_reason": None,
@@ -683,7 +832,9 @@ def run_remediation(
         triage=final_state.get("triage"),
         reproduction=final_state.get("reproduction"),
         final_diff=str(final_state.get("current_diff", "")),
+        patched_files=dict(final_state.get("patched_files", {})),
         verification=final_state.get("verification"),
+        risk_assessment=final_state.get("risk_assessment"),
         history=list(final_state.get("history", [])),
         usage=list(final_state.get("usage", [])),
         retrieval_diagnostics=final_state.get("retrieval_diagnostics"),

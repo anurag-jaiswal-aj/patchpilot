@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TypeVar
+
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from agent.router import LLMResponse
+from agent.schemas import (
+    FileEdit,
+    LLMUsageRecord,
+    ModelTask,
+    PatchProposal,
+    PRResult,
+    RunStatus,
+    TriageResult,
+)
+from config import Settings
+from db.runs import InMemoryRunRepository, RunRecord
+from integrations.github_pr import DryRunPRPublisher, PRPublisher
+from main import create_app
+from sandbox.base import ExecutionResult, SandboxProvider
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+
+class FakeRouter:
+    def __init__(self, *, triage: TriageResult, patch: PatchProposal) -> None:
+        self._triage = triage
+        self._patch = patch
+
+    def generate_structured(
+        self,
+        task: ModelTask,
+        *,
+        system_instruction: str,
+        prompt: str,
+        schema: type[TModel],
+        deadline: float | None = None,
+    ) -> LLMResponse[TModel]:
+        del system_instruction, prompt, deadline
+        payload: BaseModel = self._triage if task == ModelTask.TRIAGE else self._patch
+        return LLMResponse(
+            parsed=schema.model_validate(payload.model_dump()),
+            usage=LLMUsageRecord(task=task, provider="mock", model="mock-model", attempts=1),
+        )
+
+
+class FakeSandbox(SandboxProvider):
+    def __init__(self, results: list[ExecutionResult]) -> None:
+        self._results = list(results)
+
+    def is_available(self) -> bool:
+        return True
+
+    def run(
+        self,
+        files: Mapping[str, str],
+        command: Sequence[str],
+        *,
+        timeout_seconds: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> ExecutionResult:
+        del files, command, timeout_seconds, env
+        return self._results.pop(0)
+
+
+class RecordingPRPublisher(PRPublisher):
+    def __init__(self, *, pr_url: str = "https://github.com/acme/repo/pull/99") -> None:
+        self.pr_url = pr_url
+        self.calls: list[str] = []
+
+    async def open_draft_pr(
+        self,
+        run: RunRecord,
+        *,
+        patched_files: Mapping[str, str],
+        base_branch: str = "main",
+    ) -> PRResult:
+        del patched_files, base_branch
+        self.calls.append(run.id)
+        return PRResult(
+            pr_url=self.pr_url,
+            branch=f"patchpilot/{run.id[:8]}",
+            title=f"fix({run.fixture_id})",
+            body="body",
+            dry_run=False,
+        )
+
+
+def _make_fixture(tmp_path: Path, name: str, source_rel_path: str) -> Path:
+    fixture_dir = tmp_path / name
+    src_file = fixture_dir / source_rel_path
+    src_file.parent.mkdir(parents=True, exist_ok=True)
+    src_file.write_text("def compute() -> int:\n    return 1\n", encoding="utf-8")
+    test_file = fixture_dir / "tests" / "test_mod.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text("def test_ok() -> None:\n    assert True\n", encoding="utf-8")
+    (fixture_dir / "failure.txt").write_text(
+        "FAILED tests/test_mod.py::test_ok - AssertionError: assert 1 == 2\n",
+        encoding="utf-8",
+    )
+    (fixture_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "fixture_id": name,
+                "expected_exception": "AssertionError",
+                "failing_test": "tests/test_mod.py::test_ok",
+                "test_command": ["pytest", "-q"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return fixture_dir
+
+
+def _repro_and_pass() -> list[ExecutionResult]:
+    return [
+        ExecutionResult(
+            command=["pytest", "-q", "tests/test_mod.py::test_ok"],
+            exit_code=1,
+            stdout="FAILED tests/test_mod.py::test_ok - AssertionError: assert 1 == 2\n",
+            stderr="",
+            timed_out=False,
+            duration_seconds=0.1,
+        ),
+        ExecutionResult(
+            command=["pytest", "-q"],
+            exit_code=0,
+            stdout="1 passed in 0.01s\n",
+            stderr="",
+            timed_out=False,
+            duration_seconds=0.1,
+        ),
+    ]
+
+
+def _sign(secret: str, raw: bytes) -> str:
+    return "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+async def _wait_for_status(
+    client: httpx.AsyncClient, run_id: str, expected: set[str]
+) -> dict[str, object]:
+    for _ in range(100):
+        resp = await client.get(f"/api/runs/{run_id}")
+        assert resp.status_code == 200
+        data = resp.json()
+        if data["run"]["status"] in expected:
+            return data  # type: ignore[no-any-return]
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"Run {run_id} did not reach {expected}")
+
+
+@pytest.mark.anyio
+async def test_health_and_low_risk_run_with_sse_replay_and_lean_list(tmp_path: Path) -> None:
+    _make_fixture(tmp_path, "low_bug", "src/calc.py")
+    repo = InMemoryRunRepository()
+    triage = TriageResult(
+        exception_type="AssertionError",
+        error_message_snippet="assert 1 == 2",
+        failing_test_id="tests/test_mod.py::test_ok",
+        suspected_files=["src/calc.py"],
+        summary="Off by one",
+    )
+    patch = PatchProposal(
+        rationale="Return 2",
+        edits=[
+            FileEdit(
+                path="src/calc.py",
+                updated_content="def compute() -> int:\n    return 2\n",
+            )
+        ],
+    )
+    app = create_app(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        repository=repo,
+        pr_publisher=DryRunPRPublisher(),
+        router=FakeRouter(triage=triage, patch=patch),
+        sandbox=FakeSandbox(_repro_and_pass()),
+        datasets_root=tmp_path,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+        bad = await client.post("/api/runs", json={"fixture": "../../etc"})
+        assert bad.status_code == 400
+
+        created = await client.post("/api/runs", json={"fixture": "low_bug"})
+        assert created.status_code == 202
+        run_id = created.json()["id"]
+
+        detail = await _wait_for_status(client, run_id, {RunStatus.READY_FOR_PR.value})
+        assert detail["run"]["risk_level"] == "LOW"  # type: ignore[index]
+        assert "src/calc.py" in detail["run"]["patched_files"]  # type: ignore[index]
+        events = detail["events"]
+        seqs = [e["seq"] for e in events]  # type: ignore[attr-defined]
+        assert seqs == list(range(1, len(seqs) + 1))
+        event_types = [e["event_type"] for e in events]  # type: ignore[attr-defined]
+        assert "pr.dry_run" in event_types
+        assert event_types[-1] == "run.completed"
+
+        listed = await client.get("/api/runs")
+        assert listed.status_code == 200
+        assert "patched_files" not in listed.json()[0]
+
+        async with client.stream("GET", f"/api/runs/{run_id}/stream") as sse:
+            assert sse.status_code == 200
+            raw_sse = await sse.aread()
+        text = raw_sse.decode("utf-8")
+        assert "event: run.started" in text
+        assert "event: risk_gate.evaluated" in text
+        assert "event: run.completed" in text
+
+
+@pytest.mark.anyio
+async def test_high_risk_run_approve_concurrent_conflict_and_reject(tmp_path: Path) -> None:
+    _make_fixture(tmp_path, "auth_bug", "src/auth/tokens.py")
+    repo = InMemoryRunRepository()
+    publisher = RecordingPRPublisher()
+    triage = TriageResult(
+        exception_type="AssertionError",
+        error_message_snippet="assert 1 == 2",
+        failing_test_id="tests/test_mod.py::test_ok",
+        suspected_files=["src/auth/tokens.py"],
+        summary="Token bug",
+    )
+    patch = PatchProposal(
+        rationale="Fix token",
+        edits=[
+            FileEdit(
+                path="src/auth/tokens.py",
+                updated_content="def compute() -> int:\n    return 2\n",
+            )
+        ],
+    )
+    app = create_app(
+        Settings(_env_file=None, patchpilot_api_token="topsecret"),  # type: ignore[call-arg]
+        repository=repo,
+        pr_publisher=publisher,
+        router=FakeRouter(triage=triage, patch=patch),
+        sandbox=FakeSandbox(_repro_and_pass()),
+        datasets_root=tmp_path,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        unauth = await client.post("/api/runs", json={"fixture": "auth_bug"})
+        assert unauth.status_code == 401
+
+        headers = {"Authorization": "Bearer topsecret"}
+        created = await client.post("/api/runs", json={"fixture": "auth_bug"}, headers=headers)
+        assert created.status_code == 202
+        run_id = created.json()["id"]
+
+        await _wait_for_status(client, run_id, {RunStatus.AWAITING_APPROVAL.value})
+        assert publisher.calls == []
+
+        r1, r2 = await asyncio.gather(
+            client.post(f"/api/runs/{run_id}/approve", json={"note": "LGTM"}, headers=headers),
+            client.post(f"/api/runs/{run_id}/approve", json={"note": "dup"}, headers=headers),
+        )
+        codes = sorted([r1.status_code, r2.status_code])
+        assert codes == [200, 409]
+        assert publisher.calls == [run_id]
+
+        detail = await client.get(f"/api/runs/{run_id}")
+        assert detail.json()["run"]["status"] == RunStatus.PR_OPENED.value
+        assert detail.json()["run"]["pr_url"] == "https://github.com/acme/repo/pull/99"
+
+        # Separate run for reject path.
+        r_rej_id = "rejectme01"
+        repo.create_run(r_rej_id, fixture_id="auth_bug", status=RunStatus.AWAITING_APPROVAL)
+        rej = await client.post(
+            f"/api/runs/{r_rej_id}/reject",
+            json={"note": "Needs security review"},
+            headers=headers,
+        )
+        assert rej.status_code == 200
+        assert rej.json()["status"] == RunStatus.REJECTED.value
+        assert rej.json()["reviewer_note"] == "Needs security review"
+        dup_rej = await client.post(f"/api/runs/{r_rej_id}/reject", json={}, headers=headers)
+        assert dup_rej.status_code == 409
+
+
+@pytest.mark.anyio
+async def test_high_risk_approve_dry_run_transitions_to_pr_opened(tmp_path: Path) -> None:
+    repo = InMemoryRunRepository()
+    run_id = "dryrun01"
+    repo.create_run(run_id, fixture_id="auth_bug", status=RunStatus.AWAITING_APPROVAL)
+    app = create_app(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        repository=repo,
+        pr_publisher=DryRunPRPublisher(),
+        datasets_root=tmp_path,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(f"/api/runs/{run_id}/approve", json={"note": "ship dry"})
+        assert resp.status_code == 200
+        assert resp.json()["run"]["status"] == RunStatus.PR_OPENED.value
+        assert resp.json()["pr"]["dry_run"] is True
+
+
+@pytest.mark.anyio
+async def test_github_webhook_hmac_verification() -> None:
+    repo = InMemoryRunRepository()
+    app_no_secret = create_app(Settings(_env_file=None), repository=repo)  # type: ignore[call-arg]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_no_secret), base_url="http://test"
+    ) as client:
+        missing = await client.post("/api/webhooks/github", content=b"{}")
+        assert missing.status_code == 503
+
+    secret = "whsec_test_123"
+    app = create_app(
+        Settings(_env_file=None, github_webhook_secret=secret),  # type: ignore[call-arg]
+        repository=repo,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        bad = await client.post(
+            "/api/webhooks/github",
+            content=b'{"action":"completed"}',
+            headers={"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": "sha256=bad"},
+        )
+        assert bad.status_code == 401
+
+        ping_body = b'{"zen":"keep calm"}'
+        ping = await client.post(
+            "/api/webhooks/github",
+            content=ping_body,
+            headers={
+                "X-GitHub-Event": "ping",
+                "X-Hub-Signature-256": _sign(secret, ping_body),
+            },
+        )
+        assert ping.status_code == 200
+        assert ping.json()["accepted"] is False
+
+        fail_body = json.dumps(
+            {
+                "action": "completed",
+                "workflow_run": {"name": "CI", "conclusion": "failure"},
+                "repository": {"html_url": "https://github.com/acme/api"},
+            }
+        ).encode("utf-8")
+        accepted = await client.post(
+            "/api/webhooks/github",
+            content=fail_body,
+            headers={
+                "X-GitHub-Event": "workflow_run",
+                "X-Hub-Signature-256": _sign(secret, fail_body),
+            },
+        )
+        assert accepted.status_code == 202
+        assert accepted.json()["accepted"] is True
+        run_id = accepted.json()["run_id"]
+        stored = repo.get_run(run_id)
+        assert stored is not None
+        assert stored.repo_url == "https://github.com/acme/api"

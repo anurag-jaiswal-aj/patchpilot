@@ -180,9 +180,11 @@ def test_happy_path_reproduces_patches_and_verifies() -> None:
         budget=BudgetConfig(max_steps=10, max_patch_retries=3, max_wall_clock_seconds=120.0),
     )
 
-    assert result.status == RunStatus.VERIFIED
-    assert result.steps == 5
+    assert result.status == RunStatus.READY_FOR_PR
+    assert result.steps == 6
     assert result.patch_attempts == 1
+    assert result.risk_assessment is not None
+    assert result.risk_assessment.level.value == "LOW"
     assert router.triage_calls == 1
     assert router.patch_calls == 1
     assert "-    return x" in result.final_diff
@@ -227,8 +229,8 @@ def test_retry_passes_previous_failure_feedback_to_second_patch() -> None:
         sandbox=sandbox,
     )
 
-    assert result.status == RunStatus.VERIFIED
-    assert result.steps == 7
+    assert result.status == RunStatus.READY_FOR_PR
+    assert result.steps == 8
     assert result.patch_attempts == 2
     assert len(result.history) == 2
     assert "assert 3 == 2" in router.patch_prompts[1]
@@ -319,7 +321,7 @@ def test_default_max_steps_10_allows_all_3_patch_verify_cycles() -> None:
     assert router.patch_calls == 3
 
 
-def test_patch_precheck_aborts_without_wasting_call_when_fewer_than_2_steps_remain() -> None:
+def test_patch_precheck_aborts_without_wasting_call_when_fewer_than_3_steps_remain() -> None:
     router = FakeRouter(triage=_sample_triage(), patches=[])
     sandbox = FakeSandbox([_repro_failure(), _verify_fail(), _verify_fail()])
 
@@ -328,13 +330,74 @@ def test_patch_precheck_aborts_without_wasting_call_when_fewer_than_2_steps_rema
         workspace_files=_sample_files(),
         router=router,
         sandbox=sandbox,
-        budget=BudgetConfig(max_steps=8, max_patch_retries=3, max_wall_clock_seconds=120.0),
+        budget=BudgetConfig(max_steps=9, max_patch_retries=3, max_wall_clock_seconds=120.0),
     )
 
     assert result.status == RunStatus.BUDGET_EXCEEDED
     assert result.steps == 7
     assert result.patch_attempts == 2
     assert router.patch_calls == 2
+
+
+def test_high_risk_verified_patch_pauses_at_awaiting_approval() -> None:
+    files = {
+        "src/auth/login.py": "def check() -> bool:\n    return False\n",
+        "tests/test_login.py": "def test_check(): assert True\n",
+    }
+    report = FailureReport(
+        fixture_id="auth_bug",
+        raw_trace="FAILED tests/test_login.py::test_check - AssertionError",
+        failing_test_hint="tests/test_login.py::test_check",
+        expected_exception_hint="AssertionError",
+    )
+    triage = TriageResult(
+        exception_type="AssertionError",
+        error_message_snippet="AssertionError",
+        failing_test_id="tests/test_login.py::test_check",
+        suspected_files=["src/auth/login.py"],
+        summary="Auth check bug",
+    )
+    router = FakeRouter(
+        triage=triage,
+        patches=[
+            PatchProposal(
+                rationale="Fix auth check",
+                edits=[
+                    FileEdit(
+                        path="src/auth/login.py",
+                        updated_content="def check() -> bool:\n    return True\n",
+                    )
+                ],
+            )
+        ],
+    )
+    sandbox = FakeSandbox(
+        [
+            ExecutionResult(
+                command=["pytest", "-q", "tests/test_login.py::test_check"],
+                exit_code=1,
+                stdout="FAILED tests/test_login.py::test_check - AssertionError\n",
+                stderr="",
+                timed_out=False,
+                duration_seconds=0.1,
+            ),
+            _verify_pass(),
+        ]
+    )
+    events: list[str] = []
+    result = run_remediation(
+        report=report,
+        workspace_files=files,
+        router=router,
+        sandbox=sandbox,
+        on_event=lambda ev, _payload: events.append(ev),
+    )
+
+    assert result.status == RunStatus.AWAITING_APPROVAL
+    assert result.steps == 6
+    assert result.risk_assessment is not None
+    assert result.risk_assessment.level.value == "HIGH"
+    assert "risk_gate.evaluated" in events
 
 
 def test_wall_clock_budget_aborts_cleanly() -> None:

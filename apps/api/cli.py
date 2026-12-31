@@ -180,6 +180,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  - {item.task.value}: {item.provider}/{item.model} "
                     f"(attempts={item.attempts}, in={item.input_tokens}, out={item.output_tokens})"
                 )
+        if result.risk_assessment:
+            risk = result.risk_assessment
+            reasons_text = f" ({'; '.join(risk.reasons)})" if risk.reasons else ""
+            print(f"Risk:     {risk.level.value}{reasons_text}")
         if result.final_diff:
             print("\nUnified Diff:")
             print(result.final_diff.rstrip())
@@ -187,7 +191,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\nVerification Output:")
             print(result.verification.stdout.strip() or "(no stdout)")
 
-    return 0 if result.status == RunStatus.VERIFIED else 1
+    if result.status in {RunStatus.VERIFIED, RunStatus.READY_FOR_PR, RunStatus.PR_OPENED}:
+        return 0
+    if result.status == RunStatus.AWAITING_APPROVAL:
+        return 3
+    return 1
 
 
 if __name__ == "__main__":

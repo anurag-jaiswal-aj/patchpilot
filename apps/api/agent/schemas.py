@@ -12,13 +12,40 @@ class ModelTask(StrEnum):
     PATCH = "patch"
 
 
+class RiskLevel(StrEnum):
+    LOW = "LOW"
+    HIGH = "HIGH"
+
+
 class RunStatus(StrEnum):
+    QUEUED = "QUEUED"
     RUNNING = "RUNNING"
     VERIFIED = "VERIFIED"
+    READY_FOR_PR = "READY_FOR_PR"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    APPROVING = "APPROVING"
+    PR_OPENED = "PR_OPENED"
+    REJECTED = "REJECTED"
     REPRODUCTION_FAILED = "REPRODUCTION_FAILED"
     PATCH_FAILED = "PATCH_FAILED"
     MAX_RETRIES_EXCEEDED = "MAX_RETRIES_EXCEEDED"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    FAILED = "FAILED"
+
+
+TERMINAL_OR_PAUSED_STATUSES = frozenset(
+    {
+        RunStatus.READY_FOR_PR,
+        RunStatus.AWAITING_APPROVAL,
+        RunStatus.PR_OPENED,
+        RunStatus.REJECTED,
+        RunStatus.REPRODUCTION_FAILED,
+        RunStatus.PATCH_FAILED,
+        RunStatus.MAX_RETRIES_EXCEEDED,
+        RunStatus.BUDGET_EXCEEDED,
+        RunStatus.FAILED,
+    }
+)
 
 
 class FailureReport(BaseModel):
@@ -109,6 +136,28 @@ class VerificationResult(BaseModel):
     timed_out: bool
 
 
+class RiskAssessment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    level: RiskLevel
+    reasons: list[str] = Field(default_factory=list)
+    files_touched: list[str] = Field(default_factory=list)
+    lines_added: int = 0
+    lines_deleted: int = 0
+    total_changed_lines: int = 0
+
+
+class PRResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    pr_url: str | None = None
+    branch: str
+    title: str
+    body: str
+    dry_run: bool
+    reason: str | None = None
+
+
 class LLMUsageRecord(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -132,7 +181,9 @@ class AgentRunResult(BaseModel):
     triage: TriageResult | None = None
     reproduction: ReproductionResult | None = None
     final_diff: str = ""
+    patched_files: dict[str, str] = Field(default_factory=dict)
     verification: VerificationResult | None = None
+    risk_assessment: RiskAssessment | None = None
     history: list[PatchAttemptRecord] = Field(default_factory=list)
     usage: list[LLMUsageRecord] = Field(default_factory=list)
     retrieval_diagnostics: RetrievalDiagnostics | None = None
