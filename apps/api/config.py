@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     llm_max_backoff_retries: int = Field(default=3, ge=0, le=6)
     llm_base_backoff_seconds: float = Field(default=1.0, gt=0)
     llm_max_backoff_seconds: float = Field(default=16.0, gt=0)
+    llm_per_call_timeout_seconds: float = Field(default=30.0, gt=0)
 
     agent_max_steps: int = Field(default=10, ge=1)
     agent_max_patch_retries: int = Field(default=3, ge=1)

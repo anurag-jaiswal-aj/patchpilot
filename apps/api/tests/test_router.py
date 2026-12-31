@@ -15,6 +15,7 @@ from agent.router import (
     TokenBucketRateLimiter,
     extract_retry_after,
     is_rate_limit_error,
+    is_transient_error,
 )
 from agent.schemas import ModelTask
 from config import Settings
@@ -102,6 +103,7 @@ def test_settings_defaults_do_not_hardcode_secrets(monkeypatch: pytest.MonkeyPat
     assert settings.agent_max_steps == 10
     assert settings.agent_max_patch_retries == 3
     assert settings.agent_max_wall_clock_seconds == 120.0
+    assert settings.llm_per_call_timeout_seconds == 30.0
 
 
 def test_token_bucket_burst_wait_and_deadline() -> None:
@@ -298,6 +300,135 @@ def test_router_raises_without_providers() -> None:
 def test_rate_limit_error_helpers() -> None:
     err = FakeRateLimitError(429, retry_after="2.5")
     assert is_rate_limit_error(err) is True
+    assert is_transient_error(err) is True
     assert extract_retry_after(err) == 2.5
     assert is_rate_limit_error(ValueError("nope")) is False
+    assert is_transient_error(ValueError("nope")) is False
+    for code in (500, 502, 503, 504):
+        assert is_transient_error(FakeRateLimitError(code)) is True
+    assert is_transient_error(TimeoutError("timed out")) is True
     assert extract_retry_after(FakeRateLimitError(429, retry_after="invalid")) is None
+
+
+def test_router_retries_503_and_falls_back_to_groq() -> None:
+    clock = FakeClock()
+    gemini = FakeGeminiClient([FakeRateLimitError(503), FakeRateLimitError(503)])
+    groq = FakeGroqClient([_groq_ok({"answer": "groq-503-fallback", "count": 9})])
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        gemini_rpm=60.0,
+        groq_rpm=10.0,
+        llm_max_backoff_retries=1,
+        llm_base_backoff_seconds=0.5,
+    )
+    router = LLMRouter(
+        settings,
+        gemini_client=gemini,
+        groq_client=groq,
+        clock=clock,
+        sleep=clock.sleep,
+        rng=random.Random(0),
+    )
+
+    resp = router.generate_structured(
+        ModelTask.PATCH,
+        system_instruction="Fix it",
+        prompt="Traceback",
+        schema=DummyOutput,
+    )
+    assert resp.parsed == DummyOutput(answer="groq-503-fallback", count=9)
+    assert resp.usage.provider == "groq"
+    assert len(gemini.calls) == 2
+    assert len(groq.calls) == 1
+    assert len(clock.sleeps) == 1
+
+
+def test_router_clamps_per_call_timeout_to_remaining_deadline() -> None:
+    clock = FakeClock(start=10.0)
+    gemini = FakeGeminiClient(
+        [
+            _gemini_ok({"answer": "clamped-cap", "count": 1}),
+            _gemini_ok({"answer": "clamped-remaining", "count": 2}),
+        ]
+    )
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        gemini_rpm=60.0,
+        llm_per_call_timeout_seconds=30.0,
+    )
+    router = LLMRouter(
+        settings,
+        gemini_client=gemini,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    router.generate_structured(
+        ModelTask.TRIAGE,
+        system_instruction="sys",
+        prompt="p1",
+        schema=DummyOutput,
+        deadline=100.0,
+    )
+    router.generate_structured(
+        ModelTask.PATCH,
+        system_instruction="sys",
+        prompt="p2",
+        schema=DummyOutput,
+        deadline=22.5,
+    )
+
+    assert gemini.calls[0]["timeout"] == 30.0
+    assert gemini.calls[1]["timeout"] == pytest.approx(12.5)
+
+    with pytest.raises(BudgetExceededError):
+        router.generate_structured(
+            ModelTask.TRIAGE,
+            system_instruction="sys",
+            prompt="expired",
+            schema=DummyOutput,
+            deadline=10.0,
+        )
+
+
+def test_patch_downgrades_to_triage_model_when_groq_unset_and_primary_transient() -> None:
+    clock = FakeClock()
+    gemini = FakeGeminiClient(
+        [
+            FakeRateLimitError(503),
+            FakeRateLimitError(503),
+            _gemini_ok({"answer": "downgraded-patch", "count": 4}),
+        ]
+    )
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        gemini_rpm=60.0,
+        llm_max_backoff_retries=1,
+        llm_base_backoff_seconds=0.5,
+    )
+    router = LLMRouter(
+        settings,
+        gemini_client=gemini,
+        groq_client=None,
+        clock=clock,
+        sleep=clock.sleep,
+        rng=random.Random(1),
+    )
+
+    resp = router.generate_structured(
+        ModelTask.PATCH,
+        system_instruction="Fix",
+        prompt="Trace",
+        schema=DummyOutput,
+        deadline=120.0,
+    )
+    assert resp.parsed == DummyOutput(answer="downgraded-patch", count=4)
+    assert resp.usage.provider == "gemini"
+    assert resp.usage.model == "gemini-3.5-flash-lite"
+    assert [c["model"] for c in gemini.calls] == [
+        "gemini-3.8-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert gemini.calls[2]["generation_config"]["thinking_level"] == "low"
+

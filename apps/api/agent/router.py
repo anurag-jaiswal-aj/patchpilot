@@ -9,9 +9,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar
 
+import httpx
 from google import genai
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
 from pydantic import BaseModel
+from requests.exceptions import Timeout as RequestsTimeout
 
 from agent.schemas import LLMUsageRecord, ModelTask
 from config import Settings
@@ -19,6 +21,9 @@ from config import Settings
 logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_TIMEOUT_EXCEPTIONS = (TimeoutError, httpx.TimeoutException, RequestsTimeout, APITimeoutError)
 
 
 class BudgetExceededError(RuntimeError):
@@ -91,11 +96,25 @@ class TokenBucketRateLimiter:
             self._sleep(wait_seconds)
 
 
-def is_rate_limit_error(exc: BaseException) -> bool:
-    if getattr(exc, "code", None) == 429 or getattr(exc, "status_code", None) == 429:
-        return True
+def _extract_status_code(exc: BaseException) -> int | None:
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
     response = getattr(exc, "response", None)
-    return getattr(response, "status_code", None) == 429
+    resp_status = getattr(response, "status_code", None)
+    return resp_status if isinstance(resp_status, int) else None
+
+
+def is_rate_limit_error(exc: BaseException) -> bool:
+    return _extract_status_code(exc) == 429
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    if isinstance(exc, _TIMEOUT_EXCEPTIONS):
+        return True
+    status = _extract_status_code(exc)
+    return status in _TRANSIENT_HTTP_STATUS_CODES
 
 
 def extract_retry_after(exc: BaseException) -> float | None:
@@ -181,7 +200,11 @@ class LLMRouter:
         secret = self._settings.gemini_api_key
         if secret is None or not secret.get_secret_value():
             return None
-        self._gemini_client = genai.Client(api_key=secret.get_secret_value())
+        # Disable SDK-internal retries so token-bucket pacing and deadline caps stay authoritative.
+        self._gemini_client = genai.Client(
+            api_key=secret.get_secret_value(),
+            http_options={"retry_options": {"attempts": 1}},
+        )
         return self._gemini_client
 
     def _get_groq_client(self) -> Any | None:
@@ -193,8 +216,18 @@ class LLMRouter:
         self._groq_client = OpenAI(
             base_url=self._settings.groq_base_url,
             api_key=secret.get_secret_value(),
+            max_retries=0,
         )
         return self._groq_client
+
+    def _compute_call_timeout(self, deadline: float | None) -> float:
+        cap = self._settings.llm_per_call_timeout_seconds
+        if deadline is None:
+            return cap
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise BudgetExceededError("Wall-clock deadline reached before LLM request")
+        return min(remaining, cap)
 
     def _compute_backoff(self, attempt: int, exc: BaseException) -> float:
         max_backoff = self._settings.llm_max_backoff_seconds
@@ -213,7 +246,7 @@ class LLMRouter:
         model: str,
         task: ModelTask,
         limiter: TokenBucketRateLimiter,
-        invoke: Callable[[], tuple[str, int, int]],
+        invoke: Callable[[float], tuple[str, int, int]],
         schema: type[TModel],
         deadline: float | None,
     ) -> LLMResponse[TModel]:
@@ -221,8 +254,9 @@ class LLMRouter:
         started_at = self._clock()
         for attempt in range(max_retries + 1):
             limiter.acquire(1.0, deadline=deadline)
+            call_timeout = self._compute_call_timeout(deadline)
             try:
-                raw_text, in_tokens, out_tokens = invoke()
+                raw_text, in_tokens, out_tokens = invoke(call_timeout)
                 parsed = schema.model_validate_json(raw_text)
                 return LLMResponse(
                     parsed=parsed,
@@ -237,19 +271,21 @@ class LLMRouter:
                     ),
                 )
             except Exception as exc:
-                if not is_rate_limit_error(exc):
+                if not is_transient_error(exc):
                     raise
                 if attempt >= max_retries:
                     raise
                 delay = self._compute_backoff(attempt, exc)
                 if deadline is not None and self._clock() + delay > deadline:
                     raise BudgetExceededError(
-                        f"{provider} HTTP 429 backoff ({delay:.2f}s) exceeds wall-clock budget"
+                        f"{provider} transient error backoff ({delay:.2f}s) exceeds wall-clock"
+                        " budget"
                     ) from exc
                 logger.warning(
-                    "%s returned HTTP 429 for %s (attempt %d/%d); backing off %.2fs",
+                    "%s transient error for %s (%s; attempt %d/%d); backing off %.2fs",
                     provider,
                     model,
+                    type(exc).__name__,
                     attempt + 1,
                     max_retries + 1,
                     delay,
@@ -261,6 +297,88 @@ class LLMRouter:
         if task == ModelTask.TRIAGE:
             return self._settings.gemini_triage_model
         return self._settings.gemini_patch_model
+
+    def _call_gemini(
+        self,
+        *,
+        client: Any,
+        model: str,
+        thinking_level: str,
+        task: ModelTask,
+        system_instruction: str,
+        prompt: str,
+        schema: type[TModel],
+        deadline: float | None,
+    ) -> LLMResponse[TModel]:
+        def _invoke(timeout_seconds: float) -> tuple[str, int, int]:
+            interaction = client.interactions.create(
+                model=model,
+                system_instruction=system_instruction,
+                input=prompt,
+                store=False,
+                timeout=timeout_seconds,
+                generation_config={"thinking_level": thinking_level},
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema.model_json_schema(),
+                },
+            )
+            output_text = getattr(interaction, "output_text", None)
+            if not output_text:
+                raise RouterError(f"Gemini {model} returned empty output_text")
+            in_tokens, out_tokens = _extract_gemini_tokens(getattr(interaction, "usage", None))
+            return str(output_text), in_tokens, out_tokens
+
+        return self._call_with_backoff(
+            provider="gemini",
+            model=model,
+            task=task,
+            limiter=self._gemini_limiter,
+            invoke=_invoke,
+            schema=schema,
+            deadline=deadline,
+        )
+
+    def _call_groq(
+        self,
+        *,
+        client: Any,
+        task: ModelTask,
+        system_instruction: str,
+        prompt: str,
+        schema: type[TModel],
+        deadline: float | None,
+    ) -> LLMResponse[TModel]:
+        groq_model = self._settings.groq_fallback_model
+        groq_system = _build_groq_system_prompt(system_instruction, schema)
+
+        def _invoke(timeout_seconds: float) -> tuple[str, int, int]:
+            completion = client.chat.completions.create(
+                model=groq_model,
+                timeout=timeout_seconds,
+                messages=[
+                    {"role": "system", "content": groq_system},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+            choices = getattr(completion, "choices", None)
+            content = choices[0].message.content if choices else None
+            if not content:
+                raise RouterError(f"Groq {groq_model} returned empty message content")
+            in_tokens, out_tokens = _extract_openai_tokens(getattr(completion, "usage", None))
+            return str(content), in_tokens, out_tokens
+
+        return self._call_with_backoff(
+            provider="groq",
+            model=groq_model,
+            task=task,
+            limiter=self._groq_limiter,
+            invoke=_invoke,
+            schema=schema,
+            deadline=deadline,
+        )
 
     def generate_structured(
         self,
@@ -278,88 +396,81 @@ class LLMRouter:
                 "No LLM provider configured. Set GEMINI_API_KEY (or GROQ_API_KEY) in .env."
             )
 
-        gemini_rate_limit_error: Exception | None = None
+        last_transient_error: Exception | None = None
         if gemini_client is not None:
-            gemini_model = self._gemini_model_for(task)
-            thinking_level = "low" if task == ModelTask.TRIAGE else "medium"
-
-            def _invoke_gemini() -> tuple[str, int, int]:
-                interaction = gemini_client.interactions.create(
-                    model=gemini_model,
-                    system_instruction=system_instruction,
-                    input=prompt,
-                    store=False,
-                    generation_config={"thinking_level": thinking_level},
-                    response_format={
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": schema.model_json_schema(),
-                    },
-                )
-                output_text = getattr(interaction, "output_text", None)
-                if not output_text:
-                    raise RouterError(f"Gemini {gemini_model} returned empty output_text")
-                in_tokens, out_tokens = _extract_gemini_tokens(getattr(interaction, "usage", None))
-                return str(output_text), in_tokens, out_tokens
-
+            primary_model = self._gemini_model_for(task)
+            primary_thinking = "low" if task == ModelTask.TRIAGE else "medium"
             try:
-                return self._call_with_backoff(
-                    provider="gemini",
-                    model=gemini_model,
+                return self._call_gemini(
+                    client=gemini_client,
+                    model=primary_model,
+                    thinking_level=primary_thinking,
                     task=task,
-                    limiter=self._gemini_limiter,
-                    invoke=_invoke_gemini,
+                    system_instruction=system_instruction,
+                    prompt=prompt,
                     schema=schema,
                     deadline=deadline,
                 )
             except BudgetExceededError:
                 raise
             except Exception as exc:
-                if is_rate_limit_error(exc) and groq_client is not None:
-                    gemini_rate_limit_error = exc
+                if not is_transient_error(exc):
+                    raise RouterError(f"Gemini call failed ({primary_model}): {exc}") from exc
+                last_transient_error = exc
+                if groq_client is not None:
                     logger.warning(
-                        "Gemini %s exhausted 429 retries; falling back to Groq %s",
-                        gemini_model,
+                        "Gemini %s exhausted transient retries; falling back to Groq %s",
+                        primary_model,
                         self._settings.groq_fallback_model,
                     )
+                elif (
+                    task == ModelTask.PATCH
+                    and self._settings.gemini_triage_model != primary_model
+                ):
+                    downgrade_model = self._settings.gemini_triage_model
+                    logger.warning(
+                        "Gemini %s exhausted transient retries with no Groq key; "
+                        "downgrading PATCH to %s",
+                        primary_model,
+                        downgrade_model,
+                    )
+                    try:
+                        return self._call_gemini(
+                            client=gemini_client,
+                            model=downgrade_model,
+                            thinking_level="low",
+                            task=task,
+                            system_instruction=system_instruction,
+                            prompt=prompt,
+                            schema=schema,
+                            deadline=deadline,
+                        )
+                    except BudgetExceededError:
+                        raise
+                    except Exception as downgrade_exc:
+                        raise RouterError(
+                            f"Gemini downgrade call failed ({downgrade_model}): {downgrade_exc}"
+                        ) from downgrade_exc
                 else:
-                    raise RouterError(f"Gemini call failed ({gemini_model}): {exc}") from exc
+                    raise RouterError(
+                        f"Gemini call failed ({primary_model}): {exc}"
+                    ) from exc
 
         if groq_client is not None:
-            groq_model = self._settings.groq_fallback_model
-            groq_system = _build_groq_system_prompt(system_instruction, schema)
-
-            def _invoke_groq() -> tuple[str, int, int]:
-                completion = groq_client.chat.completions.create(
-                    model=groq_model,
-                    messages=[
-                        {"role": "system", "content": groq_system},
-                        {"role": "user", "content": prompt},
-                    ],
-                    response_format={"type": "json_object"},
-                )
-                choices = getattr(completion, "choices", None)
-                content = choices[0].message.content if choices else None
-                if not content:
-                    raise RouterError(f"Groq {groq_model} returned empty message content")
-                in_tokens, out_tokens = _extract_openai_tokens(getattr(completion, "usage", None))
-                return str(content), in_tokens, out_tokens
-
             try:
-                return self._call_with_backoff(
-                    provider="groq",
-                    model=groq_model,
+                return self._call_groq(
+                    client=groq_client,
                     task=task,
-                    limiter=self._groq_limiter,
-                    invoke=_invoke_groq,
+                    system_instruction=system_instruction,
+                    prompt=prompt,
                     schema=schema,
                     deadline=deadline,
                 )
             except BudgetExceededError:
                 raise
             except Exception as exc:
-                raise RouterError(f"Groq fallback failed ({groq_model}): {exc}") from (
-                    gemini_rate_limit_error or exc
-                )
+                raise RouterError(
+                    f"Groq fallback failed ({self._settings.groq_fallback_model}): {exc}"
+                ) from (last_transient_error or exc)
 
         raise RouterError("No LLM provider succeeded")
