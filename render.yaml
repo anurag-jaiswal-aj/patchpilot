@@ -39,7 +39,7 @@ services:
       - key: GITHUB_BASE_BRANCH
         value: main
       - key: ALLOW_PUBLIC_BYOK_RUNS
-        value: "false"
+        value: "true"
       - key: PUBLIC_BYOK_RATE_LIMIT_PER_HOUR
         value: "3"
       - key: TRUST_PROXY_HEADERS
@@ -47,7 +47,7 @@ services:
       - key: LANGFUSE_BASE_URL
         value: https://cloud.langfuse.com
       - key: CORS_ORIGINS
-        sync: false
+        value: '["https://patchpilot.anuragjaiswal.me","https://patchpilot-aj.vercel.app"]'
       - key: DATABASE_URL
         sync: false
       - key: DATABASE_URL_UNPOOLED
