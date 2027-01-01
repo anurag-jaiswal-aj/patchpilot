@@ -6,6 +6,7 @@ import { RiskBadge, StatusBadge } from "./status-badge";
 
 interface SidebarProps {
   mode: Mode;
+  bootState: "connecting" | "online" | "offline";
   apiOnline: boolean;
   runs: RunSummary[];
   selectedRunId: string | null;
@@ -33,6 +34,7 @@ function formatShortTime(iso: string): string {
 
 export function Sidebar({
   mode,
+  bootState,
   apiOnline,
   runs,
   selectedRunId,
@@ -54,15 +56,27 @@ export function Sidebar({
           </div>
           <span
             className={`inline-flex items-center gap-1.5 border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
-              apiOnline
+              bootState === "online"
                 ? "border-emerald-500/40 text-emerald-300"
-                : "border-amber-500/40 text-amber-300"
+                : bootState === "connecting"
+                  ? "border-neutral-600 text-neutral-300"
+                  : "border-amber-500/40 text-amber-300"
             }`}
           >
             <span
-              className={`h-1.5 w-1.5 ${apiOnline ? "bg-emerald-400" : "bg-amber-400"}`}
+              className={`h-1.5 w-1.5 ${
+                bootState === "online"
+                  ? "bg-emerald-400"
+                  : bootState === "connecting"
+                    ? "animate-pulse bg-neutral-400"
+                    : "bg-amber-400"
+              }`}
             />
-            {apiOnline ? "API OK" : "DEMO"}
+            {bootState === "online"
+              ? "API OK"
+              : bootState === "connecting"
+                ? "Waking API..."
+                : "DEMO"}
           </span>
         </div>
 

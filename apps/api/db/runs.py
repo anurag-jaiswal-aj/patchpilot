@@ -218,6 +218,9 @@ class RunRepository(ABC):
     def get_pr_outcome(self, run_id: str) -> PROutcomeRecord | None: ...
 
     @abstractmethod
+    def list_pr_outcomes(self, limit: int = 10) -> list[PROutcomeRecord]: ...
+
+    @abstractmethod
     def get_outcome_metrics(self) -> OutcomeMetrics: ...
 
 
@@ -562,6 +565,15 @@ class InMemoryRunRepository(RunRepository):
     def get_pr_outcome(self, run_id: str) -> PROutcomeRecord | None:
         with self._lock:
             return self._pr_outcomes.get(run_id)
+
+    def list_pr_outcomes(self, limit: int = 10) -> list[PROutcomeRecord]:
+        with self._lock:
+            items = sorted(
+                self._pr_outcomes.values(),
+                key=lambda item: item.created_at,
+                reverse=True,
+            )
+            return items[: max(1, limit)]
 
     def get_outcome_metrics(self) -> OutcomeMetrics:
         with self._lock:
@@ -1172,6 +1184,21 @@ class PostgresRunRepository(RunRepository):
             )
             row = cur.fetchone()
         return _row_to_pr_outcome(row) if row is not None else None
+
+    def list_pr_outcomes(self, limit: int = 10) -> list[PROutcomeRecord]:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT run_id, repo, pr_number, pr_url, pr_state, is_draft, merged,
+                       human_edited, bot_commit_sha, head_commit_sha, synced_at, created_at
+                FROM pr_outcomes
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (max(1, min(limit, 50)),),
+            )
+            rows = cur.fetchall()
+        return [_row_to_pr_outcome(r) for r in rows]
 
     def get_outcome_metrics(self) -> OutcomeMetrics:
         with self._connect() as conn, conn.cursor() as cur:

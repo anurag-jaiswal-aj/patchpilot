@@ -44,6 +44,14 @@ inputs:
     description: "Fail closed if Linux kernel network namespace isolation (unshare --net) is unavailable."
     required: false
     default: "false"
+  control-plane-url:
+    description: "Optional PatchPilot Control Plane URL to ingest sanitized ProofBundle telemetry (best-effort)."
+    required: false
+    default: ""
+  control-plane-token:
+    description: "Optional bearer token for control-plane-url /api/runs/ingest-action."
+    required: false
+    default: ""
   working-directory:
     description: "Repository subdirectory relative to GITHUB_WORKSPACE."
     required: false
@@ -113,6 +121,8 @@ runs:
         INPUT_OPEN_PR: ${{ inputs.open-pr }}
         INPUT_SANDBOX: ${{ inputs.sandbox }}
         INPUT_REQUIRE_NETWORK_ISOLATION: ${{ inputs.require-network-isolation }}
+        INPUT_CONTROL_PLANE_URL: ${{ inputs.control-plane-url }}
+        INPUT_CONTROL_PLANE_TOKEN: ${{ inputs.control-plane-token }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         PATCHPILOT_TARGET_PYTHON: ${{ steps.capture_target_env.outputs.python }}

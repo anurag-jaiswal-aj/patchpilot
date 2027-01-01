@@ -53,6 +53,8 @@ class ActionInputs(BaseModel):
     flaky_check: bool = True
     open_pr: bool = True
     require_network_isolation: bool = False
+    control_plane_url: str = ""
+    control_plane_token: SecretStr | None = None
     sandbox: Literal["docker", "e2b", "ci_runner"] = "ci_runner"
     working_directory: str = "."
     python_bin: str = ""
@@ -105,6 +107,8 @@ def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
     gemini_key = source.get("INPUT_GEMINI_API_KEY") or source.get("GEMINI_API_KEY") or ""
     groq_key = source.get("INPUT_GROQ_API_KEY") or source.get("GROQ_API_KEY") or ""
     gh_token = source.get("INPUT_GITHUB_TOKEN") or source.get("GITHUB_TOKEN") or ""
+    cp_url = (source.get("INPUT_CONTROL_PLANE_URL") or "").strip().rstrip("/")
+    cp_token = (source.get("INPUT_CONTROL_PLANE_TOKEN") or "").strip()
     python_bin = (
         source.get("INPUT_PYTHON_BIN") or source.get(TARGET_PYTHON_ENV) or ""
     ).strip()
@@ -127,6 +131,8 @@ def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
             or source.get("PATCHPILOT_REQUIRE_NETWORK_ISOLATION"),
             default=False,
         ),
+        control_plane_url=cp_url,
+        control_plane_token=SecretStr(cp_token) if cp_token else None,
         sandbox=sandbox_literal,
         working_directory=(source.get("INPUT_WORKING_DIRECTORY") or ".").strip() or ".",
         python_bin=python_bin,
@@ -301,6 +307,61 @@ def count_recent_patchpilot_prs(
     return count
 
 
+def _post_action_telemetry(
+    *,
+    control_plane_url: str,
+    control_plane_token: str,
+    run_id: str,
+    repo_id: str,
+    status_value: str,
+    risk_level: str,
+    result: AgentRunResult,
+    pr_url: str,
+    bot_commit_sha: str | None,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Best-effort opt-in telemetry ingest (never fails the consumer CI job)."""
+    endpoint = f"{control_plane_url.rstrip('/')}/api/runs/ingest-action"
+    payload = {
+        "run_id": run_id,
+        "fixture_id": repo_id,
+        "repo_url": f"https://github.com/{repo_id}" if "/" in repo_id else None,
+        "status": status_value,
+        "risk_level": risk_level or None,
+        "risk_reasons": list(result.risk_assessment.reasons) if result.risk_assessment else [],
+        "final_diff": result.final_diff[:64_000],
+        "pr_url": pr_url or None,
+        "bot_commit_sha": bot_commit_sha,
+        "usage_json": [item.model_dump(mode="json") for item in result.usage],
+        "proof_bundle": (
+            result.proof_bundle.model_dump(mode="json") if result.proof_bundle else None
+        ),
+    }
+    headers = {
+        "Authorization": f"Bearer {control_plane_token}",
+        "Content-Type": "application/json",
+    }
+    try:
+        if client is not None:
+            resp = client.post(endpoint, json=payload, headers=headers, timeout=10.0)
+        else:
+            with httpx.Client(timeout=10.0) as http_client:
+                resp = http_client.post(endpoint, json=payload, headers=headers)
+        if resp.status_code >= 300:
+            print(
+                f"Warning: Control plane ingest returned HTTP {resp.status_code}",
+                file=sys.stderr,
+            )
+            return False
+        return True
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        print(
+            f"Warning: Control plane ingest skipped ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return False
+
+
 def run_action(
     *,
     env: Mapping[str, str] | None = None,
@@ -308,6 +369,7 @@ def run_action(
     sandbox: SandboxProvider | None = None,
     pr_publisher: PRPublisher | None = None,
     github_client: httpx.Client | None = None,
+    telemetry_client: httpx.Client | None = None,
 ) -> int:
     source = os.environ if env is None else env
     inputs = parse_action_inputs(source)
@@ -418,6 +480,7 @@ def run_action(
     risk_level = result.risk_assessment.level.value if result.risk_assessment else ""
     proof_sha = result.proof_bundle.bundle_sha256 if result.proof_bundle else ""
     pr_url = ""
+    bot_commit_sha: str | None = None
     patch_path = ""
     pr_error: str | None = None
 
@@ -478,6 +541,7 @@ def run_action(
                     if not pr_result.dry_run and pr_result.pr_url:
                         effective_status = RunStatus.PR_OPENED.value
                         pr_url = pr_result.pr_url
+                        bot_commit_sha = pr_result.bot_commit_sha
                     elif result.final_diff:
                         patch_path = _write_patch_artifact(working_dir, result.final_diff)
                 except (httpx.HTTPError, ValueError) as exc:
@@ -515,6 +579,24 @@ def run_action(
             pr_error=pr_error,
         ),
     )
+
+    if (
+        inputs.control_plane_url
+        and inputs.control_plane_token is not None
+        and result.proof_bundle is not None
+    ):
+        _post_action_telemetry(
+            control_plane_url=inputs.control_plane_url,
+            control_plane_token=inputs.control_plane_token.get_secret_value(),
+            run_id=run_id,
+            repo_id=workspace.repo_id,
+            status_value=effective_status,
+            risk_level=risk_level,
+            result=result,
+            pr_url=pr_url,
+            bot_commit_sha=bot_commit_sha,
+            client=telemetry_client,
+        )
 
     repro_net = (
         result.proof_bundle.reproduction.network_disabled

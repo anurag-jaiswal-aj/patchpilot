@@ -5,12 +5,14 @@
 [![GitHub Action v1](https://img.shields.io/badge/GitHub%20Action-v1-111111?style=for-the-badge&logo=github)](action.yml)
 
 - **Control Plane (Live + Instant Replay Mode):** https://patchpilot.anuragjaiswal.me
-- **FastAPI SSE API:** https://patchpilot-api-8jx8.onrender.com (`/health`, `/api/fixtures`, `/api/runs`)
-- **Live Proof-Carrying Draft PR Example:** https://github.com/anurag-jaiswal-aj/patchpilot-action-demo/pull/1 (opened autonomously by `anurag-jaiswal-aj/patchpilot@v1`)
+- **FastAPI SSE API:** https://patchpilot-api-8jx8.onrender.com (`/health`, `/api/fixtures`, `/api/runs`, `/api/metrics/outcomes`, `/api/public-key`)
+- **Live Proof-Carrying Draft PR Examples:** [Python `pull/2`](https://github.com/anurag-jaiswal-aj/patchpilot-action-demo/pull/2) (`network_disabled: true`, `isolation_mode: linux_netns`) & [early `pull/1`](https://github.com/anurag-jaiswal-aj/patchpilot-action-demo/pull/1) (opened autonomously by `anurag-jaiswal-aj/patchpilot@v1`)
 
-Autonomous CI & production incident remediation agent built on a strict **\$0 stack**.
+Autonomous **multi-language** (Python `pytest` + TypeScript/JavaScript `vitest`, `jest`, `node --test`) CI & production incident remediation agent built on a strict **\$0 stack** (`v1.7.0`).
 
-PatchPilot ingests a failing test trace, retrieves relevant source files using AST-chunked hybrid search (`pgvector` + code-aware Postgres FTS + RRF), **reproduces the exact failure inside an isolated sandbox before generating any patch**, proposes minimal source-only fixes under hard step/retry/time budgets, verifies the full suite in a fresh sandbox, evaluates a deterministic Risk Gate, and either opens a Draft PR or pauses for Human-in-the-Loop (HITL) approval.
+PatchPilot ingests a failing test trace, retrieves relevant source files using local-first AST/BM25 (`~2ms` on small repos, `44–92ms` on real TS/JS repos) or hybrid `pgvector` + code-aware FTS + RRF with traceback-pinning and 1-hop import-graph expansion (including JSONC `tsconfig.json` path aliases), **reproduces the exact failure inside an isolated sandbox before generating any patch**, runs bounded read-only investigation (`investigate`), applies line-scoped 3-tier anchored patches under hard step/retry/time budgets, verifies in a fresh sandbox, executes an independent cross-model audit, emits **Ed25519-signed `ProofBundle` cards**, tracks live GitHub PR merge outcomes, and either opens a Draft PR or pauses for Human-in-the-Loop (HITL) approval.
+
+**Verified on 16 real upstream open-source bug-fix commits (`4/10` Python + `3/6` TS/JS):** **`7/16` solved (`43.8%`)**, **`14/16` valid patches (`87.5%`)**, **`16/16` reproduced (`100.0%`)** on a \$0 free-tier LLM stack (see full benchmark tables below).
 
 ![PatchPilot Control Plane Demo](docs/demo.gif)
 
@@ -41,15 +43,15 @@ flowchart LR
 ## Core Engineering Guarantees
 
 - **Reproduce-Before-Fix:** Patch generation is structurally blocked unless a failing test reproduces the expected exception inside an isolated sandbox. Unreproducible/flaky incidents abort cleanly with `0` patch calls.
-- **Sandbox Isolation:** Untrusted code never executes on the host API process. Four `SandboxProvider` backends share path-traversal guards, `64 KiB` output caps, `<= 60s` timeouts, and guaranteed cleanup:
-  - **Local (`docker`):** `network_disabled=True`, `256m` RAM/no swap, `0.5` CPU, `pids_limit=64`, `cap_drop=["ALL"]`, `no-new-privileges`, non-root user, `kill()` before `logs()`, `remove(force=True)` in `finally`.
-  - **Cloud Production (`vercel`):** Vercel Sandbox (`vercel/sandbox/python:3.14`, `persistent=False`, `destroy=True`) — installs `pytest` on a clean empty microVM first, locks `NetworkPolicy.deny_all()`, and **only then** uploads untrusted `workspace_files` with a minimal scrubbed env.
+- **Multi-Language Sandbox Isolation & Zero-Trust Quarantine:** Untrusted code never executes on the host API process. Four `SandboxProvider` backends support Python (`pytest`) and TypeScript/JavaScript (`vitest`, `jest`, `node --test`) with path-traversal guards, `64 KiB` output caps, `<= 60s` timeouts, two-phase dependency quarantine (Python `--only-binary :all:`, Node `--ignore-scripts --legacy-peer-deps`), and guaranteed cleanup:
+  - **Local (`docker`):** `patchpilot-sandbox:py313` (`256m`/`64` PIDs, `network_disabled=True`) and `patchpilot-sandbox:node22` (two-phase named-volume quarantine, `network_mode="none"`, `512m`/`128` PIDs, read-only package symlinks inside writable `/workspace/node_modules`).
+  - **Cloud Production (`vercel`):** Vercel Sandbox (`vercel/sandbox/python:3.14` / Node 22, `persistent=False`, `destroy=True`) — installs quarantined dependencies on a clean empty microVM first, locks `NetworkPolicy.deny_all()`, and **only then** uploads untrusted `workspace_files` with a minimal scrubbed env.
   - **Cloud Alternative (`e2b`):** E2B Firecracker microVMs (`allow_internet_access=False`, `sandbox.kill()` in `finally`).
-  - **GitHub Action (`ci_runner`):** Ephemeral GitHub Actions runners only (`GITHUB_ACTIONS=true`; forbidden in FastAPI). Temp directory copy, secret-scrubbed allowlist env, consumer Python venv preservation, process-group `SIGKILL` on timeout, and honest `network_disabled: false` inside `ProofBundle`.
-- **Hard Budgets:** Max `11` graph steps (`1` node = `1` step; `patch` pre-checks `>= 4` remaining steps for `patch + verify + audit + risk_gate`), max `3` patch retries (or lower via `.patchpilot.yml`), and `120s` total wall-clock cap.
-- **Policy-as-Code, Flaky Guard, Auditor & Proof Bundles:** Optional `.patchpilot.yml` / `.patchpilot.yaml` enforces custom churn thresholds, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, and `strict_audit` (invalid policy files fall back to defaults and fail closed to `HIGH` risk). Verified patches undergo independent cross-model diff auditing (no self-grading) and emit tamper-evident canonical SHA-256 `ProofBundle` cards persisted to Postgres `JSONB` and rendered inside Draft PR bodies.
-- **Two-Layer Prompt-Injection Defense:** Untrusted traces, stdout, and stderr are escaped and delimited in `<untrusted_test_output>...</untrusted_test_output>` tags with explicit data-only system instructions, backed by deterministic `validate_patch_edits` checks refusing test-file edits and path traversal.
-- **Atomic HITL & Replayable SSE:** Conditional `UPDATE ... WHERE status = ANY(...)` prevents duplicate PRs under concurrent `approve`/`reject` requests. Every graph event is persisted synchronously with gap-free monotonic `seq` via `pg_advisory_xact_lock` before broadcast to live SSE queues.
+  - **GitHub Action (`ci_runner`):** Ephemeral GitHub Actions runners only (`GITHUB_ACTIONS=true`; forbidden in FastAPI). Temp directory copy, secret-scrubbed allowlist env, **Linux kernel network namespace isolation (`unshare --net` / `sudo -n unshare --net -- setpriv`, recorded honestly as `isolation_mode: linux_netns` with `network_disabled: true`)**, consumer runtime preservation, process-group `SIGKILL` on timeout, and honest fallback to `host_process` if netns is unavailable.
+- **Hard Budgets & Bounded Investigation:** Max `13` graph steps (`1` node = `1` step), bounded read-only `investigate` loop (max 4 calls / 2 turns / 18s / 12k chars), `start_line`/`end_line` scoped 3-tier anchor matching, max `3` patch retries (or lower via `.patchpilot.yml`), and `120s` local / `180s` cloud wall-clock cap.
+- **Policy-as-Code, Flaky Guard, Auditor & Ed25519 Proof Bundles:** Optional `.patchpilot.yml` / `.patchpilot.yaml` enforces custom churn thresholds, `require_approval_paths`, `forbidden_paths`, `require_network_isolation`, `max_retries`, `flaky_check_runs`, and `strict_audit` (invalid policy files fall back to defaults and fail closed to `HIGH` risk). Verified patches undergo independent cross-model diff auditing (no self-grading) and emit tamper-evident canonical SHA-256 + **Ed25519-signed `ProofBundle`** cards (`GET /api/public-key`, `patchpilot verify-proof`).
+- **Two-Layer Prompt-Injection Defense:** Untrusted traces, stdout, and stderr are escaped and delimited in `<untrusted_test_output>...</untrusted_test_output>` tags with explicit data-only system instructions, backed by deterministic `validate_patch_edits` checks refusing test-file, lockfile, config, and `.patchpilot.yml` edits plus path traversal.
+- **Atomic HITL, Live PR Outcome Sync & Zero-Jank SSE:** Conditional `UPDATE ... WHERE status = ANY(...)` prevents duplicate PRs under concurrent `approve`/`reject` requests. Every graph event is persisted synchronously with gap-free monotonic `seq` via `pg_advisory_xact_lock` before broadcast to live SSE queues. The dashboard probes `/health` cleanly before booting into Live Mode (zero Replay-first flash), displays `by_language` telemetry, and supports opt-in GitHub Action ingest (`POST /api/runs/ingest-action`) + rate-limited bulk PR sync (`POST /api/metrics/sync-prs`).
 - **\$0 Free-Tier Resilience:** In-process token-bucket rate limiters, per-call HTTP timeouts clamped to remaining deadline, hidden SDK retries disabled (`attempts=1`, `max_retries=0`), capped exponential backoff + jitter on `429`/`5xx`/timeouts, Groq fallback, and single-key Gemini downgrade fallback.
 
 ---
@@ -92,7 +94,8 @@ permissions:
 - **Honest isolation proofs:** Because GitHub Actions runner VMs allow outbound networking, `ci_runner` records `network_disabled: false` inside the `ProofBundle` (whereas Docker, Vercel Sandbox, and E2B record `network_disabled: true`).
 - **Strict HITL safety:** `LOW`-risk verified patches open a Draft PR automatically with a Proof-Carrying PR Card. `HIGH`-risk patches **never** auto-open a PR — PatchPilot saves `.patchpilot/remediation.patch` and renders the full Proof Card + diff preview inside `$GITHUB_STEP_SUMMARY`.
 - **Policy-as-Code:** Add an optional `.patchpilot.yml` (or `.patchpilot.yaml`) at your repo root to customize `max_files_touched`, `max_lines_changed`, `max_lines_deleted`, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, and `strict_audit`.
-- **Available release tags:** `@v1` (floating major tag) and pinned versions (`@v1.0.0`, `@v1.0.1`).
+- **Available release tags:** `@v1` (floating major tag) and pinned versions (`@v1.0.0`, `@v1.0.1`, `@v1.5.0`, `@v1.6.0`, `@v1.7.0`).
+- **Opt-in Control Plane telemetry:** Pass `control-plane-url` and `control-plane-token` to POST sanitized `ProofBundle` + Draft PR metadata to `POST /api/runs/ingest-action` (best-effort, 10s timeout, never fails CI).
 
 ---
 

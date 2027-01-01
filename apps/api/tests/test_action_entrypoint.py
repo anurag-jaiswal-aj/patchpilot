@@ -96,6 +96,7 @@ class _SpyPRPublisher(PRPublisher):
             title=f"fix({run.fixture_id})",
             body="proof card",
             dry_run=False,
+            bot_commit_sha="deadbeef1234",
         )
 
 
@@ -403,3 +404,130 @@ def test_action_and_example_workflow_yaml_are_valid_and_injection_safe() -> None
     assert "permissions" in workflow_doc
     assert workflow_doc["permissions"]["pull-requests"] == "write"
     assert "jobs" in workflow_doc
+
+
+def test_action_posts_sanitized_telemetry_and_tolerates_ingest_failure(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import httpx
+
+    repo = _setup_repo(tmp_path, "src/calc.py")
+    log_file = tmp_path / "fail.log"
+    log_file.write_text("FAILED tests/test_calc.py::test_calc - AssertionError\n")
+    gh_out = tmp_path / "github_output.txt"
+    gh_sum = tmp_path / "step_summary.md"
+
+    def _make_router() -> _FakeRouter:
+        return _FakeRouter(
+            triage=TriageResult(
+                exception_type="AssertionError",
+                error_message_snippet="assert 1 == 2",
+                failing_test_id="tests/test_calc.py::test_calc",
+                suspected_files=["src/calc.py"],
+                summary="Wrong return value",
+            ),
+            patch=PatchProposal(
+                rationale="Return 2",
+                edits=[
+                    FileEdit(
+                        path="src/calc.py",
+                        updated_content="def calc() -> int:\n    return 2\n",
+                    )
+                ],
+            ),
+        )
+
+    captured: list[tuple[str, str, dict[str, Any], str]] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        raw = request.content.decode("utf-8")
+        captured.append(
+            (
+                str(request.url),
+                request.headers.get("Authorization", ""),
+                json.loads(raw),
+                raw,
+            )
+        )
+        return httpx.Response(201, json={"id": "ok"})
+
+    base_env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_REPOSITORY": "acme/repo",
+        "GITHUB_REF_NAME": "main",
+        "GITHUB_REF_TYPE": "branch",
+        "GITHUB_OUTPUT": str(gh_out),
+        "GITHUB_STEP_SUMMARY": str(gh_sum),
+        "INPUT_GEMINI_API_KEY": "SUPER_SECRET_GEMINI_KEY",
+        "INPUT_GITHUB_TOKEN": "SUPER_SECRET_GH_TOKEN",
+        "INPUT_CONTROL_PLANE_URL": "https://cp.example.com/",
+        "INPUT_CONTROL_PLANE_TOKEN": "SUPER_SECRET_CP_TOKEN",
+        "INPUT_WORKING_DIRECTORY": "repo",
+        "INPUT_FAILURE_LOG": str(log_file),
+        "INPUT_FLAKY_CHECK": "false",
+        "INPUT_OPEN_PR": "true",
+        "INPUT_SANDBOX": "ci_runner",
+    }
+
+    gh_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=[]))
+    with (
+        httpx.Client(transport=gh_transport) as gh_client,
+        httpx.Client(transport=httpx.MockTransport(_ok_handler)) as tel_client,
+    ):
+        code = run_action(
+            env=base_env,
+            router=_make_router(),
+            sandbox=_FakeSandbox([_fail_result(), _pass_result()]),
+            pr_publisher=_SpyPRPublisher(),
+            github_client=gh_client,
+            telemetry_client=tel_client,
+        )
+    assert code == 0
+    assert len(captured) == 1
+    url, auth_header, body, raw_body = captured[0]
+    assert url == "https://cp.example.com/api/runs/ingest-action"
+    assert auth_header == "Bearer SUPER_SECRET_CP_TOKEN"
+    assert body["pr_url"] == "https://github.com/acme/repo/pull/77"
+    assert body["bot_commit_sha"] == "deadbeef1234"
+    assert body["proof_bundle"] is not None
+    assert "SUPER_SECRET_GEMINI_KEY" not in raw_body
+    assert "SUPER_SECRET_GH_TOKEN" not in raw_body
+    assert "SUPER_SECRET_CP_TOKEN" not in raw_body
+
+    # Ingest timeout / HTTP 500 must NEVER fail the consumer CI job.
+    def _timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("control plane unreachable")
+
+    with (
+        httpx.Client(transport=gh_transport) as gh_client,
+        httpx.Client(transport=httpx.MockTransport(_timeout_handler)) as tel_client,
+    ):
+        code_timeout = run_action(
+            env=base_env,
+            router=_make_router(),
+            sandbox=_FakeSandbox([_fail_result(), _pass_result()]),
+            pr_publisher=_SpyPRPublisher(),
+            github_client=gh_client,
+            telemetry_client=tel_client,
+        )
+    assert code_timeout == 0
+
+    with (
+        httpx.Client(transport=gh_transport) as gh_client,
+        httpx.Client(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="boom"))
+        ) as tel_client,
+    ):
+        code_500 = run_action(
+            env=base_env,
+            router=_make_router(),
+            sandbox=_FakeSandbox([_fail_result(), _pass_result()]),
+            pr_publisher=_SpyPRPublisher(),
+            github_client=gh_client,
+            telemetry_client=tel_client,
+        )
+    assert code_500 == 0
+    assert repo.exists()

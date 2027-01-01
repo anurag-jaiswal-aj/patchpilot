@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -16,7 +17,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
@@ -58,7 +59,12 @@ from integrations.github_repo import (
     parse_public_github_repo,
     validate_git_ref,
 )
-from integrations.proof_bundle import derive_public_key_info
+from integrations.proof_bundle import (
+    derive_public_key_info,
+    sign_proof_bundle,
+    verify_proof_bundle,
+    verify_proof_signature,
+)
 from observability.langfuse_tracer import RunTracer, build_tracer
 from resilience import SlidingWindowRateLimiter
 from retrieval.embeddings import GeminiEmbeddingProvider
@@ -442,6 +448,32 @@ def _build_default_retriever(settings: Settings, *, hybrid: bool) -> CodeRetriev
     )
 
 
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+
+class ActionIngestRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str | None = None
+    fixture_id: str = Field(min_length=1, max_length=120)
+    repo_url: str | None = Field(default=None, max_length=256)
+    status: RunStatus
+    risk_level: RiskLevel | None = None
+    risk_reasons: list[str] = Field(default_factory=list, max_length=30)
+    final_diff: str = Field(default="", max_length=64_000)
+    pr_url: str | None = Field(default=None, max_length=300)
+    bot_commit_sha: str | None = Field(default=None, max_length=64)
+    usage_json: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
+    proof_bundle: ProofBundle
+
+
+def _signing_key_id(settings: Settings) -> str | None:
+    secret = settings.patchpilot_signing_private_key
+    if secret is not None and secret.get_secret_value().strip():
+        return derive_public_key_info(secret.get_secret_value())["key_id"]
+    return None
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -476,6 +508,7 @@ def create_app(
             window_seconds=3600.0,
         )
     )
+    sync_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60.0)
     hub = RunEventHub()
     tasks: set[asyncio.Task[None]] = set()
 
@@ -830,50 +863,26 @@ def create_app(
         info = derive_public_key_info(secret.get_secret_value())
         return {"configured": True, **info}
 
-    @app.get("/api/metrics/outcomes", response_model=OutcomeMetrics)
-    async def get_outcome_metrics() -> OutcomeMetrics:
-        metrics = repo.get_outcome_metrics()
-        secret = cfg.patchpilot_signing_private_key
-        key_id: str | None = None
-        if secret is not None and secret.get_secret_value().strip():
-            key_id = derive_public_key_info(secret.get_secret_value())["key_id"]
-        return metrics.model_copy(update={"signing_key_id": key_id})
-
-    @app.post("/api/runs/{run_id}/sync-pr", response_model=PROutcomeRecord)
-    async def sync_run_pr(run_id: str) -> PROutcomeRecord:
-        run = repo.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
-        if not run.pr_url:
-            raise HTTPException(status_code=400, detail="Run has no GitHub PR URL to sync")
-        try:
-            owner, pr_repo, pr_number = parse_github_pr_url(run.pr_url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
+    def _github_headers() -> dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "PatchPilot/1.3",
+            "User-Agent": "PatchPilot/1.7",
         }
         if cfg.github_token and cfg.github_token.get_secret_value():
             headers["Authorization"] = f"Bearer {cfg.github_token.get_secret_value()}"
+        return headers
 
-        try:
-            async with httpx.AsyncClient(
-                base_url="https://api.github.com",
-                headers=headers,
-                transport=github_transport,
-                timeout=10.0,
-            ) as client:
-                resp = await client.get(f"/repos/{owner}/{pr_repo}/pulls/{pr_number}")
-                resp.raise_for_status()
-                data = resp.json()
-        except httpx.HTTPError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"GitHub PR sync failed: {exc}",
-            ) from exc
+    async def _sync_single_pr(
+        client: httpx.AsyncClient,
+        *,
+        run_id: str,
+        pr_url: str,
+    ) -> PROutcomeRecord:
+        owner, pr_repo, pr_number = parse_github_pr_url(pr_url)
+        resp = await client.get(f"/repos/{owner}/{pr_repo}/pulls/{pr_number}")
+        resp.raise_for_status()
+        data = resp.json()
 
         merged = bool(data.get("merged", False))
         raw_state = str(data.get("state", "open")).upper()
@@ -889,11 +898,11 @@ def create_app(
         bot_sha = existing.bot_commit_sha if existing else None
         human_edited = bool(bot_sha and head_sha and head_sha != bot_sha)
 
-        record = repo.upsert_pr_outcome(
+        return repo.upsert_pr_outcome(
             run_id=run_id,
             repo=f"{owner}/{pr_repo}",
             pr_number=pr_number,
-            pr_url=run.pr_url,
+            pr_url=pr_url,
             pr_state=pr_state,
             is_draft=is_draft,
             merged=merged,
@@ -901,7 +910,160 @@ def create_app(
             bot_commit_sha=bot_sha,
             head_commit_sha=head_sha,
         )
-        return record
+
+    @app.get("/api/metrics/outcomes", response_model=OutcomeMetrics)
+    async def get_outcome_metrics() -> OutcomeMetrics:
+        metrics = repo.get_outcome_metrics()
+        return metrics.model_copy(update={"signing_key_id": _signing_key_id(cfg)})
+
+    @app.post("/api/metrics/sync-prs", response_model=OutcomeMetrics)
+    async def sync_all_prs(request: Request) -> OutcomeMetrics:
+        client_ip = _extract_client_ip(request, trust_proxy_headers=cfg.trust_proxy_headers)
+        if not sync_limiter.allow(client_ip):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="PR sync rate limit exceeded (10/min)",
+            )
+        tracked = repo.list_pr_outcomes(limit=10)
+        if tracked:
+            async with httpx.AsyncClient(
+                base_url="https://api.github.com",
+                headers=_github_headers(),
+                transport=github_transport,
+                timeout=10.0,
+            ) as client:
+                for item in tracked:
+                    try:
+                        await _sync_single_pr(client, run_id=item.run_id, pr_url=item.pr_url)
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.warning(
+                            "Bulk PR sync skipped run_id=%s (%s)", item.run_id, exc
+                        )
+        metrics = repo.get_outcome_metrics()
+        return metrics.model_copy(update={"signing_key_id": _signing_key_id(cfg)})
+
+    @app.post(
+        "/api/runs/ingest-action",
+        status_code=status.HTTP_201_CREATED,
+        response_model=RunRecord,
+    )
+    async def ingest_action_run(
+        body: ActionIngestRequest,
+        authorization: str | None = Header(default=None),
+    ) -> RunRecord:
+        token_secret = cfg.patchpilot_api_token
+        if token_secret is None or not token_secret.get_secret_value():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="PATCHPILOT_API_TOKEN must be configured for action ingest",
+            )
+        expected = f"Bearer {token_secret.get_secret_value()}"
+        if not authorization or not hmac.compare_digest(authorization, expected):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing bearer token",
+            )
+
+        bundle = body.proof_bundle
+        if not verify_proof_bundle(bundle):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or tampered ProofBundle SHA-256 hash",
+            )
+        if bundle.signature is not None:
+            sig_ok, sig_reason = verify_proof_signature(bundle)
+            if not sig_ok:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid ProofBundle signature: {sig_reason}",
+                )
+        elif (
+            cfg.patchpilot_signing_private_key is not None
+            and cfg.patchpilot_signing_private_key.get_secret_value().strip()
+        ):
+            bundle = sign_proof_bundle(
+                bundle, cfg.patchpilot_signing_private_key.get_secret_value()
+            )
+
+        run_id = body.run_id.strip() if body.run_id else uuid4().hex
+        if not _SAFE_RUN_ID_RE.match(run_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid run_id format",
+            )
+
+        parsed_pr: tuple[str, str, int] | None = None
+        if body.pr_url and body.pr_url.strip():
+            try:
+                parsed_pr = parse_github_pr_url(body.pr_url.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+
+        existing = repo.get_run(run_id)
+        if existing is None:
+            repo.create_run(
+                run_id,
+                fixture_id=body.fixture_id,
+                status=body.status,
+                repo_url=body.repo_url,
+            )
+        updated = repo.update_run(
+            run_id,
+            status=body.status,
+            risk_level=body.risk_level,
+            risk_reasons=body.risk_reasons,
+            final_diff=body.final_diff,
+            pr_url=body.pr_url.strip() if body.pr_url and body.pr_url.strip() else None,
+            usage_json=body.usage_json,
+            proof_bundle_json=bundle.model_dump(mode="json"),
+        )
+        if parsed_pr is not None and body.pr_url:
+            owner, pr_repo, pr_number = parsed_pr
+            repo.upsert_pr_outcome(
+                run_id=run_id,
+                repo=f"{owner}/{pr_repo}",
+                pr_number=pr_number,
+                pr_url=body.pr_url.strip(),
+                pr_state="OPEN",
+                is_draft=True,
+                merged=False,
+                bot_commit_sha=body.bot_commit_sha,
+                head_commit_sha=body.bot_commit_sha,
+            )
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to persist ingested run",
+            )
+        return updated
+
+    @app.post("/api/runs/{run_id}/sync-pr", response_model=PROutcomeRecord)
+    async def sync_run_pr(run_id: str) -> PROutcomeRecord:
+        run = repo.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if not run.pr_url:
+            raise HTTPException(status_code=400, detail="Run has no GitHub PR URL to sync")
+        try:
+            parse_github_pr_url(run.pr_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            async with httpx.AsyncClient(
+                base_url="https://api.github.com",
+                headers=_github_headers(),
+                transport=github_transport,
+                timeout=10.0,
+            ) as client:
+                return await _sync_single_pr(client, run_id=run_id, pr_url=run.pr_url)
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"GitHub PR sync failed: {exc}",
+            ) from exc
 
     @app.get("/api/fixtures", response_model=list[FixtureInfo])
     async def list_fixtures() -> list[FixtureInfo]:

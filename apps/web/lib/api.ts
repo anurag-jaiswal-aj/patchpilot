@@ -83,8 +83,16 @@ async function requestJson<T>(
   path: string,
   options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
-  const { timeoutMs = 8000, ...init } = options;
+  const { timeoutMs = 8000, signal: callerSignal, ...init } = options;
   const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(`${getApiBaseUrl()}${path}`, {
@@ -99,24 +107,33 @@ async function requestJson<T>(
     return (await resp.json()) as T;
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
 }
 
-export function fetchHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>("/health", { timeoutMs: 4000 });
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
 }
 
-export function fetchFixtures(): Promise<FixtureInfo[]> {
-  return requestJson<FixtureInfo[]>("/api/fixtures", { timeoutMs: 5000 });
+export function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  return requestJson<HealthResponse>("/health", { timeoutMs: 8000, signal });
 }
 
-export function fetchRuns(limit = 50): Promise<RunSummary[]> {
-  return requestJson<RunSummary[]>(`/api/runs?limit=${limit}`, { timeoutMs: 5000 });
+export function fetchFixtures(signal?: AbortSignal): Promise<FixtureInfo[]> {
+  return requestJson<FixtureInfo[]>("/api/fixtures", { timeoutMs: 5000, signal });
 }
 
-export function fetchRunDetail(runId: string): Promise<RunDetailResponse> {
+export function fetchRuns(limit = 50, signal?: AbortSignal): Promise<RunSummary[]> {
+  return requestJson<RunSummary[]>(`/api/runs?limit=${limit}`, { timeoutMs: 6000, signal });
+}
+
+export function fetchRunDetail(
+  runId: string,
+  signal?: AbortSignal
+): Promise<RunDetailResponse> {
   return requestJson<RunDetailResponse>(`/api/runs/${encodeURIComponent(runId)}`, {
     timeoutMs: 6000,
+    signal,
   });
 }
 
@@ -188,8 +205,15 @@ export function rejectRun(runId: string, note: string, token?: string): Promise<
   });
 }
 
-export function fetchOutcomeMetrics(): Promise<OutcomeMetrics> {
-  return requestJson<OutcomeMetrics>("/api/metrics/outcomes", { timeoutMs: 5000 });
+export function fetchOutcomeMetrics(signal?: AbortSignal): Promise<OutcomeMetrics> {
+  return requestJson<OutcomeMetrics>("/api/metrics/outcomes", { timeoutMs: 6000, signal });
+}
+
+export function syncAllPrs(): Promise<OutcomeMetrics> {
+  return requestJson<OutcomeMetrics>("/api/metrics/sync-prs", {
+    method: "POST",
+    timeoutMs: 20000,
+  });
 }
 
 export function syncRunPr(runId: string): Promise<PROutcomeRecord> {

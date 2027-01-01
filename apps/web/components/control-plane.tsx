@@ -1,15 +1,17 @@
 "use client";
 
 import { AlertCircle } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   approveRun,
   fetchHealth,
   fetchOutcomeMetrics,
   fetchRunDetail,
   fetchRuns,
+  isAbortError,
   rejectRun,
   subscribeRunEvents,
+  syncAllPrs,
   syncRunPr,
 } from "@/lib/api";
 import { createDemoRuns } from "@/lib/demo-runs";
@@ -68,9 +70,11 @@ export function ControlPlane() {
     [baseDemoRuns]
   );
 
-  const [mode, setMode] = useState<Mode>("replay");
+  const [bootState, setBootState] = useState<"connecting" | "online" | "offline">("connecting");
+  const [mode, setMode] = useState<Mode>("live");
   const [apiOnline, setApiOnline] = useState(false);
   const [fallbackBanner, setFallbackBanner] = useState<string | null>(null);
+  const bootAbortRef = useRef<AbortController | null>(null);
 
   const [liveRuns, setLiveRuns] = useState<RunSummary[]>([]);
   const [selectedLiveRun, setSelectedLiveRun] = useState<RunRecord | null>(null);
@@ -78,9 +82,7 @@ export function ControlPlane() {
   const [isStreaming, setIsStreaming] = useState(false);
 
   const [demoOverrides, setDemoOverrides] = useState<Record<string, DemoRunSnapshot>>({});
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(
-    defaultDemoRun?.run.id ?? null
-  );
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [replayIndex, setReplayIndex] = useState<number>(defaultDemoRun?.events.length ?? 0);
   const [isPlaying, setIsPlaying] = useState(false);
 
@@ -92,52 +94,99 @@ export function ControlPlane() {
   const [metrics, setMetrics] = useState<OutcomeMetrics | null>(null);
   const [syncedPr, setSyncedPr] = useState<PROutcomeRecord | null>(null);
   const [syncingPr, setSyncingPr] = useState(false);
+  const [syncingAllPrs, setSyncingAllPrs] = useState(false);
 
   const activeDemoSnapshots = useMemo<DemoRunSnapshot[]>(
     () => baseDemoRuns.map((snapshot) => demoOverrides[snapshot.run.id] ?? snapshot),
     [baseDemoRuns, demoOverrides]
   );
 
+  const openReplayFallback = useCallback(
+    (banner: string | null) => {
+      setMode("replay");
+      setSelectedRunId(defaultDemoRun?.run.id ?? null);
+      setReplayIndex(defaultDemoRun?.events.length ?? 0);
+      setFallbackBanner(banner);
+    },
+    [defaultDemoRun]
+  );
+
   const loadLiveRuns = useCallback(
-    async ({ allowAutoSwitch }: { allowAutoSwitch: boolean }) => {
+    async ({
+      allowAutoSwitch,
+      signal,
+    }: {
+      allowAutoSwitch: boolean;
+      signal?: AbortSignal;
+    }) => {
       try {
-        await fetchHealth();
+        await fetchHealth(signal);
+        if (signal?.aborted) {
+          return;
+        }
+        setBootState("online");
         setApiOnline(true);
-        const runs = await fetchRuns();
+        const [runs, outcomeMetrics] = await Promise.all([
+          fetchRuns(50, signal),
+          fetchOutcomeMetrics(signal).catch((err: unknown) => {
+            if (isAbortError(err)) {
+              throw err;
+            }
+            return null;
+          }),
+        ]);
+        if (signal?.aborted) {
+          return;
+        }
         setLiveRuns(runs);
-        fetchOutcomeMetrics()
-          .then(setMetrics)
-          .catch(() => setMetrics(null));
+        if (outcomeMetrics) {
+          setMetrics(outcomeMetrics);
+        }
         if (allowAutoSwitch) {
           if (runs.length > 0) {
             setMode("live");
             setSelectedRunId(runs[0]?.id ?? null);
             setFallbackBanner(null);
           } else {
-            setMode("replay");
-            setFallbackBanner("FastAPI is online with 0 persisted runs — showing Replay Mode demo traces.");
+            openReplayFallback(
+              "FastAPI is online with 0 persisted runs — showing Replay Mode demo traces."
+            );
           }
         }
-      } catch {
+      } catch (err: unknown) {
+        if (isAbortError(err) || signal?.aborted) {
+          return;
+        }
+        setBootState("offline");
         setApiOnline(false);
         if (allowAutoSwitch) {
-          setMode("replay");
-          setFallbackBanner(
+          openReplayFallback(
             "Interactive Replay Mode — exploring captured production traces with zero cold start. Connect a FastAPI backend for live runs."
           );
         }
       }
     },
-    []
+    [openReplayFallback]
   );
 
   useEffect(() => {
-    void loadLiveRuns({ allowAutoSwitch: true });
+    const controller = new AbortController();
+    bootAbortRef.current = controller;
+    void loadLiveRuns({ allowAutoSwitch: true, signal: controller.signal });
+    return () => {
+      controller.abort();
+      if (bootAbortRef.current === controller) {
+        bootAbortRef.current = null;
+      }
+    };
   }, [loadLiveRuns]);
 
-  const refreshLiveRunDetail = useCallback(async (runId: string) => {
+  const refreshLiveRunDetail = useCallback(async (runId: string, signal?: AbortSignal) => {
     try {
-      const detail = await fetchRunDetail(runId);
+      const detail = await fetchRunDetail(runId, signal);
+      if (signal?.aborted) {
+        return null;
+      }
       const mergedRun: RunRecord = {
         ...detail.run,
         proof_bundle_json: detail.proof_bundle ?? detail.run.proof_bundle_json ?? null,
@@ -161,11 +210,12 @@ export function ControlPlane() {
       return;
     }
     setDecisionError(null);
+    const controller = new AbortController();
     let cancelled = false;
     let unsubscribe: (() => void) | null = null;
 
     void (async () => {
-      const detail = await refreshLiveRunDetail(selectedRunId);
+      const detail = await refreshLiveRunDetail(selectedRunId, controller.signal);
       if (cancelled || !detail) {
         return;
       }
@@ -195,6 +245,7 @@ export function ControlPlane() {
 
     return () => {
       cancelled = true;
+      controller.abort();
       setIsStreaming(false);
       unsubscribe?.();
     };
@@ -429,6 +480,7 @@ export function ControlPlane() {
     <div className="flex min-h-screen bg-black text-neutral-100">
       <Sidebar
         mode={mode}
+        bootState={bootState}
         apiOnline={apiOnline}
         runs={sidebarRuns}
         selectedRunId={activeRun?.id ?? selectedRunId}
@@ -456,9 +508,42 @@ export function ControlPlane() {
           </div>
         ) : null}
 
-        {apiOnline && metrics ? <TelemetryStrip metrics={metrics} /> : null}
+        {apiOnline && metrics ? (
+          <TelemetryStrip
+            metrics={metrics}
+            syncing={syncingAllPrs}
+            onSyncPrs={() => {
+              setSyncingAllPrs(true);
+              syncAllPrs()
+                .then(setMetrics)
+                .catch(() => {})
+                .finally(() => setSyncingAllPrs(false));
+            }}
+          />
+        ) : null}
 
-        {!activeRun ? (
+        {bootState === "connecting" && mode === "live" && !activeRun ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-4 p-12 font-mono text-xs">
+            <div className="inline-flex items-center gap-2 border border-neutral-800 bg-[#0a0a0a] px-4 py-2 text-neutral-300">
+              <span className="h-2 w-2 animate-pulse bg-emerald-400" />
+              <span>Waking API &amp; connecting to Neon telemetry...</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                bootAbortRef.current?.abort();
+                setBootState("offline");
+                setApiOnline(false);
+                openReplayFallback(
+                  "Interactive Replay Mode — exploring captured production traces while the API wakes."
+                );
+              }}
+              className="border border-neutral-700 bg-black px-3 py-1.5 text-[11px] tracking-wider text-neutral-200 uppercase transition-colors hover:border-neutral-400 hover:text-white"
+            >
+              Open Replay
+            </button>
+          </div>
+        ) : !activeRun ? (
           <div className="flex flex-1 items-center justify-center p-12 font-mono text-xs text-neutral-500">
             Select a run from the sidebar or switch to Replay Mode.
           </div>
