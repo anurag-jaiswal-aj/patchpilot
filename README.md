@@ -1,8 +1,11 @@
 # PatchPilot
 
-[![Live Demo (Instant Replay Mode)](https://img.shields.io/badge/Live%20Demo-Instant%20Replay%20Mode-10b981?style=for-the-badge)](https://patchpilot.anuragjaiswal.me)
+[![Live Control Plane](https://img.shields.io/badge/Live%20Control%20Plane-patchpilot.anuragjaiswal.me-10b981?style=for-the-badge)](https://patchpilot.anuragjaiswal.me)
+[![FastAPI SSE API](https://img.shields.io/badge/API-Render%20Free-0ea5e9?style=for-the-badge)](https://patchpilot-api-8jx8.onrender.com/health)
+[![GitHub Action v1](https://img.shields.io/badge/GitHub%20Action-v1-111111?style=for-the-badge&logo=github)](action.yml)
 
-**[Try the Live Control Plane (Instant Replay Mode) → https://patchpilot.anuragjaiswal.me](https://patchpilot.anuragjaiswal.me)**
+- **Control Plane (Live + Instant Replay Mode):** https://patchpilot.anuragjaiswal.me
+- **FastAPI SSE API:** https://patchpilot-api-8jx8.onrender.com (`/health`, `/api/fixtures`, `/api/runs`)
 
 Autonomous CI & production incident remediation agent built on a strict **\$0 stack**.
 
@@ -18,7 +21,7 @@ PatchPilot ingests a failing test trace, retrieves relevant source files using A
 flowchart LR
     A[Failure Trace / Webhook] --> B[Ingest<br/>gemini-3.5-flash-lite]
     B --> C[Hybrid Retrieve<br/>AST + pgvector + FTS + RRF]
-    C --> D[Reproduce<br/>Docker / E2B Firecracker]
+    C --> D[Reproduce<br/>Docker / Vercel Sandbox / E2B / CI Runner]
     D -- "mismatch / pass / timeout" --> X[Abort: REPRODUCTION_FAILED]
     D -- "flaky 2nd run passes" --> FX[Abort: FLAKY_TEST]
     D -- "exact error reproduced" --> E[Patch<br/>gemini-3.8-flash / Groq]
@@ -37,7 +40,11 @@ flowchart LR
 ## Core Engineering Guarantees
 
 - **Reproduce-Before-Fix:** Patch generation is structurally blocked unless a failing test reproduces the expected exception inside an isolated sandbox. Unreproducible/flaky incidents abort cleanly with `0` patch calls.
-- **Sandbox Isolation:** Untrusted code never executes on the host API process. Local dev uses Docker (`network_disabled=True`, `256m` RAM/no swap, `0.5` CPU, `pids_limit=64`, `cap_drop=["ALL"]`, `no-new-privileges`, non-root user, 60s timeout, `kill()` before `logs()`, `remove(force=True)` in `finally`). Cloud deployments use E2B Firecracker microVMs (`allow_internet_access=False`, `sandbox.kill()` in `finally`).
+- **Sandbox Isolation:** Untrusted code never executes on the host API process. Four `SandboxProvider` backends share path-traversal guards, `64 KiB` output caps, `<= 60s` timeouts, and guaranteed cleanup:
+  - **Local (`docker`):** `network_disabled=True`, `256m` RAM/no swap, `0.5` CPU, `pids_limit=64`, `cap_drop=["ALL"]`, `no-new-privileges`, non-root user, `kill()` before `logs()`, `remove(force=True)` in `finally`.
+  - **Cloud Production (`vercel`):** Vercel Sandbox (`vercel/sandbox/python:3.14`, `persistent=False`, `destroy=True`) — installs `pytest` on a clean empty microVM first, locks `NetworkPolicy.deny_all()`, and **only then** uploads untrusted `workspace_files` with a minimal scrubbed env.
+  - **Cloud Alternative (`e2b`):** E2B Firecracker microVMs (`allow_internet_access=False`, `sandbox.kill()` in `finally`).
+  - **GitHub Action (`ci_runner`):** Ephemeral GitHub Actions runners only (`GITHUB_ACTIONS=true`; forbidden in FastAPI). Temp directory copy, secret-scrubbed allowlist env, consumer Python venv preservation, process-group `SIGKILL` on timeout, and honest `network_disabled: false` inside `ProofBundle`.
 - **Hard Budgets:** Max `11` graph steps (`1` node = `1` step; `patch` pre-checks `>= 4` remaining steps for `patch + verify + audit + risk_gate`), max `3` patch retries (or lower via `.patchpilot.yml`), and `120s` total wall-clock cap.
 - **Policy-as-Code, Flaky Guard, Auditor & Proof Bundles:** Optional `.patchpilot.yml` / `.patchpilot.yaml` enforces custom churn thresholds, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, and `strict_audit` (invalid policy files fall back to defaults and fail closed to `HIGH` risk). Verified patches undergo independent cross-model diff auditing (no self-grading) and emit tamper-evident canonical SHA-256 `ProofBundle` cards persisted to Postgres `JSONB` and rendered inside Draft PR bodies.
 - **Two-Layer Prompt-Injection Defense:** Untrusted traces, stdout, and stderr are escaped and delimited in `<untrusted_test_output>...</untrusted_test_output>` tags with explicit data-only system instructions, backed by deterministic `validate_patch_edits` checks refusing test-file edits and path traversal.
@@ -53,8 +60,8 @@ flowchart LR
 | Primary LLM (Triage / Patch) | Google AI Studio (`gemini-3.5-flash-lite`, `gemini-3.8-flash`) | \$0 Free Tier |
 | Fallback / Comparison LLM | Groq (`openai/gpt-oss-120b` / `qwen/qwen3.8-27b`) | \$0 Free Tier |
 | Embeddings | `gemini-embedding-001` (`768` dims, L2-normalized, batched) | \$0 Free Tier |
-| Vector + Run Store | Local `pgvector/pgvector:pg16` / Neon Pooled Postgres (`prepare_threshold=None`) | \$0 Free Tier |
-| Local / Cloud Sandbox | Docker Engine / E2B Firecracker microVMs | \$0 local / \$100 credit |
+| Vector + Run Store | Local `pgvector/pgvector:pg16` / Neon Postgres 18 (pooled `DATABASE_URL` + direct `DATABASE_URL_UNPOOLED` for DDL) | \$0 Free Tier |
+| Local / Cloud Sandbox | Docker Engine / **Vercel Sandbox** (`vercel/sandbox/python:3.14`) / E2B / GitHub Actions `ci_runner` | \$0 Hobby / \$0 local |
 | Backend Control Plane | FastAPI + LangGraph + SSE (`uvicorn`) / Render Free | \$0 Free Tier |
 | Frontend Dashboard | Next.js 15 (App Router) + React 19 + Tailwind CSS v4 / Vercel Hobby | \$0 Hobby Tier |
 | Observability | Langfuse (`NoOpTracer` fallback when unset; run/node/gen spans only) | \$0 Hobby (50k/mo) |
@@ -81,10 +88,10 @@ permissions:
 ```
 
 - **Target Python isolation:** PatchPilot captures your runner's `python3`, `PATH`, and `VIRTUAL_ENV` via step outputs (without mutating `$GITHUB_ENV`) before launching its own `uv` environment, then executes tests inside a temp copy with secret env vars scrubbed (`GEMINI_API_KEY`, `GROQ_API_KEY`, `GITHUB_TOKEN`, etc.).
-- **Honest isolation proofs:** Because GitHub Actions runner VMs allow outbound networking, `ci_runner` records `network_disabled: false` inside the `ProofBundle` (whereas local Docker and E2B record `network_disabled: true`).
+- **Honest isolation proofs:** Because GitHub Actions runner VMs allow outbound networking, `ci_runner` records `network_disabled: false` inside the `ProofBundle` (whereas Docker, Vercel Sandbox, and E2B record `network_disabled: true`).
 - **Strict HITL safety:** `LOW`-risk verified patches open a Draft PR automatically with a Proof-Carrying PR Card. `HIGH`-risk patches **never** auto-open a PR — PatchPilot saves `.patchpilot/remediation.patch` and renders the full Proof Card + diff preview inside `$GITHUB_STEP_SUMMARY`.
 - **Policy-as-Code:** Add an optional `.patchpilot.yml` (or `.patchpilot.yaml`) at your repo root to customize `max_files_touched`, `max_lines_changed`, `max_lines_deleted`, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, and `strict_audit`.
-- **Release tag:** Cut the `v1` tag on the target commit before referencing `@v1` externally.
+- **Available release tags:** `@v1` (floating major tag) and pinned versions (`@v1.0.0`, `@v1.0.1`).
 
 ---
 
@@ -111,8 +118,13 @@ docker build -t patchpilot-sandbox:py313 -f apps/api/sandbox/Dockerfile.sandbox 
 ```bash
 cd apps/api
 uv sync
+# Eval fixtures
 uv run python -m cli --fixture ../../evals/dataset/sample_bug_01
 uv run python -m cli --fixture ../../evals/dataset/sample_bug_02 --hybrid
+# Any real Python repository (captures failure automatically if --failure-log is omitted)
+uv run python -m cli --repo /path/to/repo --test-command "pytest -q" --flaky-check
+# Optional cloud sandbox override
+uv run python -m cli --fixture ../../evals/dataset/sample_bug_01 --sandbox vercel
 ```
 
 ### 5. Run Control Plane & Dashboard
@@ -128,9 +140,11 @@ cd apps/web && npm install && npm run dev
 
 ## Replay Mode (Zero-Cold-Start Demo)
 
-If the FastAPI backend is offline (for example when a Render Free instance is sleeping) or has zero persisted runs, `apps/web/` automatically switches to **Replay Mode** with two bundled static traces:
-- **`sample_bug_01` (`LOW`, `READY_FOR_PR`):** real captured 15-event trace (`src/billing.py`, `+3/-3`).
-- **`sample_bug_03` (`HIGH`, `AWAITING_APPROVAL`):** auth TTL boundary fix (`src/auth/tokens.py`) with progressive Play / Pause / Step / Reset scrubber and interactive local Approve/Reject simulation (Reset clears simulated state and reviewer notes back to `AWAITING_APPROVAL`).
+If the FastAPI backend is offline (for example when a Render Free instance is sleeping) or has zero persisted runs, `apps/web/` automatically switches to **Replay Mode** with two bundled static traces featuring canonically valid SHA-256 `ProofBundle` cards and Cross-Model Audit verdicts:
+- **`sample_bug_01` (`LOW`, `READY_FOR_PR`):** billing shipping boundary fix (`src/billing.py`, `+3/-3`, `APPROVED · LOW` audit verdict).
+- **`sample_bug_03` (`HIGH`, `AWAITING_APPROVAL`, default):** auth TTL boundary fix (`src/auth/tokens.py`, `.patchpilot.yml`, `2` flaky confirmations, `FLAGGED · HIGH` audit verdict) with progressive Play / Pause / Step / Reset scrubber and interactive local Approve/Reject simulation (Reset clears simulated state and reviewer notes back to `AWAITING_APPROVAL`).
+
+When connected to the live Render API (`API OK`), click **New Run** to launch either an eval fixture run or an **ephemeral BYOK public GitHub repo run** (`X-Gemini-Api-Key` / optional `X-Groq-Api-Key` sent strictly via HTTPS headers for that single run and never persisted). **Install Action** is always available in both modes with copyable `.github/workflows/patchpilot.yml` and `.patchpilot.yml` templates.
 
 ---
 
@@ -168,13 +182,13 @@ Raw per-fixture JSONL traces are checked into `evals/results/` (`baseline_flash_
 
 ---
 
-## \$0 Cloud Deployment (Render Free + Neon + Vercel Hobby)
+## \$0 Cloud Deployment (Render Free + Neon + Vercel Hobby + Vercel Sandbox)
 
-1. **Neon Postgres:** Create a free project with `pgvector` enabled and copy the **pooled** connection string (append `?sslmode=require`). `PostgresRunRepository` and `PgVectorRetrievalStore` pass `prepare_threshold=None` for PgBouncer transaction-pooling compatibility.
-2. **Render Free API (`render.yaml`):** Connect this repo as a Blueprint. `render.yaml` builds `apps/api` with `pip install uv && uv sync --frozen --no-dev`, starts `uv run uvicorn main:app --host 0.0.0.0 --port $PORT`, monitors `/health`, and configures `SANDBOX_PROVIDER=e2b`.
-   - Set all `sync: false` secrets in the Render dashboard (`DATABASE_URL`, `GEMINI_API_KEY`, `E2B_API_KEY`, `CORS_ORIGINS` as a JSON array like `["https://your-app.vercel.app"]`, plus optional `GROQ_API_KEY`, `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `PATCHPILOT_API_TOKEN`, `LANGFUSE_*`).
-   - **Optional `E2B_TEMPLATE`:** `E2BSandboxProvider` automatically normalizes leading `pytest` commands to `python3 -m pytest ...`. If your stock E2B template does not preinstall `pytest`, build a tiny custom E2B template with `pip install pytest` and set `E2B_TEMPLATE`.
-3. **Vercel Hobby (`apps/web/`):** Import the repo with **Root Directory** `apps/web` (`apps/web/vercel.json` pins the Next.js preset), set `NEXT_PUBLIC_API_BASE_URL` to your Render URL, and deploy. Replay Mode remains immediately usable even during Render cold starts.
+1. **Neon Postgres 18:** Create a free project with `pgvector` enabled (`neon init` / `neon deploy` pulls both strings into `.env`). Runtime queries use **pooled `DATABASE_URL`** (`prepare_threshold=None` for PgBouncer transaction pooling), while schema DDL (`ensure_schema()`) uses **direct `DATABASE_URL_UNPOOLED`**.
+2. **Render Free API (`render.yaml`):** Connect this repo as a Blueprint. `render.yaml` builds `apps/api` with `pip install uv && uv sync --frozen --no-dev`, starts `uv run --no-dev --no-sync uvicorn main:app --host 0.0.0.0 --port $PORT`, monitors `/health`, enables `ALLOW_PUBLIC_BYOK_RUNS=true` with `TRUST_PROXY_HEADERS=true` (rightmost `X-Forwarded-For` per-IP `429` limiter), and configures `SANDBOX_PROVIDER=vercel`.
+   - Supply `sync: false` secrets at Blueprint approval (`DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID`, `PATCHPILOT_API_TOKEN`, plus optional `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `LANGFUSE_*`).
+   - Switch to E2B anytime by setting `SANDBOX_PROVIDER=e2b` and `E2B_API_KEY` (plus optional `E2B_TEMPLATE`).
+3. **Vercel Hobby (`apps/web/`):** Import the repo with **Root Directory** `apps/web` (`apps/web/vercel.json` pins the Next.js preset), set `NEXT_PUBLIC_API_BASE_URL` to your Render URL (`https://patchpilot-api-8jx8.onrender.com`), and deploy. Replay Mode remains immediately usable even during Render cold starts.
 
 ---
 
@@ -183,10 +197,11 @@ Raw per-fixture JSONL traces are checked into `evals/results/` (`baseline_flash_
 ```bash
 # Backend unit, type, lint, and integration tests
 cd apps/api
+uv lock --check
 uv run pytest -v -m "not pgvector"
 uv run pytest -v -m pgvector
-uv run mypy --strict agent sandbox retrieval db integrations observability config.py resilience.py cli.py main.py
-uv run ruff check agent sandbox retrieval db integrations observability tests config.py resilience.py cli.py main.py
+uv run mypy --strict agent sandbox retrieval db integrations observability config.py resilience.py cli.py main.py action_entrypoint.py
+uv run ruff check agent sandbox retrieval db integrations observability tests config.py resilience.py cli.py main.py action_entrypoint.py
 
 # Frontend strict TypeScript + production build
 cd apps/web
@@ -212,3 +227,7 @@ npx tsc --noEmit && npm run build
 4. **Browser `EventSource` reconnect storms & React SSR hydration `#418`:**
    Native `EventSource` automatically reconnects on server EOF unless closed explicitly on terminal events, and `toLocaleString(undefined)` caused React hydration error `#418` between SSR UTC and browser local time.
    - **Fix:** Attached listeners for all named SSE events plus fallback `onmessage`, called `eventSource.close()` immediately on terminal events (`run.completed`, `run.failed`, `hitl.approved`, `hitl.rejected`), and switched all dashboard timestamps to deterministic UTC formatting.
+
+5. **Pydantic v2 `Literal[768, 1536, 3072]` rejecting string env vars on Render:**
+   Render passes `EMBEDDING_DIMENSIONS` as `'768'` (`str`), and Pydantic v2 `Literal` integer validation rejected it at startup (`literal_error`).
+   - **Fix:** Added a `mode="before"` `@field_validator` on `Settings.embedding_dimensions` in `apps/api/config.py` to coerce digit strings to `int` before `Literal` validation, and added `--no-dev --no-sync` to Render's `startCommand` so `uvicorn` skips downloading `ruff`/`mypy` on cold start.
