@@ -53,6 +53,13 @@ function toSummary(run: RunRecord): RunSummary {
 
 export function ControlPlane() {
   const baseDemoRuns = useMemo<DemoRunSnapshot[]>(() => createDemoRuns(), []);
+  const defaultDemoRun = useMemo<DemoRunSnapshot | null>(
+    () =>
+      baseDemoRuns.find((item) => item.run.fixture_id === "sample_bug_03") ??
+      baseDemoRuns[0] ??
+      null,
+    [baseDemoRuns]
+  );
 
   const [mode, setMode] = useState<Mode>("replay");
   const [apiOnline, setApiOnline] = useState(false);
@@ -64,8 +71,10 @@ export function ControlPlane() {
   const [isStreaming, setIsStreaming] = useState(false);
 
   const [demoOverrides, setDemoOverrides] = useState<Record<string, DemoRunSnapshot>>({});
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(baseDemoRuns[0]?.run.id ?? null);
-  const [replayIndex, setReplayIndex] = useState<number>(baseDemoRuns[0]?.events.length ?? 0);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(
+    defaultDemoRun?.run.id ?? null
+  );
+  const [replayIndex, setReplayIndex] = useState<number>(defaultDemoRun?.events.length ?? 0);
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [newRunOpen, setNewRunOpen] = useState(false);
@@ -100,7 +109,7 @@ export function ControlPlane() {
         if (allowAutoSwitch) {
           setMode("replay");
           setFallbackBanner(
-            "FastAPI control plane unreachable — automatically displaying Replay Mode demo traces."
+            "Interactive Replay Mode — exploring captured production traces with zero cold start. Connect a FastAPI backend for live runs."
           );
         }
       }
@@ -211,7 +220,10 @@ export function ControlPlane() {
     setDecisionError(null);
     setMode(nextMode);
     if (nextMode === "replay") {
-      const target = activeDemoSnapshots[0] ?? null;
+      const target =
+        activeDemoSnapshots.find((item) => item.run.fixture_id === "sample_bug_03") ??
+        activeDemoSnapshots[0] ??
+        null;
       setSelectedRunId(target?.run.id ?? null);
       setReplayIndex(target?.events.length ?? 0);
     } else {

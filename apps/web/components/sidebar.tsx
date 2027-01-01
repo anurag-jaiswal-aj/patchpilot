@@ -54,13 +54,13 @@ export function Sidebar({
             className={`inline-flex items-center gap-1.5 border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
               apiOnline
                 ? "border-emerald-500/40 text-emerald-300"
-                : "border-neutral-700 text-neutral-400"
+                : "border-amber-500/40 text-amber-300"
             }`}
           >
             <span
-              className={`h-1.5 w-1.5 ${apiOnline ? "bg-emerald-400" : "bg-neutral-500"}`}
+              className={`h-1.5 w-1.5 ${apiOnline ? "bg-emerald-400" : "bg-amber-400"}`}
             />
-            {apiOnline ? "API OK" : "OFFLINE"}
+            {apiOnline ? "API OK" : "DEMO"}
           </span>
         </div>
 
