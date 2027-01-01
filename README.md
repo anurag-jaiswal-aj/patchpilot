@@ -6,6 +6,7 @@
 
 - **Control Plane (Live + Instant Replay Mode):** https://patchpilot.anuragjaiswal.me
 - **FastAPI SSE API:** https://patchpilot-api-8jx8.onrender.com (`/health`, `/api/fixtures`, `/api/runs`)
+- **Live Proof-Carrying Draft PR Example:** https://github.com/anurag-jaiswal-aj/patchpilot-action-demo/pull/1 (opened autonomously by `anurag-jaiswal-aj/patchpilot@v1`)
 
 Autonomous CI & production incident remediation agent built on a strict **\$0 stack**.
 
