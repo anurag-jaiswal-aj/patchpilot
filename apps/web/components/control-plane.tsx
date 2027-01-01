@@ -21,7 +21,9 @@ import {
 } from "@/lib/types";
 import { DiffViewer } from "./diff-viewer";
 import { EventTimeline } from "./event-timeline";
+import { InstallActionModal } from "./install-action-modal";
 import { NewRunModal } from "./new-run-modal";
+import { ProofCard } from "./proof-card";
 import { RiskHitlPanel } from "./risk-hitl-panel";
 import { Sidebar } from "./sidebar";
 import { RiskBadge, StatusBadge } from "./status-badge";
@@ -78,6 +80,7 @@ export function ControlPlane() {
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [newRunOpen, setNewRunOpen] = useState(false);
+  const [installActionOpen, setInstallActionOpen] = useState(false);
   const [decisionInFlight, setDecisionInFlight] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [resetCount, setResetCount] = useState(0);
@@ -124,11 +127,15 @@ export function ControlPlane() {
   const refreshLiveRunDetail = useCallback(async (runId: string) => {
     try {
       const detail = await fetchRunDetail(runId);
-      setSelectedLiveRun(detail.run);
+      const mergedRun: RunRecord = {
+        ...detail.run,
+        proof_bundle_json: detail.proof_bundle ?? detail.run.proof_bundle_json ?? null,
+      };
+      setSelectedLiveRun(mergedRun);
       setLiveEvents(detail.events);
       setLiveRuns((prev) => {
-        const next = prev.map((item) => (item.id === runId ? toSummary(detail.run) : item));
-        return next.some((item) => item.id === runId) ? next : [toSummary(detail.run), ...next];
+        const next = prev.map((item) => (item.id === runId ? toSummary(mergedRun) : item));
+        return next.some((item) => item.id === runId) ? next : [toSummary(mergedRun), ...next];
       });
       return detail;
     } catch {
@@ -417,6 +424,7 @@ export function ControlPlane() {
         onModeChange={handleModeChange}
         onSelectRun={handleSelectRun}
         onNewRun={() => setNewRunOpen(true)}
+        onInstallAction={() => setInstallActionOpen(true)}
         onRefresh={() => void loadLiveRuns({ allowAutoSwitch: false })}
       />
 
@@ -504,17 +512,20 @@ export function ControlPlane() {
                 <DiffViewer diff={activeRun.final_diff} hiddenByScrubber={!patchReached} />
               </div>
 
-              <RiskHitlPanel
-                key={`${activeRun.id}-${resetCount}`}
-                mode={mode}
-                run={activeRun}
-                showRiskAssessment={riskReached}
-                showHitlActions={showHitlActions}
-                decisionInFlight={decisionInFlight}
-                decisionError={decisionError}
-                onApprove={(note) => void handleApprove(note)}
-                onReject={(note) => void handleReject(note)}
-              />
+              <div className="space-y-4">
+                <RiskHitlPanel
+                  key={`${activeRun.id}-${resetCount}`}
+                  mode={mode}
+                  run={activeRun}
+                  showRiskAssessment={riskReached}
+                  showHitlActions={showHitlActions}
+                  decisionInFlight={decisionInFlight}
+                  decisionError={decisionError}
+                  onApprove={(note) => void handleApprove(note)}
+                  onReject={(note) => void handleReject(note)}
+                />
+                <ProofCard bundle={activeRun.proof_bundle_json ?? null} visible={riskReached} />
+              </div>
             </div>
           </div>
         )}
@@ -524,6 +535,11 @@ export function ControlPlane() {
         open={newRunOpen}
         onClose={() => setNewRunOpen(false)}
         onCreated={handleRunCreated}
+      />
+
+      <InstallActionModal
+        open={installActionOpen}
+        onClose={() => setInstallActionOpen(false)}
       />
     </div>
   );

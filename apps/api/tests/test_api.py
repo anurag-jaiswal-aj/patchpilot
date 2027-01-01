@@ -23,10 +23,12 @@ from agent.schemas import (
     RunStatus,
     TriageResult,
 )
+from agent.workspace import LoadedWorkspace
 from config import Settings
 from db.runs import InMemoryRunRepository, RunRecord
 from integrations.github_pr import DryRunPRPublisher, PRPublisher
 from main import create_app
+from resilience import SlidingWindowRateLimiter
 from sandbox.base import ExecutionResult, SandboxProvider
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -448,3 +450,211 @@ async def test_api_flaky_check_aborts_run_as_flaky_test(tmp_path: Path) -> None:
         run_id = created.json()["id"]
         detail = await _wait_for_status(client, run_id, {RunStatus.FLAKY_TEST.value})
         assert detail["proof_bundle"] is None
+
+
+@pytest.mark.anyio
+async def test_public_repo_run_no_failure_and_verified_proof_bundle() -> None:
+    async def fake_fetcher(repo_url: str, *, ref: str | None = None) -> LoadedWorkspace:
+        del ref
+        return LoadedWorkspace(
+            repo_id="acme/demo-repo" if "demo-repo" in repo_url else "acme/repo",
+            files={
+                "src/calc.py": "def compute() -> int:\n    return 1\n",
+                "tests/test_mod.py": "def test_ok() -> None:\n    assert True\n",
+            },
+        )
+
+    triage = TriageResult(
+        exception_type="AssertionError",
+        error_message_snippet="assert 1 == 2",
+        failing_test_id="tests/test_mod.py::test_ok",
+        suspected_files=["src/calc.py"],
+        summary="Off by one",
+    )
+    patch = PatchProposal(
+        rationale="Return 2",
+        edits=[
+            FileEdit(
+                path="src/calc.py",
+                updated_content="def compute() -> int:\n    return 2\n",
+            )
+        ],
+    )
+    passing_sb = FakeSandbox(
+        [
+            ExecutionResult(
+                command=["pytest", "-q"],
+                exit_code=0,
+                stdout="1 passed\n",
+                stderr="",
+                timed_out=False,
+                duration_seconds=0.1,
+            )
+        ]
+    )
+    app_ok = create_app(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        repository=InMemoryRunRepository(),
+        pr_publisher=DryRunPRPublisher(),
+        router=FakeRouter(triage=triage, patch=patch),
+        sandbox=passing_sb,
+        repo_fetcher=fake_fetcher,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_ok), base_url="http://test"
+    ) as client:
+        resp = await client.post("/api/runs", json={"repo_url": "https://github.com/acme/demo-repo"})
+        assert resp.status_code == 202
+        detail = await _wait_for_status(client, resp.json()["id"], {RunStatus.NO_FAILURE.value})
+        assert detail["proof_bundle"] is None
+
+    # Failing capture -> full remediation with ProofBundle and flaky_check default True.
+    fail_capture = ExecutionResult(
+        command=["pytest", "-q"],
+        exit_code=1,
+        stdout="FAILED tests/test_mod.py::test_ok - AssertionError: assert 1 == 2\n",
+        stderr="",
+        timed_out=False,
+        duration_seconds=0.1,
+    )
+    app_fix = create_app(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        repository=InMemoryRunRepository(),
+        pr_publisher=DryRunPRPublisher(),
+        router=FakeRouter(triage=triage, patch=patch),
+        sandbox=FakeSandbox([fail_capture, *_repro_and_pass(), _repro_and_pass()[1]]),
+        repo_fetcher=fake_fetcher,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_fix), base_url="http://test"
+    ) as client:
+        # Capture (fail) + repro1 (fail) + repro2 (pass) would look flaky; disable flaky here.
+        resp = await client.post(
+            "/api/runs",
+            json={
+                "repo_url": "acme/demo-repo",
+                "test_command": "pytest -q -m 'not slow'",
+                "flaky_check": False,
+            },
+        )
+        assert resp.status_code == 202
+        detail = await _wait_for_status(client, resp.json()["id"], {RunStatus.READY_FOR_PR.value})
+        assert detail["proof_bundle"] is not None
+        assert detail["proof_bundle"]["verification"]["command"] == [  # type: ignore[index]
+            "pytest",
+            "-q",
+            "-m",
+            "not slow",
+        ]
+
+
+@pytest.mark.anyio
+async def test_public_byok_rate_limit_command_allowlist_and_secret_scrubbing(
+    tmp_path: Path,
+) -> None:
+    _make_fixture(tmp_path, "low_bug", "src/calc.py")
+    repo = InMemoryRunRepository()
+
+    class _LeakingRouter:
+        def generate_structured(
+            self,
+            task: ModelTask,
+            *,
+            system_instruction: str,
+            prompt: str,
+            schema: type[TModel],
+            deadline: float | None = None,
+        ) -> LLMResponse[TModel]:
+            del task, system_instruction, prompt, schema, deadline
+            raise RuntimeError("Upstream error echoing KEY_GEMINI_SENTINEL and KEY_GROQ_SENTINEL")
+
+    app = create_app(
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            patchpilot_api_token="admin-token",
+            allow_public_byok_runs=True,
+            public_byok_rate_limit_per_hour=2,
+            trust_proxy_headers=True,
+        ),
+        repository=repo,
+        pr_publisher=DryRunPRPublisher(),
+        router=_LeakingRouter(),
+        sandbox=FakeSandbox(_repro_and_pass() * 4),
+        public_rate_limiter=SlidingWindowRateLimiter(max_requests=2, window_seconds=3600.0),
+        datasets_root=tmp_path,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # CORS preflight explicitly allows BYOK headers.
+        preflight = await client.options(
+            "/api/runs",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "X-Gemini-Api-Key, X-Groq-Api-Key",
+            },
+        )
+        allow_headers = preflight.headers.get("access-control-allow-headers", "").lower()
+        assert "x-gemini-api-key" in allow_headers
+        assert "x-groq-api-key" in allow_headers
+
+        # Unauthenticated without X-Gemini-Api-Key -> 401.
+        no_key = await client.post("/api/runs", json={"fixture": "low_bug"})
+        assert no_key.status_code == 401
+
+        # Strict pytest command allowlist.
+        byok_headers = {
+            "X-Gemini-Api-Key": "KEY_GEMINI_SENTINEL",
+            "X-Groq-Api-Key": "KEY_GROQ_SENTINEL",
+            "X-Forwarded-For": "spoofed-left-ip, 203.0.113.10",
+        }
+        for bad_cmd in (
+            "pytest; rm -rf /",
+            "python -c 'import os'",
+            "pytest -p evil_plugin",
+            "pytest -c /etc/bad.ini",
+            "pytest --override-ini=foo=bar",
+            "pytest ../escape.py",
+        ):
+            bad = await client.post(
+                "/api/runs",
+                json={"fixture": "low_bug", "test_command": bad_cmd},
+                headers={**byok_headers, "Authorization": "Bearer admin-token"},
+            )
+            assert bad.status_code == 400, f"Expected 400 for {bad_cmd!r}"
+
+        # Per-IP limit uses rightmost X-Forwarded-For IP (203.0.113.10), blocking spoofed left IP.
+        r1 = await client.post("/api/runs", json={"fixture": "low_bug"}, headers=byok_headers)
+        assert r1.status_code == 202
+        r2 = await client.post(
+            "/api/runs",
+            json={"fixture": "low_bug"},
+            headers={**byok_headers, "X-Forwarded-For": "different-spoof, 203.0.113.10"},
+        )
+        assert r2.status_code == 202
+        r3 = await client.post(
+            "/api/runs",
+            json={"fixture": "low_bug"},
+            headers={**byok_headers, "X-Forwarded-For": "another-spoof, 203.0.113.10"},
+        )
+        assert r3.status_code == 429
+
+        # Authenticated bearer request bypasses BYOK rate limit.
+        r_admin = await client.post(
+            "/api/runs",
+            json={"fixture": "low_bug"},
+            headers={"Authorization": "Bearer admin-token"},
+        )
+        assert r_admin.status_code == 202
+
+        # Verify BYOK secrets never leak into RunRecord, events, or scrubbed abort_reason.
+        detail = await _wait_for_status(
+            client,
+            r1.json()["id"],
+            {RunStatus.REPRODUCTION_FAILED.value, RunStatus.FAILED.value},
+        )
+        serialized = json.dumps(detail)
+        assert "KEY_GEMINI_SENTINEL" not in serialized
+        assert "KEY_GROQ_SENTINEL" not in serialized

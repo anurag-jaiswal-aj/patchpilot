@@ -10,6 +10,8 @@ export type RunStatus =
   | "PR_OPENED"
   | "REJECTED"
   | "REPRODUCTION_FAILED"
+  | "NO_FAILURE"
+  | "FLAKY_TEST"
   | "PATCH_FAILED"
   | "MAX_RETRIES_EXCEEDED"
   | "BUDGET_EXCEEDED"
@@ -43,8 +45,64 @@ export interface RunSummary {
   updated_at: string;
 }
 
+export interface AuditVerdict {
+  approved: boolean;
+  severity: "LOW" | "MEDIUM" | "HIGH";
+  findings: string[];
+  auditor_provider: string;
+  auditor_model: string;
+  skipped: boolean;
+  skip_reason: string | null;
+}
+
+export interface ProofReproduction {
+  command: string[];
+  exit_code: number;
+  matched_exception: boolean;
+  sandbox_provider: string;
+  network_disabled: boolean;
+  flaky_checks_passed: number;
+}
+
+export interface ProofVerification {
+  command: string[];
+  exit_code: number;
+  diff_sha256: string;
+  files_touched: string[];
+  lines_added: number;
+  lines_deleted: number;
+}
+
+export interface ProofPolicy {
+  source: ".patchpilot.yml" | ".patchpilot.yaml" | "defaults";
+  policy_sha256: string;
+  risk_level: RiskLevel;
+  risk_reasons: string[];
+}
+
+export interface ProofBudget {
+  steps_used: number;
+  max_steps: number;
+  patch_attempts: number;
+  elapsed_seconds: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface ProofBundle {
+  bundle_version: string;
+  bundle_sha256: string;
+  reproduction: ProofReproduction;
+  verification: ProofVerification;
+  policy: ProofPolicy;
+  audit: AuditVerdict;
+  budget: ProofBudget;
+}
+
 export interface RunRecord extends RunSummary {
   patched_files: Record<string, string>;
+  proof_bundle_json?: ProofBundle | null;
 }
 
 export interface RunEventRecord {
@@ -58,6 +116,7 @@ export interface RunEventRecord {
 export interface RunDetailResponse {
   run: RunRecord;
   events: RunEventRecord[];
+  proof_bundle?: ProofBundle | null;
 }
 
 export interface FixtureInfo {
@@ -124,6 +183,8 @@ export const TERMINAL_OR_PAUSED_STATUSES: ReadonlySet<RunStatus> = new Set<RunSt
   "PR_OPENED",
   "REJECTED",
   "REPRODUCTION_FAILED",
+  "NO_FAILURE",
+  "FLAKY_TEST",
   "PATCH_FAILED",
   "MAX_RETRIES_EXCEEDED",
   "BUDGET_EXCEEDED",

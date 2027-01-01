@@ -9,6 +9,8 @@ const STATUS_STYLES: Record<RunStatus, string> = {
   PR_OPENED: "border-emerald-500/60 bg-emerald-950/50 text-emerald-200",
   AWAITING_APPROVAL: "border-amber-500/60 bg-amber-950/40 text-amber-300",
   REJECTED: "border-red-500/50 bg-red-950/40 text-red-300",
+  NO_FAILURE: "border-neutral-600 bg-neutral-900/60 text-neutral-300",
+  FLAKY_TEST: "border-orange-500/60 bg-orange-950/40 text-orange-300",
   REPRODUCTION_FAILED: "border-red-500/50 bg-red-950/30 text-red-300",
   PATCH_FAILED: "border-red-500/50 bg-red-950/30 text-red-300",
   MAX_RETRIES_EXCEEDED: "border-red-500/50 bg-red-950/30 text-red-300",

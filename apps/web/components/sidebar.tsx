@@ -1,6 +1,6 @@
 "use client";
 
-import { Plus, RefreshCw, Terminal } from "lucide-react";
+import { GitBranch, Plus, RefreshCw, Terminal } from "lucide-react";
 import type { Mode, RunSummary } from "@/lib/types";
 import { RiskBadge, StatusBadge } from "./status-badge";
 
@@ -12,6 +12,7 @@ interface SidebarProps {
   onModeChange: (mode: Mode) => void;
   onSelectRun: (runId: string) => void;
   onNewRun: () => void;
+  onInstallAction: () => void;
   onRefresh: () => void;
 }
 
@@ -38,6 +39,7 @@ export function Sidebar({
   onModeChange,
   onSelectRun,
   onNewRun,
+  onInstallAction,
   onRefresh,
 }: SidebarProps) {
   return (
@@ -94,6 +96,11 @@ export function Sidebar({
             type="button"
             onClick={onNewRun}
             disabled={!apiOnline}
+            title={
+              apiOnline
+                ? "Start a live remediation run"
+                : "Connect a live FastAPI backend to launch new runs"
+            }
             className="flex flex-1 items-center justify-center gap-1.5 border border-neutral-200 bg-neutral-100 px-3 py-1.5 font-mono text-xs font-medium tracking-wider text-black uppercase transition-colors hover:bg-white disabled:cursor-not-allowed disabled:border-neutral-800 disabled:bg-neutral-900 disabled:text-neutral-600"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -108,6 +115,15 @@ export function Sidebar({
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={onInstallAction}
+          className="mt-2 flex w-full items-center justify-center gap-1.5 border border-neutral-800 bg-black px-3 py-1.5 font-mono text-[11px] tracking-wider text-neutral-300 uppercase transition-colors hover:border-emerald-500/60 hover:text-emerald-300"
+        >
+          <GitBranch className="h-3.5 w-3.5" />
+          Install Action
+        </button>
       </div>
 
       <div className="flex items-center justify-between border-b border-neutral-800 px-4 py-2">

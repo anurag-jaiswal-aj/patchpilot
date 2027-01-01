@@ -34,7 +34,11 @@ export class ApiError extends Error {
   }
 }
 
-function buildHeaders(includeJson: boolean, explicitToken?: string): HeadersInit {
+function buildHeaders(
+  includeJson: boolean,
+  explicitToken?: string,
+  byok?: { geminiApiKey?: string; groqApiKey?: string }
+): HeadersInit {
   const headers: Record<string, string> = {};
   if (includeJson) {
     headers["Content-Type"] = "application/json";
@@ -42,6 +46,14 @@ function buildHeaders(includeJson: boolean, explicitToken?: string): HeadersInit
   const token = (explicitToken ?? getStoredApiToken()).trim();
   if (token.length > 0) {
     headers.Authorization = `Bearer ${token}`;
+  }
+  const geminiKey = byok?.geminiApiKey?.trim() ?? "";
+  if (geminiKey.length > 0) {
+    headers["X-Gemini-Api-Key"] = geminiKey;
+  }
+  const groqKey = byok?.groqApiKey?.trim() ?? "";
+  if (groqKey.length > 0) {
+    headers["X-Groq-Api-Key"] = groqKey;
   }
   return headers;
 }
@@ -104,21 +116,43 @@ export function fetchRunDetail(runId: string): Promise<RunDetailResponse> {
   });
 }
 
-export function createRun(payload: {
-  fixture: string;
+export interface CreateRunPayload {
+  fixture?: string | null;
   repo_url?: string | null;
+  ref?: string | null;
+  test_command?: string;
   hybrid?: boolean;
+  flaky_check?: boolean;
   token?: string;
-}): Promise<RunRecord> {
+  geminiApiKey?: string;
+  groqApiKey?: string;
+}
+
+export function createRun(payload: CreateRunPayload): Promise<RunRecord> {
+  const body: Record<string, unknown> = {
+    hybrid: Boolean(payload.hybrid),
+    test_command: payload.test_command?.trim() || "pytest -q",
+  };
+  if (payload.fixture?.trim()) {
+    body.fixture = payload.fixture.trim();
+  }
+  if (payload.repo_url?.trim()) {
+    body.repo_url = payload.repo_url.trim();
+  }
+  if (payload.ref?.trim()) {
+    body.ref = payload.ref.trim();
+  }
+  if (typeof payload.flaky_check === "boolean") {
+    body.flaky_check = payload.flaky_check;
+  }
   return requestJson<RunRecord>("/api/runs", {
     method: "POST",
-    headers: buildHeaders(true, payload.token),
-    body: JSON.stringify({
-      fixture: payload.fixture,
-      repo_url: payload.repo_url?.trim() || null,
-      hybrid: Boolean(payload.hybrid),
+    headers: buildHeaders(true, payload.token, {
+      geminiApiKey: payload.geminiApiKey,
+      groqApiKey: payload.groqApiKey,
     }),
-    timeoutMs: 10000,
+    body: JSON.stringify(body),
+    timeoutMs: 12000,
   });
 }
 

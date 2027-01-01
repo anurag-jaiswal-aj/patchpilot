@@ -5,7 +5,8 @@ import hashlib
 import hmac
 import json
 import logging
-from collections.abc import AsyncIterator
+import shlex
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,18 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMRouter, StructuredLLMClient
-from agent.schemas import TERMINAL_OR_PAUSED_STATUSES, ProofBundle, PRResult, RunStatus
+from agent.schemas import (
+    TERMINAL_OR_PAUSED_STATUSES,
+    FailureReport,
+    ProofBundle,
+    PRResult,
+    RunStatus,
+)
+from agent.workspace import LoadedWorkspace, capture_failure_trace
 from cli import load_fixture
 from config import REPO_ROOT, Settings
 from db.runs import (
@@ -30,11 +38,19 @@ from db.runs import (
     RunSummary,
 )
 from integrations.github_pr import DryRunPRPublisher, GitHubPRPublisher, PRPublisher
+from integrations.github_repo import (
+    RepoFetchError,
+    fetch_public_github_repo,
+    parse_public_github_repo,
+    validate_git_ref,
+)
 from observability.langfuse_tracer import RunTracer, build_tracer
+from resilience import SlidingWindowRateLimiter
 from retrieval.embeddings import GeminiEmbeddingProvider
 from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
 from retrieval.store import PgVectorRetrievalStore
-from sandbox.base import SandboxProvider
+from sandbox.base import SandboxPathError, SandboxProvider
+from sandbox.docker_impl import validate_relative_path
 from sandbox.factory import build_sandbox_provider
 
 logger = logging.getLogger(__name__)
@@ -42,15 +58,126 @@ logger = logging.getLogger(__name__)
 _DATASETS_ROOT = (REPO_ROOT / "evals" / "dataset").resolve()
 _SSE_TERMINAL_EVENTS = frozenset({"run.completed", "run.failed", "hitl.approved", "hitl.rejected"})
 _SSE_KEEPALIVE_SECONDS = 15.0
+_SHELL_META_CHARS = frozenset({";", "|", "&", "`", "$", "<", ">", "\n", "\r", "\x00"})
+_SAFE_PYTEST_BOOL_FLAGS = frozenset(
+    {
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-x",
+        "--exitfirst",
+        "-ra",
+        "-s",
+        "--no-header",
+        "--disable-warnings",
+        "--strict-markers",
+    }
+)
+_SAFE_TB_MODES = frozenset({"short", "line", "auto", "no", "long"})
+_ALLOWED_CORS_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "Last-Event-ID",
+    "X-Gemini-Api-Key",
+    "X-Groq-Api-Key",
+]
+
+RepoFetcher = Callable[..., Awaitable[LoadedWorkspace]]
+
+
+def _scrub_secrets(text: str, secrets: Sequence[str | None]) -> str:
+    cleaned = text
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _extract_client_ip(request: Request, *, trust_proxy_headers: bool) -> str:
+    if trust_proxy_headers:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client else "unknown"
+
+
+def validate_pytest_command(raw: str) -> list[str]:
+    text = raw.strip()
+    if not text:
+        raise ValueError("test_command must not be empty")
+    if any(ch in _SHELL_META_CHARS for ch in text):
+        raise ValueError("test_command contains disallowed shell characters")
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid test_command quoting: {exc}") from exc
+    if not tokens:
+        raise ValueError("test_command must not be empty")
+
+    if tokens[0] == "pytest":
+        args = tokens[1:]
+    elif (
+        tokens[0] in {"python", "python3"}
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+        and tokens[2] == "pytest"
+    ):
+        args = tokens[3:]
+    else:
+        raise ValueError(
+            "Only 'pytest', 'python -m pytest', or 'python3 -m pytest' commands are allowed"
+        )
+
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token in _SAFE_PYTEST_BOOL_FLAGS:
+            idx += 1
+            continue
+        if token.startswith("--tb="):
+            mode = token.split("=", 1)[1]
+            if mode not in _SAFE_TB_MODES:
+                raise ValueError(f"Disallowed --tb mode: {mode!r}")
+            idx += 1
+            continue
+        if token.startswith("--maxfail="):
+            value = token.split("=", 1)[1]
+            if not value.isdigit() or int(value) < 1:
+                raise ValueError(f"Invalid --maxfail value: {value!r}")
+            idx += 1
+            continue
+        if token in {"-k", "-m", "--maxfail"}:
+            if idx + 1 >= len(args):
+                raise ValueError(f"Flag {token} requires an argument")
+            val = args[idx + 1]
+            if token == "--maxfail" and (not val.isdigit() or int(val) < 1):
+                raise ValueError(f"Invalid --maxfail value: {val!r}")
+            idx += 2
+            continue
+        if token.startswith("-"):
+            raise ValueError(f"Disallowed pytest flag: {token!r}")
+
+        path_part = token.split("::", 1)[0]
+        try:
+            validate_relative_path(path_part)
+        except SandboxPathError as exc:
+            raise ValueError(f"Unsafe test path in test_command: {token!r}") from exc
+        idx += 1
+
+    return tokens
 
 
 class CreateRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    fixture: str = Field(min_length=1, description="Fixture name inside evals/dataset/.")
+    fixture: str | None = None
     repo_url: str | None = None
+    ref: str | None = None
+    test_command: str = "pytest -q"
     hybrid: bool = False
-    flaky_check: bool = False
+    flaky_check: bool | None = None
 
 
 class RunDetailResponse(BaseModel):
@@ -221,6 +348,8 @@ def create_app(
     sandbox: SandboxProvider | None = None,
     retriever: CodeRetriever | None = None,
     tracer: RunTracer | None = None,
+    repo_fetcher: RepoFetcher | None = None,
+    public_rate_limiter: SlidingWindowRateLimiter | None = None,
     datasets_root: Path = _DATASETS_ROOT,
 ) -> FastAPI:
     cfg = settings or Settings()
@@ -234,6 +363,11 @@ def create_app(
     publisher = pr_publisher or _default_pr_publisher(cfg)
     llm_router: StructuredLLMClient | None = router
     sb: SandboxProvider | None = sandbox
+    fetcher: RepoFetcher = repo_fetcher or fetch_public_github_repo
+    byok_limiter = public_rate_limiter or SlidingWindowRateLimiter(
+        max_requests=cfg.public_byok_rate_limit_per_hour,
+        window_seconds=3600.0,
+    )
     hub = RunEventHub()
     tasks: set[asyncio.Task[None]] = set()
 
@@ -242,13 +376,13 @@ def create_app(
         repo.ensure_schema()
         yield
 
-    app = FastAPI(title="PatchPilot API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="PatchPilot API", version="0.8.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
-        allow_headers=["*"],
+        allow_headers=_ALLOWED_CORS_HEADERS,
     )
     app.state.repository = repo
     app.state.event_hub = hub
@@ -277,22 +411,83 @@ def create_app(
 
     async def _execute_run(
         run_id: str,
-        fixture_dir: Path,
         *,
-        hybrid: bool,
+        fixture_dir: Path | None = None,
+        repo_url: str | None = None,
+        ref: str | None = None,
+        test_command: list[str] | None = None,
+        hybrid: bool = False,
         flaky_check: bool = False,
+        byok_gemini_key: str | None = None,
+        byok_groq_key: str | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
+        secrets_to_scrub = (byok_gemini_key, byok_groq_key)
+        target_label = fixture_dir.name if fixture_dir is not None else (repo_url or "unknown")
         repo.update_run(run_id, status=RunStatus.RUNNING)
-        _persist_and_broadcast(loop, run_id, "run.started", {"fixture": fixture_dir.name})
+        _persist_and_broadcast(loop, run_id, "run.started", {"fixture": target_label})
 
         try:
-            report, workspace_files = load_fixture(fixture_dir)
-            active_router = llm_router or LLMRouter(settings=cfg)
-            active_sandbox = sb or _default_sandbox(cfg)
-            active_retriever = retriever or _build_default_retriever(cfg, hybrid=hybrid)
-            active_tracer = tracer or build_tracer(cfg)
-            budget = BudgetConfig.from_settings(cfg)
+            key_overrides: dict[str, object] = {}
+            if byok_gemini_key:
+                key_overrides["gemini_api_key"] = SecretStr(byok_gemini_key)
+            if byok_groq_key:
+                key_overrides["groq_api_key"] = SecretStr(byok_groq_key)
+            run_settings = cfg.model_copy(update=key_overrides) if key_overrides else cfg
+
+            active_router = llm_router or LLMRouter(settings=run_settings)
+            active_sandbox = sb or _default_sandbox(run_settings)
+            active_retriever = retriever or _build_default_retriever(run_settings, hybrid=hybrid)
+            active_tracer = tracer or build_tracer(run_settings)
+            budget = BudgetConfig.from_settings(run_settings)
+
+            effective_verify_command: list[str] | None = test_command
+            if fixture_dir is not None:
+                report, workspace_files = load_fixture(fixture_dir)
+                if test_command is not None:
+                    report = report.model_copy(update={"test_command": test_command})
+            else:
+                assert repo_url is not None
+                loaded_ws = await fetcher(repo_url, ref=ref)
+                workspace_files = loaded_ws.files
+                effective_cmd = test_command or ["pytest", "-q"]
+                effective_verify_command = effective_cmd
+                captured, _cap_res = await asyncio.to_thread(
+                    capture_failure_trace,
+                    workspace_files,
+                    effective_cmd,
+                    active_sandbox,
+                    timeout_seconds=run_settings.sandbox_timeout_seconds,
+                )
+                if captured is None:
+                    abort_msg = "Test command passed; no failing tests to remediate."
+                    repo.update_run(
+                        run_id,
+                        status=RunStatus.NO_FAILURE,
+                        abort_reason=abort_msg,
+                    )
+                    _persist_and_broadcast(
+                        loop,
+                        run_id,
+                        "run.completed",
+                        {
+                            "status": RunStatus.NO_FAILURE.value,
+                            "steps": 0,
+                            "patch_attempts": 0,
+                            "elapsed_seconds": 0.0,
+                            "risk_level": None,
+                            "audit_severity": None,
+                            "proof_bundle_sha256": None,
+                            "pr_url": None,
+                            "abort_reason": abort_msg,
+                        },
+                    )
+                    return
+                report = FailureReport(
+                    fixture_id=loaded_ws.repo_id,
+                    raw_trace=captured,
+                    test_command=effective_cmd,
+                )
 
             def _on_graph_event(ev_type: str, payload: dict[str, Any]) -> None:
                 _persist_and_broadcast(loop, run_id, ev_type, payload)
@@ -309,12 +504,21 @@ def create_app(
                 tracer=active_tracer,
                 run_id=run_id,
                 flaky_check=flaky_check,
-                sandbox_provider=cfg.sandbox_provider,
-                network_disabled=True,
+                sandbox_provider=run_settings.sandbox_provider,
+                network_disabled=(run_settings.sandbox_provider != "ci_runner"),
+                verify_command=effective_verify_command,
             )
 
             risk_level = result.risk_assessment.level if result.risk_assessment else None
-            risk_reasons = result.risk_assessment.reasons if result.risk_assessment else []
+            risk_reasons = [
+                _scrub_secrets(r, secrets_to_scrub)
+                for r in (result.risk_assessment.reasons if result.risk_assessment else [])
+            ]
+            abort_reason = (
+                _scrub_secrets(result.abort_reason, secrets_to_scrub)
+                if result.abort_reason
+                else None
+            )
             usage_json = [u.model_dump(mode="json") for u in result.usage]
             proof_bundle_json = (
                 result.proof_bundle.model_dump(mode="json")
@@ -330,7 +534,7 @@ def create_app(
                 final_diff=result.final_diff,
                 patched_files=result.patched_files,
                 proof_bundle_json=proof_bundle_json,
-                abort_reason=result.abort_reason,
+                abort_reason=abort_reason,
                 usage_json=usage_json,
             )
             assert updated is not None
@@ -341,7 +545,7 @@ def create_app(
                 pr_result = await publisher.open_draft_pr(
                     updated,
                     patched_files=result.patched_files,
-                    base_branch=cfg.github_base_branch,
+                    base_branch=run_settings.github_base_branch,
                 )
                 if not pr_result.dry_run:
                     pr_url = pr_result.pr_url
@@ -393,21 +597,22 @@ def create_app(
                         result.proof_bundle.bundle_sha256 if result.proof_bundle else None
                     ),
                     "pr_url": pr_url,
-                    "abort_reason": result.abort_reason,
+                    "abort_reason": abort_reason,
                 },
             )
         except Exception as exc:
-            logger.exception("Unhandled error in remediation run %s", run_id)
+            safe_error = _scrub_secrets(f"{type(exc).__name__}: {exc}", secrets_to_scrub)
+            logger.error("Unhandled error in remediation run %s: %s", run_id, safe_error)
             repo.update_run(
                 run_id,
                 status=RunStatus.FAILED,
-                abort_reason=f"{type(exc).__name__}: {exc}",
+                abort_reason=safe_error,
             )
             _persist_and_broadcast(
                 loop,
                 run_id,
                 "run.failed",
-                {"status": RunStatus.FAILED.value, "error": f"{type(exc).__name__}: {exc}"},
+                {"status": RunStatus.FAILED.value, "error": safe_error},
             )
 
     @app.get("/health")
@@ -427,23 +632,103 @@ def create_app(
         "/api/runs",
         status_code=status.HTTP_202_ACCEPTED,
         response_model=RunRecord,
-        dependencies=[Depends(_require_auth)],
     )
-    async def create_run(body: CreateRunRequest) -> RunRecord:
-        fixture_dir = _resolve_fixture_dir(body.fixture, datasets_root)
+    async def create_run(
+        body: CreateRunRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_gemini_api_key: str | None = Header(default=None, alias="X-Gemini-Api-Key"),
+        x_groq_api_key: str | None = Header(default=None, alias="X-Groq-Api-Key"),
+    ) -> RunRecord:
+        byok_gemini = (x_gemini_api_key or "").strip() or None
+        byok_groq = (x_groq_api_key or "").strip() or None
+
+        token_secret = cfg.patchpilot_api_token
+        if token_secret is not None and token_secret.get_secret_value():
+            expected = f"Bearer {token_secret.get_secret_value()}"
+            is_bearer_ok = authorization is not None and hmac.compare_digest(
+                authorization, expected
+            )
+            if not is_bearer_ok:
+                if not cfg.allow_public_byok_runs:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid or missing bearer token",
+                    )
+                if not byok_gemini:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Provide a valid bearer token or X-Gemini-Api-Key header",
+                    )
+                client_ip = _extract_client_ip(
+                    request, trust_proxy_headers=cfg.trust_proxy_headers
+                )
+                if not byok_limiter.allow(client_ip):
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail=(
+                            "Public BYOK rate limit exceeded "
+                            f"({cfg.public_byok_rate_limit_per_hour}/hour)"
+                        ),
+                    )
+
+        has_fixture = bool(body.fixture and body.fixture.strip())
+        has_repo = bool(body.repo_url and body.repo_url.strip())
+        if has_fixture == has_repo:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Specify exactly one of 'fixture' or 'repo_url'",
+            )
+
+        try:
+            validated_cmd = validate_pytest_command(body.test_command)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        fixture_dir: Path | None = None
+        repo_url: str | None = None
+        validated_ref: str | None = None
+        fixture_id: str
+
+        if has_fixture:
+            assert body.fixture is not None
+            fixture_dir = _resolve_fixture_dir(body.fixture, datasets_root)
+            fixture_id = fixture_dir.name
+            effective_flaky_check = (
+                bool(body.flaky_check) if body.flaky_check is not None else False
+            )
+        else:
+            assert body.repo_url is not None
+            try:
+                owner, repo_name = parse_public_github_repo(body.repo_url)
+                if body.ref and body.ref.strip():
+                    validated_ref = validate_git_ref(body.ref)
+            except RepoFetchError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            repo_url = f"https://github.com/{owner}/{repo_name}"
+            fixture_id = f"{owner}/{repo_name}"
+            effective_flaky_check = True if body.flaky_check is None else bool(body.flaky_check)
+
         run_id = uuid4().hex
         record = repo.create_run(
             run_id,
-            fixture_id=fixture_dir.name,
+            fixture_id=fixture_id,
             status=RunStatus.QUEUED,
-            repo_url=body.repo_url,
+            repo_url=repo_url,
         )
         task = asyncio.create_task(
             _execute_run(
                 run_id,
-                fixture_dir,
+                fixture_dir=fixture_dir,
+                repo_url=repo_url,
+                ref=validated_ref,
+                test_command=(
+                    validated_cmd if (has_repo or body.test_command != "pytest -q") else None
+                ),
                 hybrid=body.hybrid,
-                flaky_check=body.flaky_check,
+                flaky_check=effective_flaky_check,
+                byok_gemini_key=byok_gemini,
+                byok_groq_key=byok_groq,
             )
         )
         tasks.add(task)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 
 import httpx
@@ -101,3 +102,44 @@ def extract_retry_after(exc: BaseException) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed >= 0 else None
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory per-key sliding-window rate limiter with stale bucket pruning."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int,
+        window_seconds: float = 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_requests < 1 or window_seconds <= 0:
+            raise ValueError("max_requests must be >= 1 and window_seconds must be > 0")
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, key: str) -> bool:
+        now = self._clock()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            stale_keys: list[str] = []
+            for bucket_key, timestamps in self._buckets.items():
+                while timestamps and timestamps[0] <= cutoff:
+                    timestamps.popleft()
+                if not timestamps:
+                    stale_keys.append(bucket_key)
+            for stale in stale_keys:
+                del self._buckets[stale]
+
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+            if len(bucket) >= self._max_requests:
+                return False
+            bucket.append(now)
+            return True

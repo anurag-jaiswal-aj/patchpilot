@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
 
     patchpilot_api_token: SecretStr | None = None
+    allow_public_byok_runs: bool = False
+    public_byok_rate_limit_per_hour: int = Field(default=3, ge=1)
+    trust_proxy_headers: bool = False
     github_token: SecretStr | None = None
     github_webhook_secret: SecretStr | None = None
     github_base_branch: str = "main"
