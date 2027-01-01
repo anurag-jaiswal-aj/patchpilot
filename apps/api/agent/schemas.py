@@ -102,6 +102,9 @@ class ReproductionResult(BaseModel):
     timed_out: bool
     reason: str
     flaky_checks_passed: int = 0
+    deps_installed: list[str] | None = None
+    deps_skipped: list[str] | None = None
+    deps_binary_only: bool | None = None
 
 
 class FileEdit(BaseModel):
@@ -214,6 +217,9 @@ class ProofReproduction(BaseModel):
     sandbox_provider: str
     network_disabled: bool = True
     flaky_checks_passed: int
+    deps_installed: list[str] | None = None
+    deps_skipped: list[str] | None = None
+    deps_binary_only: bool | None = None
 
 
 class ProofVerification(BaseModel):

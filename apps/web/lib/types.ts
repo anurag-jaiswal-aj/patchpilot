@@ -62,6 +62,9 @@ export interface ProofReproduction {
   sandbox_provider: string;
   network_disabled: boolean;
   flaky_checks_passed: number;
+  deps_installed?: string[] | null;
+  deps_skipped?: string[] | null;
+  deps_binary_only?: boolean | null;
 }
 
 export interface ProofVerification {

@@ -6,6 +6,7 @@ from agent.schemas import (
     AuditVerdict,
     LLMUsageRecord,
     ModelTask,
+    ProofBundle,
     ReproductionResult,
     VerificationResult,
 )
@@ -206,3 +207,120 @@ def test_render_proof_card_markdown_contains_table_details_and_hash() -> None:
     assert bundle.bundle_sha256 in md
     assert "network=off" in md
     assert "flaky_checks=2" in md
+
+
+def test_legacy_proof_bundle_without_deps_fields_still_verifies() -> None:
+    legacy_payload = {
+        "bundle_version": "1.0",
+        "bundle_sha256": "16893aa9027f58a728856c3ab511525f04edd88ec56534bbc758fb892b77584b",
+        "reproduction": {
+            "command": [
+                "pytest",
+                "-q",
+                "tests/test_billing.py::test_free_shipping_uses_discounted_subtotal_and_floors_coupon",
+            ],
+            "exit_code": 1,
+            "matched_exception": True,
+            "sandbox_provider": "docker",
+            "network_disabled": True,
+            "flaky_checks_passed": 1,
+        },
+        "verification": {
+            "command": ["pytest", "-q"],
+            "exit_code": 0,
+            "diff_sha256": "b9a04d5e2d0f7b31cbc3b3f21f8d53ec65e2a19c8e3d2ab586a1735573b69151",
+            "files_touched": ["src/billing.py"],
+            "lines_added": 3,
+            "lines_deleted": 3,
+        },
+        "policy": {
+            "source": "defaults",
+            "policy_sha256": "2804a3035b3c020bc32c41ef48403088fdb9d7ee92524164097ac93b4e3bea3c",
+            "risk_level": "LOW",
+            "risk_reasons": [],
+        },
+        "audit": {
+            "approved": True,
+            "severity": "LOW",
+            "findings": [],
+            "auditor_provider": "groq",
+            "auditor_model": "openai/gpt-oss-120b",
+            "skipped": False,
+            "skip_reason": None,
+        },
+        "budget": {
+            "steps_used": 7,
+            "max_steps": 11,
+            "patch_attempts": 1,
+            "elapsed_seconds": 5.42,
+            "total_input_tokens": 2097,
+            "total_output_tokens": 714,
+            "estimated_cost_usd": 0.000535,
+        },
+    }
+    bundle = ProofBundle.model_validate(legacy_payload)
+    assert bundle.reproduction.deps_installed is None
+    assert bundle.reproduction.deps_skipped is None
+    assert bundle.reproduction.deps_binary_only is None
+    assert verify_proof_bundle(bundle) is True
+
+
+def test_proof_bundle_includes_quarantined_deps_and_detects_tampering() -> None:
+    diff = "--- a/src/demo.py\n+++ b/src/demo.py\n-return 1\n+return 2\n"
+    loaded = load_policy_from_workspace({})
+    risk = assess_patch_risk(diff, ["src/demo.py"], policy=loaded.policy)
+    bundle = build_proof_bundle(
+        repro_command=["pytest", "-q"],
+        verify_command=["pytest", "-q"],
+        reproduction=ReproductionResult(
+            reproduced=True,
+            exit_code=1,
+            matched_exception=True,
+            matched_test_id=True,
+            stdout="FAILED",
+            stderr="",
+            timed_out=False,
+            reason="ok",
+            flaky_checks_passed=1,
+            deps_installed=["pydantic>=2.0"],
+            deps_skipped=["git+https://evil.com/x.git (unsafe token 'git+')"],
+            deps_binary_only=True,
+        ),
+        verification=VerificationResult(
+            passed=True,
+            exit_code=0,
+            stdout="1 passed",
+            stderr="",
+            timed_out=False,
+        ),
+        unified_diff=diff,
+        loaded_policy=loaded,
+        risk_assessment=risk,
+        audit_verdict=AuditVerdict(
+            approved=True,
+            severity="LOW",
+            findings=[],
+            auditor_provider="gemini",
+            auditor_model="gemini-3.5-flash-lite",
+        ),
+        steps_used=7,
+        max_steps=11,
+        patch_attempts=1,
+        elapsed_seconds=3.5,
+        usage=[],
+        sandbox_provider="vercel",
+        network_disabled=True,
+    )
+    assert verify_proof_bundle(bundle) is True
+    tampered = bundle.model_copy(
+        update={
+            "reproduction": bundle.reproduction.model_copy(
+                update={"deps_installed": ["evil-pkg>=1.0"]}
+            )
+        }
+    )
+    assert verify_proof_bundle(tampered) is False
+    md = render_proof_card_markdown(bundle)
+    assert "Quarantined Deps (wheels only):" in md
+    assert "pydantic>=2.0" in md
+    assert "Skipped Deps:" in md

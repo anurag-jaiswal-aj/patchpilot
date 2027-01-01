@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxProvider
+from sandbox.deps import DependencyPlan, extract_dependency_plan
 from sandbox.docker_impl import _is_timeout_error, _truncate_output, validate_relative_path
 from sandbox.e2b_impl import normalize_e2b_command
 
@@ -15,6 +16,24 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_VERCEL_SANDBOX_IMAGE = "vercel/sandbox/python:3.14"
 _DEFAULT_WORKDIR = "/vercel/sandbox"
+_WHEEL_PIP_FLAGS: tuple[str, ...] = (
+    "-m",
+    "pip",
+    "install",
+    "--only-binary=:all:",
+    "--no-input",
+    "--disable-pip-version-check",
+    "--timeout",
+    "30",
+)
+
+
+def _sanitize_warning(raw: bytes | str, max_chars: int = 240) -> str:
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    compact = " ".join(text.split())
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 3] + "..."
 
 
 def _is_vercel_timeout_error(exc: BaseException) -> bool:
@@ -108,6 +127,74 @@ class VercelSandboxProvider(SandboxProvider):
                 created_dirs.add(parent_str)
             sandbox.fs.write_text(target.as_posix(), content)
 
+    def _install_phase_one(
+        self,
+        sandbox: Any,
+        workdir: str,
+        plan: DependencyPlan,
+    ) -> tuple[tuple[str, ...], bool, str | None]:
+        """Install pytest + quarantined binary wheels on a clean empty microVM."""
+        if plan.packages:
+            batch_args = [*_WHEEL_PIP_FLAGS, "pytest", *plan.packages]
+            try:
+                install = sandbox.run_command(
+                    "python3",
+                    batch_args,
+                    cwd=workdir,
+                    kill_after=90,
+                    capture_output=True,
+                )
+                if int(getattr(install, "returncode", 1)) == 0:
+                    return plan.packages, True, None
+                raw_err = getattr(install, "stderr", b"") or getattr(install, "stdout", b"") or b""
+                warning = (
+                    "Quarantined wheel batch install failed; fell back to pytest-only "
+                    f"(--only-binary=:all:): {_sanitize_warning(raw_err)}"
+                )
+            except Exception as exc:
+                warning = (
+                    "Quarantined wheel batch install failed; fell back to pytest-only "
+                    f"(--only-binary=:all:): {_sanitize_warning(str(exc))}"
+                )
+
+            fallback = sandbox.run_command(
+                "python3",
+                [*_WHEEL_PIP_FLAGS, "pytest"],
+                cwd=workdir,
+                kill_after=45,
+                capture_output=True,
+            )
+            if int(getattr(fallback, "returncode", 1)) != 0:
+                install_err = getattr(fallback, "stderr", b"") or b""
+                raise RuntimeError(
+                    "Failed to install pytest in Vercel Sandbox: "
+                    f"{_truncate_output(install_err, 512)}"
+                )
+            return (), True, warning
+
+        probe = sandbox.run_command(
+            "python3",
+            ["-m", "pytest", "--version"],
+            cwd=workdir,
+            kill_after=15,
+            capture_output=True,
+        )
+        if int(getattr(probe, "returncode", 1)) != 0:
+            install = sandbox.run_command(
+                "python3",
+                [*_WHEEL_PIP_FLAGS, "pytest"],
+                cwd=workdir,
+                kill_after=45,
+                capture_output=True,
+            )
+            if int(getattr(install, "returncode", 1)) != 0:
+                install_err = getattr(install, "stderr", b"") or b""
+                raise RuntimeError(
+                    "Failed to install pytest in Vercel Sandbox: "
+                    f"{_truncate_output(install_err, 512)}"
+                )
+        return (), True, None
+
     def run(
         self,
         files: Mapping[str, str],
@@ -117,11 +204,12 @@ class VercelSandboxProvider(SandboxProvider):
         env: Mapping[str, str] | None = None,
     ) -> ExecutionResult:
         cmd = normalize_e2b_command(command)
-        # Validate all paths BEFORE provisioning a remote microVM.
+        # Validate all paths and parse dependencies statically on the host BEFORE booting a microVM.
         validated_files = [
             (validate_relative_path(raw_path), content)
             for raw_path, content in sorted(files.items())
         ]
+        plan = extract_dependency_plan(files)
         if not self.is_available():
             raise RuntimeError(
                 "Vercel Sandbox credentials missing. Set VERCEL_TOKEN + VERCEL_TEAM_ID + "
@@ -132,11 +220,18 @@ class VercelSandboxProvider(SandboxProvider):
             self._config.timeout_seconds if timeout_seconds is None else timeout_seconds
         )
         effective_timeout = max(1, min(requested_timeout, self._config.timeout_seconds, 60))
+        is_pytest_cmd = (
+            len(cmd) >= 3 and cmd[0] == "python3" and cmd[1] == "-m" and cmd[2] == "pytest"
+        )
+        time_limit_margin = 105 if (is_pytest_cmd and plan.packages) else 45
         started_at = self._clock()
         timed_out = False
         exit_code = 1
         stdout_raw: bytes | str = b""
         stderr_raw: bytes | str = b""
+        deps_installed: tuple[str, ...] = ()
+        deps_binary_only: bool | None = None
+        deps_warning: str | None = None
 
         client = self._client_factory(
             token=self._token,
@@ -148,42 +243,17 @@ class VercelSandboxProvider(SandboxProvider):
             with client.create_sandbox(
                 image=self._image,
                 persistent=False,
-                execution_time_limit=effective_timeout + 45,
+                execution_time_limit=effective_timeout + time_limit_margin,
                 destroy=True,
             ) as sandbox:
                 workdir = str(getattr(sandbox, "cwd", None) or _DEFAULT_WORKDIR)
-                # Install pytest on the clean empty sandbox BEFORE locking down the network.
-                if len(cmd) >= 3 and cmd[0] == "python3" and cmd[1] == "-m" and cmd[2] == "pytest":
-                    probe = sandbox.run_command(
-                        "python3",
-                        ["-m", "pytest", "--version"],
-                        cwd=workdir,
-                        kill_after=15,
-                        capture_output=True,
+                # Phase 1: Install pytest + quarantined wheels on the clean empty sandbox.
+                if is_pytest_cmd:
+                    deps_installed, deps_binary_only, deps_warning = self._install_phase_one(
+                        sandbox, workdir, plan
                     )
-                    if int(getattr(probe, "returncode", 1)) != 0:
-                        install = sandbox.run_command(
-                            "python3",
-                            [
-                                "-m",
-                                "pip",
-                                "install",
-                                "--quiet",
-                                "--disable-pip-version-check",
-                                "pytest",
-                            ],
-                            cwd=workdir,
-                            kill_after=45,
-                            capture_output=True,
-                        )
-                        if int(getattr(install, "returncode", 1)) != 0:
-                            install_err = getattr(install, "stderr", b"") or b""
-                            raise RuntimeError(
-                                "Failed to install pytest in Vercel Sandbox: "
-                                f"{_truncate_output(install_err, 512)}"
-                            )
 
-                # Strict zero-network invariant: lock network BEFORE uploading untrusted code.
+                # Phase 2: Lock network BEFORE uploading a single byte of untrusted code.
                 deny_policy = self._deny_all_factory()
                 if hasattr(sandbox, "update_network_policy"):
                     sandbox.update_network_policy(deny_policy)
@@ -192,10 +262,16 @@ class VercelSandboxProvider(SandboxProvider):
 
                 self._upload_files(sandbox, workdir, validated_files)
 
+                has_src_layout = any(
+                    rel_path.parts and rel_path.parts[0] == "src"
+                    for rel_path, _ in validated_files
+                )
+                pythonpath = f"{workdir}:{workdir}/src" if has_src_layout else workdir
+
                 sandbox_env: dict[str, str] = {
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTHONUNBUFFERED": "1",
-                    "PYTHONPATH": workdir,
+                    "PYTHONPATH": pythonpath,
                 }
                 if env:
                     sandbox_env.update(env)
@@ -235,4 +311,8 @@ class VercelSandboxProvider(SandboxProvider):
             stderr=_truncate_output(stderr_raw, self._config.max_output_bytes),
             timed_out=timed_out,
             duration_seconds=duration,
+            deps_installed=deps_installed,
+            deps_skipped=plan.skipped,
+            deps_binary_only=deps_binary_only,
+            deps_warning=deps_warning,
         )

@@ -33,6 +33,10 @@ class ExecutionResult(BaseModel):
     stderr: str
     timed_out: bool
     duration_seconds: float
+    deps_installed: tuple[str, ...] = ()
+    deps_skipped: tuple[str, ...] = ()
+    deps_binary_only: bool | None = None
+    deps_warning: str | None = None
 
 
 class SandboxProvider(ABC):

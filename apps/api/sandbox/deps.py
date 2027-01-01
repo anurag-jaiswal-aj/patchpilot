@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import re
+import tomllib
+from collections.abc import Mapping
+from pathlib import PurePosixPath
+
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+from pydantic import BaseModel, ConfigDict
+
+MAX_QUARANTINED_DEPS = 25
+MAX_SPECIFIER_LENGTH = 128
+MAX_ENTRY_LENGTH = 256
+MAX_REQUIREMENTS_DEPTH = 5
+
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_ALLOWED_RAW_CHARS_RE = re.compile(r"""^[A-Za-z0-9._\-\[\],=<>!~*+()\s;:"']+$""")
+_POETRY_VERSION_RE = re.compile(r"^([~^])(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
+_POETRY_PLAIN_SPEC_RE = re.compile(r"^[A-Za-z0-9._\-,=<>!~*\s]+$")
+_OPTIONAL_DEP_GROUPS = frozenset({"test", "tests", "dev", "testing"})
+_REQUIREMENT_FILES = ("requirements.txt", "requirements-dev.txt", "requirements-test.txt")
+_ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".tgz", ".zip")
+_FORBIDDEN_SUBSTRINGS = (
+    "http://",
+    "https://",
+    "ftp://",
+    "ssh://",
+    "file://",
+    "git+",
+    "hg+",
+    "svn+",
+    "bzr+",
+    "@",
+    "..",
+    "/",
+    "\\",
+)
+_FORBIDDEN_FLAG_PREFIXES = (
+    "-e",
+    "--editable",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--trusted-host",
+    "--config-settings",
+    "--install-option",
+    "-c",
+    "--constraint",
+    "--pre",
+    "--no-binary",
+    "--only-binary",
+    "--hash",
+    "--no-deps",
+    "--use-feature",
+)
+
+
+class DependencyPlan(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    packages: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+    truncated: bool = False
+
+
+def _normalize_workspace_path(raw_path: str) -> str | None:
+    cleaned = raw_path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned.startswith("/"):
+        return None
+    parts = PurePosixPath(cleaned).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _strip_inline_comment(line: str) -> str:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    return re.split(r"\s+#", stripped, maxsplit=1)[0].strip()
+
+
+def _resolve_relative_include(current_file: str, raw_target: str) -> str | None:
+    target = raw_target.strip().strip('"').strip("'")
+    if not target or target.startswith("/") or "\\" in target:
+        return None
+    lowered = target.lower()
+    if any(token in lowered for token in ("http://", "https://", "git+", "file://", "ssh://")):
+        return None
+    base_parent = PurePosixPath(current_file).parent
+    joined = (base_parent / target).as_posix()
+    return _normalize_workspace_path(joined)
+
+
+def _extract_include_target(line: str) -> str | None:
+    if line == "-r" or line == "--requirement":
+        return ""
+    if line.startswith("-r "):
+        return line[3:].strip()
+    if line.startswith("-r") and len(line) > 2 and not line[2].isalnum():
+        return line[2:].strip()
+    if line.startswith("--requirement="):
+        return line.split("=", 1)[1].strip()
+    if line.startswith("--requirement "):
+        return line[len("--requirement ") :].strip()
+    return None
+
+
+def _convert_poetry_constraint(name: str, raw_constraint: str) -> str | None:
+    constraint = raw_constraint.strip()
+    if not constraint:
+        return None
+    lowered = constraint.lower()
+    if any(token in lowered for token in _FORBIDDEN_SUBSTRINGS):
+        return None
+    if constraint == "*":
+        return name
+    match = _POETRY_VERSION_RE.match(constraint)
+    if match:
+        op, major_s, minor_s, patch_s = match.groups()
+        major = int(major_s)
+        minor = int(minor_s) if minor_s is not None else None
+        patch = int(patch_s) if patch_s is not None else None
+        if op == "^":
+            if major > 0:
+                upper = f"{major + 1}.0.0" if patch is not None else (
+                    f"{major + 1}.0" if minor is not None else f"{major + 1}"
+                )
+            elif minor is not None and minor > 0:
+                upper = f"0.{minor + 1}.0" if patch is not None else f"0.{minor + 1}"
+            elif patch is not None:
+                upper = f"0.0.{patch + 1}"
+            else:
+                upper = "1"
+            return f"{name}>={constraint[1:]},<{upper}"
+        # Tilde constraint (~)
+        if patch is not None and minor is not None:
+            return f"{name}>={constraint[1:]},<{major}.{minor + 1}.0"
+        if minor is not None:
+            return f"{name}>={constraint[1:]},<{major}.{minor + 1}"
+        return f"{name}>={constraint[1:]},<{major + 1}"
+    if not _POETRY_PLAIN_SPEC_RE.match(constraint):
+        return None
+    if constraint[0].isdigit():
+        return f"{name}=={constraint}"
+    return f"{name}{constraint}"
+
+
+def _short_entry(entry: str) -> str:
+    compact = " ".join(entry.split())
+    if len(compact) <= 96:
+        return compact
+    return compact[:93] + "..."
+
+
+def _validate_requirement_entry(raw_entry: str) -> tuple[str | None, str | None, str | None]:
+    """Return (canonical_name, normalized_spec, skip_reason)."""
+    entry = raw_entry.strip()
+    if not entry:
+        return None, None, None
+    if len(entry) > MAX_ENTRY_LENGTH:
+        return None, None, f"{_short_entry(entry)} (entry too long)"
+
+    lowered = entry.lower()
+    if entry.startswith("-"):
+        return None, None, f"{_short_entry(entry)} (pip flag forbidden)"
+    for prefix in _FORBIDDEN_FLAG_PREFIXES:
+        if (
+            lowered == prefix
+            or lowered.startswith(f"{prefix} ")
+            or lowered.startswith(f"{prefix}=")
+        ):
+            return None, None, f"{_short_entry(entry)} (pip flag forbidden)"
+
+    if entry.startswith("."):
+        return None, None, f"{_short_entry(entry)} (local path forbidden)"
+    if lowered.endswith(_ARCHIVE_SUFFIXES):
+        return None, None, f"{_short_entry(entry)} (archive path forbidden)"
+    for token in _FORBIDDEN_SUBSTRINGS:
+        if token in lowered:
+            return None, None, f"{_short_entry(entry)} (unsafe token '{token}')"
+
+    if not _ALLOWED_RAW_CHARS_RE.match(entry):
+        return None, None, f"{_short_entry(entry)} (disallowed characters)"
+
+    try:
+        req = Requirement(entry)
+    except InvalidRequirement:
+        return None, None, f"{_short_entry(entry)} (invalid requirement)"
+
+    if req.url is not None:
+        return None, None, f"{_short_entry(entry)} (direct URL forbidden)"
+    if not _PACKAGE_NAME_RE.match(req.name):
+        return None, None, f"{_short_entry(entry)} (invalid package name)"
+    for extra in req.extras:
+        if not _PACKAGE_NAME_RE.match(extra):
+            return None, None, f"{_short_entry(entry)} (invalid extra name)"
+    raw_spec_part = entry[len(req.name) :].split(";", 1)[0].strip()
+    if len(raw_spec_part) > MAX_SPECIFIER_LENGTH or len(str(req.specifier)) > MAX_SPECIFIER_LENGTH:
+        return None, None, f"{_short_entry(entry)} (specifier too long)"
+
+    canonical = str(canonicalize_name(req.name))
+    return canonical, str(req), None
+
+
+def _parse_pyproject_toml(content: str) -> tuple[list[str], list[str]]:
+    entries: list[str] = []
+    skipped: list[str] = []
+    try:
+        data = tomllib.loads(content)
+    except tomllib.TOMLDecodeError:
+        skipped.append("pyproject.toml (invalid TOML)")
+        return entries, skipped
+
+    project = data.get("project")
+    if isinstance(project, Mapping):
+        deps = project.get("dependencies")
+        if isinstance(deps, list):
+            for item in deps:
+                if isinstance(item, str):
+                    entries.append(item)
+                else:
+                    skipped.append(f"pyproject.toml dependency {type(item).__name__} (non-string)")
+        opt_deps = project.get("optional-dependencies")
+        if isinstance(opt_deps, Mapping):
+            for group_name, group_items in opt_deps.items():
+                if (
+                    not isinstance(group_name, str)
+                    or group_name.lower() not in _OPTIONAL_DEP_GROUPS
+                ):
+                    continue
+                if isinstance(group_items, list):
+                    for item in group_items:
+                        if isinstance(item, str):
+                            entries.append(item)
+
+    tool = data.get("tool")
+    poetry = tool.get("poetry") if isinstance(tool, Mapping) else None
+    if isinstance(poetry, Mapping):
+        poetry_groups: list[object] = [poetry.get("dependencies")]
+        group_table = poetry.get("group")
+        if isinstance(group_table, Mapping):
+            dev_group = group_table.get("dev")
+            if isinstance(dev_group, Mapping):
+                poetry_groups.append(dev_group.get("dependencies"))
+        for table in poetry_groups:
+            if not isinstance(table, Mapping):
+                continue
+            for pkg_name, constraint in table.items():
+                if not isinstance(pkg_name, str):
+                    continue
+                if str(canonicalize_name(pkg_name)) == "python":
+                    continue
+                if not isinstance(constraint, str):
+                    continue
+                converted = _convert_poetry_constraint(pkg_name, constraint)
+                if converted is None:
+                    skipped.append(
+                        f"{pkg_name}={_short_entry(constraint)} (unsupported poetry spec)"
+                    )
+                    continue
+                entries.append(converted)
+
+    return entries, skipped
+
+
+def _collect_requirements_file(
+    path: str,
+    file_index: Mapping[str, str],
+    *,
+    visited: set[str],
+    depth: int,
+    entries: list[str],
+    skipped: list[str],
+    sources: list[str],
+) -> None:
+    if path in visited:
+        skipped.append(f"-r {path} (cycle)")
+        return
+    if depth > MAX_REQUIREMENTS_DEPTH:
+        skipped.append(f"-r {path} (include depth exceeded)")
+        return
+    content = file_index.get(path)
+    if content is None:
+        return
+    visited.add(path)
+    sources.append(path)
+
+    for raw_line in content.splitlines():
+        line = _strip_inline_comment(raw_line)
+        if not line:
+            continue
+        include_target = _extract_include_target(line)
+        if include_target is not None:
+            resolved = _resolve_relative_include(path, include_target)
+            if resolved is None or resolved not in file_index:
+                skipped.append(f"{_short_entry(line)} (unsafe or missing include)")
+                continue
+            _collect_requirements_file(
+                resolved,
+                file_index,
+                visited=visited,
+                depth=depth + 1,
+                entries=entries,
+                skipped=skipped,
+                sources=sources,
+            )
+            continue
+        entries.append(line)
+
+
+def extract_dependency_plan(workspace_files: Mapping[str, str]) -> DependencyPlan:
+    """Parse Python dependencies purely statically from in-memory workspace files."""
+    file_index: dict[str, str] = {}
+    for raw_path, content in workspace_files.items():
+        normalized = _normalize_workspace_path(raw_path)
+        if normalized is not None:
+            file_index[normalized] = content
+
+    raw_entries: list[str] = []
+    skipped: list[str] = []
+    sources: list[str] = []
+
+    pyproject_content = file_index.get("pyproject.toml")
+    if pyproject_content is not None:
+        sources.append("pyproject.toml")
+        pyproject_entries, pyproject_skipped = _parse_pyproject_toml(pyproject_content)
+        raw_entries.extend(pyproject_entries)
+        skipped.extend(pyproject_skipped)
+
+    visited_reqs: set[str] = set()
+    for req_file in _REQUIREMENT_FILES:
+        if req_file in file_index and req_file not in visited_reqs:
+            _collect_requirements_file(
+                req_file,
+                file_index,
+                visited=visited_reqs,
+                depth=0,
+                entries=raw_entries,
+                skipped=skipped,
+                sources=sources,
+            )
+
+    packages: list[str] = []
+    seen_canonical: set[str] = set()
+    truncated = False
+
+    for entry in raw_entries:
+        canonical, normalized_spec, skip_reason = _validate_requirement_entry(entry)
+        if skip_reason is not None:
+            skipped.append(skip_reason)
+            continue
+        if canonical is None or normalized_spec is None:
+            continue
+        if canonical == "pytest" or canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        if len(packages) >= MAX_QUARANTINED_DEPS:
+            truncated = True
+            skipped.append(f"{_short_entry(normalized_spec)} (limit {MAX_QUARANTINED_DEPS})")
+            continue
+        packages.append(normalized_spec)
+
+    return DependencyPlan(
+        packages=tuple(packages),
+        skipped=tuple(skipped),
+        sources=tuple(sources),
+        truncated=truncated,
+    )

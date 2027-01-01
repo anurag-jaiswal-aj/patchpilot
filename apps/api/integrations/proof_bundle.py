@@ -29,6 +29,9 @@ _REFERENCE_RATES_PER_1M_USD: dict[str, tuple[float, float]] = {
 }
 
 
+_OPTIONAL_REPRO_KEYS = ("deps_installed", "deps_skipped", "deps_binary_only")
+
+
 def canonical_json(data: Any) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
@@ -37,9 +40,18 @@ def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _strip_null_optional_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned = {k: v for k, v in payload.items() if k != "bundle_sha256"}
+    repro = cleaned.get("reproduction")
+    if isinstance(repro, Mapping):
+        cleaned["reproduction"] = {
+            k: v for k, v in repro.items() if not (k in _OPTIONAL_REPRO_KEYS and v is None)
+        }
+    return cleaned
+
+
 def compute_bundle_sha256(payload_without_hash: Mapping[str, Any]) -> str:
-    filtered = {k: v for k, v in payload_without_hash.items() if k != "bundle_sha256"}
-    return sha256_hex(canonical_json(filtered))
+    return sha256_hex(canonical_json(_strip_null_optional_fields(payload_without_hash)))
 
 
 def estimate_cost_usd(usage: Sequence[LLMUsageRecord]) -> float:
@@ -85,6 +97,9 @@ def build_proof_bundle(
         sandbox_provider=sandbox_provider,
         network_disabled=network_disabled,
         flaky_checks_passed=reproduction.flaky_checks_passed,
+        deps_installed=reproduction.deps_installed,
+        deps_skipped=reproduction.deps_skipped,
+        deps_binary_only=reproduction.deps_binary_only,
     )
     proof_verify = ProofVerification(
         command=list(verify_command),
@@ -163,6 +178,16 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         else "- No findings reported."
     )
     net_label = "network=off" if repro.network_disabled else "network=on"
+    deps_lines: list[str] = []
+    if repro.deps_installed:
+        mode = "wheels only" if repro.deps_binary_only else "quarantined"
+        deps_lines.append(
+            f"- **Quarantined Deps ({mode}):** `{'`, `'.join(repro.deps_installed)}`"
+        )
+    if repro.deps_skipped:
+        deps_lines.append(
+            f"- **Skipped Deps:** `{'`, `'.join(repro.deps_skipped)}`"
+        )
     lines = [
         "### Proof-Carrying PR Card",
         "",
@@ -203,6 +228,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         f"- **Policy SHA-256:** `{policy.policy_sha256}`",
         f"- **Repro Command:** `{' '.join(repro.command)}`",
         f"- **Verify Command:** `{' '.join(verify.command)}`",
+        *deps_lines,
         "",
         "**Risk Gate Reasons**",
         risk_reasons_md,

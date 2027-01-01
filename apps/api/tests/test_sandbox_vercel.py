@@ -37,6 +37,8 @@ class _FakeSandbox:
         stdout: bytes = b"1 passed in 0.01s\n",
         stderr: bytes = b"",
         returncode: int = 0,
+        batch_install_rc: int = 0,
+        batch_install_stderr: bytes = b"",
     ) -> None:
         self.cwd = "/vercel/sandbox"
         self.fs = _FakeFS(log)
@@ -46,6 +48,8 @@ class _FakeSandbox:
         self._stdout = stdout
         self._stderr = stderr
         self._returncode = returncode
+        self._batch_install_rc = batch_install_rc
+        self._batch_install_stderr = batch_install_stderr
         self.commands: list[tuple[str, list[str], dict[str, str] | None]] = []
         self.destroyed = False
 
@@ -78,6 +82,13 @@ class _FakeSandbox:
                 returncode=0 if self._pytest_present else 1, stdout=b"", stderr=b""
             )
         if args[:3] == ["-m", "pip", "install"]:
+            if len(args) > 9:
+                self._log.append("install_batch")
+                return SimpleNamespace(
+                    returncode=self._batch_install_rc,
+                    stdout=b"",
+                    stderr=self._batch_install_stderr,
+                )
             self._log.append("install_pytest")
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
         self._log.append("run_tests")
@@ -149,13 +160,107 @@ def test_vercel_denies_network_before_uploading_untrusted_code() -> None:
     assert log.index("write:/vercel/sandbox/src/app.py") < log.index("run_tests")
     assert log.index("run_tests") < log.index("destroy")
 
-    # Verify no host secrets are injected into sandbox command env.
+    # Verify no host secrets are injected and src/ layout adds :/vercel/sandbox/src.
     test_env = sandbox.commands[-1][2]
     assert test_env == {
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
-        "PYTHONPATH": "/vercel/sandbox",
+        "PYTHONPATH": "/vercel/sandbox:/vercel/sandbox/src",
     }
+    assert res.deps_binary_only is True
+    assert res.deps_installed == ()
+    assert res.deps_skipped == ()
+    assert res.deps_warning is None
+
+
+def test_vercel_two_phase_wheel_install_order_and_src_pythonpath() -> None:
+    log: list[str] = []
+    sandbox = _FakeSandbox(log, pytest_present=False)
+    client = _FakeClient(sandbox, log)
+
+    provider = VercelSandboxProvider(
+        SandboxConfig(timeout_seconds=30),
+        token="tok",
+        team_id="team",
+        project_id="proj",
+        client_factory=lambda **_kw: client,
+        deny_all_factory=lambda: "DENY_ALL",
+    )
+    res = provider.run(
+        {
+            "pyproject.toml": (
+                '[project]\nname = "demo"\ndependencies = ["pydantic>=2.0", "git+https://x/y"]\n'
+            ),
+            "src/demo/models.py": "x = 1\n",
+            "tests/test_models.py": "def test_x(): assert True\n",
+        },
+        ["pytest", "-q"],
+    )
+
+    assert res.exit_code == 0
+    assert res.deps_installed == ("pydantic>=2.0",)
+    assert res.deps_binary_only is True
+    assert res.deps_warning is None
+    assert len(res.deps_skipped) == 1
+    assert "git+" in res.deps_skipped[0]
+
+    # Phase 1 batch wheel install must happen BEFORE deny_all, and deny_all BEFORE upload.
+    assert log.index("install_batch") < log.index("network_policy:DENY_ALL")
+    assert log.index("network_policy:DENY_ALL") < log.index("write:/vercel/sandbox/pyproject.toml")
+    assert log.index("write:/vercel/sandbox/src/demo/models.py") < log.index("run_tests")
+
+    install_cmd = sandbox.commands[0]
+    assert install_cmd[0] == "python3"
+    assert "--only-binary=:all:" in install_cmd[1]
+    assert "--no-input" in install_cmd[1]
+    assert install_cmd[1][-2:] == ["pytest", "pydantic>=2.0"]
+    assert sandbox.commands[-1][2] is not None
+    assert sandbox.commands[-1][2]["PYTHONPATH"] == "/vercel/sandbox:/vercel/sandbox/src"
+    assert sandbox.destroyed is True
+    assert client.closed is True
+
+
+def test_vercel_batch_wheel_failure_falls_back_to_pytest_only_binary() -> None:
+    log: list[str] = []
+    sandbox = _FakeSandbox(
+        log,
+        pytest_present=False,
+        batch_install_rc=1,
+        batch_install_stderr=b"ERROR: No matching distribution found for exotic-sdist-only",
+    )
+    client = _FakeClient(sandbox, log)
+
+    provider = VercelSandboxProvider(
+        SandboxConfig(timeout_seconds=30),
+        token="tok",
+        team_id="team",
+        project_id="proj",
+        client_factory=lambda **_kw: client,
+        deny_all_factory=lambda: "DENY_ALL",
+    )
+    res = provider.run(
+        {
+            "requirements.txt": "exotic-sdist-only>=1.0\n",
+            "app.py": "x = 1\n",
+        },
+        ["pytest", "-q"],
+    )
+
+    assert res.exit_code == 0
+    assert res.deps_installed == ()
+    assert res.deps_binary_only is True
+    assert res.deps_warning is not None
+    assert "fell back to pytest-only" in res.deps_warning
+    assert "exotic-sdist-only" in res.deps_warning
+
+    assert log.index("install_batch") < log.index("install_pytest")
+    assert log.index("install_pytest") < log.index("network_policy:DENY_ALL")
+    assert "--only-binary=:all:" in sandbox.commands[0][1]
+    assert "--only-binary=:all:" in sandbox.commands[1][1]
+    assert sandbox.commands[1][1][-1] == "pytest"
+    assert sandbox.commands[-1][2] is not None
+    assert sandbox.commands[-1][2]["PYTHONPATH"] == "/vercel/sandbox"
+    assert sandbox.destroyed is True
 
 
 def test_vercel_rejects_path_traversal_before_creating_microvm() -> None:

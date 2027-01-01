@@ -608,6 +608,9 @@ def build_graph(
             timed_out=False,
             reason="Exact failure reproduced inside isolated sandbox",
             flaky_checks_passed=flaky_checks_passed,
+            deps_installed=list(result.deps_installed) if result.deps_installed else None,
+            deps_skipped=list(result.deps_skipped) if result.deps_skipped else None,
+            deps_binary_only=result.deps_binary_only,
         )
         _emit(
             "node.completed",
@@ -617,6 +620,17 @@ def build_graph(
                 "reproduced": True,
                 "exit_code": result.exit_code,
                 "flaky_checks_passed": flaky_checks_passed,
+                **(
+                    {"deps_installed": list(result.deps_installed)}
+                    if result.deps_installed
+                    else {}
+                ),
+                **(
+                    {"deps_skipped": list(result.deps_skipped)}
+                    if result.deps_skipped
+                    else {}
+                ),
+                **({"deps_warning": result.deps_warning} if result.deps_warning else {}),
             },
         )
         return {"steps": steps, "repro_command": repro_cmd, "reproduction": repro}

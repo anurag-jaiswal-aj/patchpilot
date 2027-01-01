@@ -96,6 +96,29 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
               </div>
             </div>
 
+            {(bundle.reproduction.deps_installed &&
+              bundle.reproduction.deps_installed.length > 0) ||
+            (bundle.reproduction.deps_skipped && bundle.reproduction.deps_skipped.length > 0) ? (
+              <div className="space-y-1.5 border border-neutral-800 bg-black p-2.5">
+                {bundle.reproduction.deps_installed &&
+                bundle.reproduction.deps_installed.length > 0 ? (
+                  <div className="break-words whitespace-normal text-[10px] leading-relaxed text-neutral-200">
+                    <span className="text-neutral-500">
+                      Quarantined Deps
+                      {bundle.reproduction.deps_binary_only ? " (wheels only)" : ""}:{" "}
+                    </span>
+                    {bundle.reproduction.deps_installed.join(", ")}
+                  </div>
+                ) : null}
+                {bundle.reproduction.deps_skipped && bundle.reproduction.deps_skipped.length > 0 ? (
+                  <div className="break-words whitespace-normal text-[10px] leading-relaxed text-neutral-500">
+                    <span>Skipped Deps: </span>
+                    {bundle.reproduction.deps_skipped.join(", ")}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             <div className="border border-neutral-800 bg-black p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[9px] text-neutral-500 uppercase">Policy</span>
