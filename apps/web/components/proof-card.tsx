@@ -137,7 +137,7 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                     : `${bundle.audit.approved ? "APPROVED" : "FLAGGED"} · ${bundle.audit.severity}`}
                 </span>
               </div>
-              <div className="mt-1 truncate text-[10px] text-neutral-400">
+              <div className="mt-1 break-words whitespace-normal text-[10px] leading-relaxed text-neutral-400">
                 {bundle.audit.skipped
                   ? (bundle.audit.skip_reason ?? "Auditor unavailable")
                   : `${bundle.audit.auditor_provider}/${bundle.audit.auditor_model}`}
@@ -145,7 +145,7 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
               {bundle.audit.findings.length > 0 ? (
                 <ul className="mt-2 space-y-1 border-t border-neutral-900 pt-2 text-[10px] text-amber-200">
                   {bundle.audit.findings.map((finding) => (
-                    <li key={finding} className="leading-snug">
+                    <li key={finding} className="break-words whitespace-normal leading-relaxed">
                       • {finding}
                     </li>
                   ))}
