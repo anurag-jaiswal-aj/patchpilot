@@ -1,8 +1,8 @@
 # PatchPilot
 
-[![Live Demo (Instant Replay Mode)](https://img.shields.io/badge/Live%20Demo-Instant%20Replay%20Mode-10b981?style=for-the-badge)](https://patchpilot-aj.vercel.app)
+[![Live Demo (Instant Replay Mode)](https://img.shields.io/badge/Live%20Demo-Instant%20Replay%20Mode-10b981?style=for-the-badge)](https://patchpilot.anuragjaiswal.me)
 
-**[Try the Live Control Plane (Instant Replay Mode) → https://patchpilot-aj.vercel.app](https://patchpilot-aj.vercel.app)**
+**[Try the Live Control Plane (Instant Replay Mode) → https://patchpilot.anuragjaiswal.me](https://patchpilot.anuragjaiswal.me)**
 
 Autonomous CI & production incident remediation agent built on a strict **\$0 stack**.
 
