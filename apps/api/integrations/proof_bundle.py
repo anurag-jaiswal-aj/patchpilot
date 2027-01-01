@@ -40,7 +40,7 @@ _REFERENCE_RATES_PER_1M_USD: dict[str, tuple[float, float]] = {
 }
 
 
-_OPTIONAL_REPRO_KEYS = ("deps_installed", "deps_skipped", "deps_binary_only")
+_OPTIONAL_REPRO_KEYS = ("deps_installed", "deps_skipped", "deps_binary_only", "language")
 _EXCLUDED_HASH_KEYS = frozenset({"bundle_sha256", "signature"})
 
 
@@ -215,6 +215,7 @@ def build_proof_bundle(
         deps_installed=reproduction.deps_installed,
         deps_skipped=reproduction.deps_skipped,
         deps_binary_only=reproduction.deps_binary_only,
+        language=reproduction.language,
     )
     proof_verify = ProofVerification(
         command=list(verify_command),
@@ -296,9 +297,13 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         else "- No findings reported."
     )
     net_label = "network=off" if repro.network_disabled else "network=on"
+    lang_label = f", lang={repro.language}" if repro.language else ""
     deps_lines: list[str] = []
     if repro.deps_installed:
-        mode = "wheels only" if repro.deps_binary_only else "quarantined"
+        if repro.language == "node":
+            mode = "--ignore-scripts"
+        else:
+            mode = "wheels only" if repro.deps_binary_only else "quarantined"
         deps_lines.append(
             f"- **Quarantined Deps ({mode}):** `{'`, `'.join(repro.deps_installed)}`"
         )
@@ -330,7 +335,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         (
             f"| Reproduction | `exit {repro.exit_code}` "
             f"(matched={repro.matched_exception}) | "
-            f"`{repro.sandbox_provider}` ({net_label}), "
+            f"`{repro.sandbox_provider}` ({net_label}{lang_label}), "
             f"flaky_checks={repro.flaky_checks_passed} |"
         ),
         (

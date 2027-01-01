@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
+from agent.languages import detect_language, get_language_adapter
 from agent.policy import load_policy_from_workspace
 from agent.router import LLMRouter, StructuredLLMClient
 from agent.schemas import (
@@ -109,7 +110,68 @@ def _extract_client_ip(request: Request, *, trust_proxy_headers: bool) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def validate_pytest_command(raw: str) -> list[str]:
+_NODE_SAFE_FLAGS = frozenset(
+    {
+        "run",
+        "--ci",
+        "--no-install",
+        "--runInBand",
+        "--silent",
+        "--verbose",
+        "--bail",
+        "--no-coverage",
+    }
+)
+_NODE_BIN_COMMANDS = frozenset({"./node_modules/.bin/vitest", "./node_modules/.bin/jest"})
+
+
+def _validate_node_tokens(tokens: list[str]) -> list[str]:
+    if tokens[0] == "npm":
+        if tokens in (["npm", "test"], ["npm", "run", "test"]):
+            return tokens
+        raise ValueError("Only 'npm test' is allowed for npm test commands")
+
+    if tokens[0] == "npx":
+        idx = 1
+        if idx < len(tokens) and tokens[idx] == "--no-install":
+            idx += 1
+        if idx >= len(tokens) or tokens[idx] not in {"vitest", "jest"}:
+            raise ValueError("Only 'npx [--no-install] vitest|jest ...' commands are allowed")
+        rest = tokens[idx + 1 :]
+    elif tokens[0] in {"vitest", "jest"}:
+        tokens = ["npx", "--no-install", *tokens]
+        rest = tokens[3:]
+    elif tokens[0] in _NODE_BIN_COMMANDS:
+        rest = tokens[1:]
+    else:
+        raise ValueError("Disallowed Node test command")
+
+    idx = 0
+    while idx < len(rest):
+        token = rest[idx]
+        if token in _NODE_SAFE_FLAGS:
+            idx += 1
+            continue
+        if token in {"--reporter=verbose", "--reporter=basic", "--reporter=dot"}:
+            idx += 1
+            continue
+        if token in {"-t", "--testNamePattern"}:
+            if idx + 1 >= len(rest):
+                raise ValueError(f"Flag {token} requires an argument")
+            idx += 2
+            continue
+        if token.startswith("-"):
+            raise ValueError(f"Disallowed Node test flag: {token!r}")
+        try:
+            validate_relative_path(token)
+        except SandboxPathError as exc:
+            raise ValueError(f"Unsafe test path in test_command: {token!r}") from exc
+        idx += 1
+
+    return tokens
+
+
+def validate_test_command(raw: str) -> list[str]:
     text = raw.strip()
     if not text:
         raise ValueError("test_command must not be empty")
@@ -122,6 +184,9 @@ def validate_pytest_command(raw: str) -> list[str]:
     if not tokens:
         raise ValueError("test_command must not be empty")
 
+    if tokens[0] in {"npm", "npx", "vitest", "jest"} or tokens[0] in _NODE_BIN_COMMANDS:
+        return _validate_node_tokens(tokens)
+
     if tokens[0] == "pytest":
         args = tokens[1:]
     elif (
@@ -133,7 +198,8 @@ def validate_pytest_command(raw: str) -> list[str]:
         args = tokens[3:]
     else:
         raise ValueError(
-            "Only 'pytest', 'python -m pytest', or 'python3 -m pytest' commands are allowed"
+            "Only 'pytest', 'python -m pytest', 'npx [--no-install] vitest|jest', "
+            "or 'npm test' commands are allowed"
         )
 
     idx = 0
@@ -175,13 +241,16 @@ def validate_pytest_command(raw: str) -> list[str]:
     return tokens
 
 
+validate_pytest_command = validate_test_command
+
+
 class CreateRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     fixture: str | None = None
     repo_url: str | None = None
     ref: str | None = None
-    test_command: str = "pytest -q"
+    test_command: str | None = None
     hybrid: bool = False
     flaky_check: bool | None = None
     force: bool = False
@@ -479,7 +548,13 @@ def create_app(
                 assert repo_url is not None
                 loaded_ws = await fetcher(repo_url, ref=ref)
                 workspace_files = loaded_ws.files
-                effective_cmd = test_command or ["pytest", "-q"]
+                if test_command is not None:
+                    effective_cmd = test_command
+                else:
+                    detected = detect_language(workspace_files)
+                    effective_cmd = get_language_adapter(detected).default_test_command(
+                        workspace_files
+                    )
                 effective_verify_command = effective_cmd
                 captured, _cap_res = await asyncio.to_thread(
                     capture_failure_trace,
@@ -784,10 +859,14 @@ def create_app(
                 detail="Specify exactly one of 'fixture' or 'repo_url'",
             )
 
-        try:
-            validated_cmd = validate_pytest_command(body.test_command)
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        validated_cmd: list[str] | None = None
+        if body.test_command is not None and body.test_command.strip():
+            try:
+                validated_cmd = validate_test_command(body.test_command)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
 
         fixture_dir: Path | None = None
         repo_url: str | None = None
@@ -826,9 +905,7 @@ def create_app(
                 fixture_dir=fixture_dir,
                 repo_url=repo_url,
                 ref=validated_ref,
-                test_command=(
-                    validated_cmd if (has_repo or body.test_command != "pytest -q") else None
-                ),
+                test_command=validated_cmd,
                 hybrid=body.hybrid,
                 flaky_check=effective_flaky_check,
                 force=body.force,

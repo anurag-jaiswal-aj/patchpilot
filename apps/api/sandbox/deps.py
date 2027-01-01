@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -11,8 +12,41 @@ from pydantic import BaseModel, ConfigDict
 
 MAX_QUARANTINED_DEPS = 25
 MAX_SPECIFIER_LENGTH = 128
+MAX_NPM_NAME_LENGTH = 100
+MAX_NPM_SPEC_LENGTH = 64
 MAX_ENTRY_LENGTH = 256
 MAX_REQUIREMENTS_DEPTH = 5
+
+_NPM_PACKAGE_NAME_RE = re.compile(r"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
+_NPM_VERSION_SPEC_RE = re.compile(r"^[A-Za-z0-9.^~<>=*+\-\s|xX]+$")
+_NPM_FORBIDDEN_SPEC_TOKENS = (
+    "http://",
+    "https://",
+    "ftp://",
+    "ssh://",
+    "git+",
+    "github:",
+    "gitlab:",
+    "bitbucket:",
+    "file:",
+    "link:",
+    "workspace:",
+    "npm:",
+    "patch:",
+    "portal:",
+    "..",
+    "/",
+    "\\",
+    ";",
+    "&",
+    "`",
+    "$",
+    "(",
+    ")",
+    "\n",
+    "\r",
+    "\x00",
+)
 
 _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
 _ALLOWED_RAW_CHARS_RE = re.compile(r"""^[A-Za-z0-9._\-\[\],=<>!~*+()\s;:"']+$""")
@@ -373,3 +407,128 @@ def extract_dependency_plan(workspace_files: Mapping[str, str]) -> DependencyPla
         sources=tuple(sources),
         truncated=truncated,
     )
+
+
+def _validate_npm_entry(name: object, version: object) -> tuple[str | None, str | None, str | None]:
+    if not isinstance(name, str) or not isinstance(version, str):
+        return None, None, f"{name!r} (non-string npm dependency)"
+    pkg_name = name.strip()
+    spec = version.strip()
+    if not pkg_name or len(pkg_name) > MAX_NPM_NAME_LENGTH or ".." in pkg_name:
+        return None, None, f"{_short_entry(pkg_name)} (invalid npm package name)"
+    if pkg_name != pkg_name.lower() or not _NPM_PACKAGE_NAME_RE.match(pkg_name):
+        return None, None, f"{_short_entry(pkg_name)} (invalid npm package name)"
+    if not spec or len(spec) > MAX_NPM_SPEC_LENGTH:
+        return None, None, f"{_short_entry(pkg_name)}@{_short_entry(spec)} (invalid version length)"
+    lowered_spec = spec.lower()
+    for token in _NPM_FORBIDDEN_SPEC_TOKENS:
+        if token in lowered_spec:
+            return (
+                None,
+                None,
+                f"{_short_entry(pkg_name)}@{_short_entry(spec)} (unsafe token '{token}')",
+            )
+    if not _NPM_VERSION_SPEC_RE.match(spec):
+        return (
+            None,
+            None,
+            f"{_short_entry(pkg_name)}@{_short_entry(spec)} (disallowed version characters)",
+        )
+    return pkg_name, spec, None
+
+
+def extract_node_dependency_plan(
+    workspace_files: Mapping[str, str],
+    *,
+    command: Sequence[str] | None = None,
+) -> DependencyPlan:
+    """Parse npm dependencies purely statically from in-memory package.json."""
+    pkg_json_raw: str | None = None
+    for raw_path, content in workspace_files.items():
+        if _normalize_workspace_path(raw_path) == "package.json":
+            pkg_json_raw = content
+            break
+
+    cmd_text = " ".join(tok.lower() for tok in (command or ()))
+    wants_jest = "jest" in cmd_text and "vitest" not in cmd_text
+    default_runner = "jest" if wants_jest else "vitest"
+
+    if pkg_json_raw is None:
+        return DependencyPlan(packages=(default_runner,), skipped=(), sources=(), truncated=False)
+
+    try:
+        parsed = json.loads(pkg_json_raw)
+    except (json.JSONDecodeError, TypeError):
+        return DependencyPlan(
+            packages=(default_runner,),
+            skipped=("package.json (invalid JSON)",),
+            sources=("package.json",),
+            truncated=False,
+        )
+
+    if not isinstance(parsed, Mapping):
+        return DependencyPlan(
+            packages=(default_runner,),
+            skipped=("package.json (root must be an object)",),
+            sources=("package.json",),
+            truncated=False,
+        )
+
+    raw_pairs: list[tuple[object, object]] = []
+    for section in ("dependencies", "devDependencies"):
+        table = parsed.get(section)
+        if isinstance(table, Mapping):
+            raw_pairs.extend(table.items())
+
+    packages: list[str] = []
+    seen_names: set[str] = set()
+    skipped: list[str] = []
+    truncated = False
+
+    for raw_name, raw_spec in raw_pairs:
+        pkg_name, spec, skip_reason = _validate_npm_entry(raw_name, raw_spec)
+        if skip_reason is not None:
+            skipped.append(skip_reason)
+            continue
+        if pkg_name is None or spec is None or pkg_name in seen_names:
+            continue
+        seen_names.add(pkg_name)
+        if len(packages) >= MAX_QUARANTINED_DEPS:
+            truncated = True
+            skipped.append(f"{_short_entry(f'{pkg_name}@{spec}')} (limit {MAX_QUARANTINED_DEPS})")
+            continue
+        packages.append(f"{pkg_name}@{spec}")
+
+    has_runner = "vitest" in seen_names or "jest" in seen_names
+    if not has_runner:
+        if len(packages) < MAX_QUARANTINED_DEPS:
+            packages.append(default_runner)
+        else:
+            truncated = True
+            skipped.append(f"{default_runner} (limit {MAX_QUARANTINED_DEPS})")
+
+    return DependencyPlan(
+        packages=tuple(packages),
+        skipped=tuple(skipped),
+        sources=("package.json",),
+        truncated=truncated,
+    )
+
+
+def build_synthetic_package_json(plan: DependencyPlan) -> str:
+    """Build a script-free synthetic package.json for Phase 1 quarantined npm install."""
+    dev_deps: dict[str, str] = {}
+    for entry in plan.packages:
+        if "@" in entry[1:]:
+            name, spec = entry.rsplit("@", 1)
+            dev_deps[name] = spec
+        else:
+            dev_deps[entry] = "latest"
+    return json.dumps(
+        {
+            "name": "patchpilot-quarantine",
+            "private": True,
+            "devDependencies": dev_deps,
+        },
+        indent=2,
+    ) + "\n"

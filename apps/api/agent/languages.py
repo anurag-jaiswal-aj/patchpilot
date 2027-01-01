@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+import json
+import re
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from pathlib import PurePosixPath
+from typing import Literal
+
+from agent.policy import is_policy_file, normalize_policy_path
+from agent.schemas import FailureReport, TriageResult
+
+LanguageId = Literal["python", "node"]
+
+JS_TS_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+SOURCE_EXTENSIONS = frozenset({".py", *JS_TS_EXTENSIONS})
+
+_NODE_TEST_SUFFIXES = (
+    ".test.ts",
+    ".spec.ts",
+    ".test.tsx",
+    ".spec.tsx",
+    ".test.js",
+    ".spec.js",
+    ".test.jsx",
+    ".spec.jsx",
+    ".test.mjs",
+    ".spec.mjs",
+    ".test.cjs",
+    ".spec.cjs",
+)
+
+_NODE_PROTECTED_FILENAMES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "tsconfig.json",
+    }
+)
+
+_NODE_PROTECTED_PREFIXES = (
+    "tsconfig.",
+    "vitest.config.",
+    "jest.config.",
+)
+
+_PY_FAILED_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR)\s+(\S+)", re.MULTILINE)
+_PY_TRACEBACK_FRAME_RE = re.compile(r'File "([^"]+)", line \d+, in ([^\s:]+)')
+_PY_EXCEPTION_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):?\s*(.*)$")
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_NODE_FAIL_FILE_RE = re.compile(r"^\s*FAIL\s+(\S+)", re.MULTILINE)
+_NODE_CROSS_TEST_RE = re.compile(r"^\s*[×✕]\s+(.+?)\s*$", re.MULTILINE)
+_NODE_DOT_TEST_RE = re.compile(r"^\s*●\s+(.+?)\s*$", re.MULTILINE)
+_NODE_V8_FRAME_RE = re.compile(
+    r"at\s+(?:.+?\s+\()?([^()\s]+?\.(?:[cm]?[jt]sx?)):(\d+):(\d+)\)?"
+)
+_NODE_ERROR_RE = re.compile(
+    r"\b(AssertionError|JestAssertionError|TypeError|ReferenceError|RangeError|SyntaxError|Error)\b"
+)
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _parse_package_json_deps(workspace_files: Mapping[str, str]) -> set[str]:
+    raw = workspace_files.get("package.json")
+    if not raw:
+        for key, value in workspace_files.items():
+            if normalize_policy_path(key) == "package.json":
+                raw = value
+                break
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return set()
+    if not isinstance(parsed, Mapping):
+        return set()
+    deps: set[str] = set()
+    for section in ("dependencies", "devDependencies"):
+        table = parsed.get(section)
+        if isinstance(table, Mapping):
+            for name in table:
+                if isinstance(name, str):
+                    deps.add(name.strip().lower())
+    return deps
+
+
+def _command_language_hint(command: Sequence[str] | None) -> LanguageId | None:
+    if not command:
+        return None
+    tokens = [tok.strip().lower() for tok in command if tok.strip()]
+    if not tokens:
+        return None
+    first = PurePosixPath(tokens[0]).name
+    if first == "pytest":
+        return "python"
+    if (
+        first in {"python", "python3"}
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+        and tokens[2] == "pytest"
+    ):
+        return "python"
+    if first in {"vitest", "jest", "npm", "npx", "pnpm", "yarn", "node"}:
+        return "node"
+    joined = " ".join(tokens)
+    if "vitest" in joined or "jest" in joined:
+        return "node"
+    if "pytest" in joined:
+        return "python"
+    return None
+
+
+def is_python_test_path(rel_path: str) -> bool:
+    posix = PurePosixPath(normalize_policy_path(rel_path))
+    parts = [p.lower() for p in posix.parts]
+    name = posix.name.lower()
+    if any(part in ("test", "tests") for part in parts[:-1]):
+        return True
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def is_node_test_path(rel_path: str) -> bool:
+    posix = PurePosixPath(normalize_policy_path(rel_path))
+    parts = [p.lower() for p in posix.parts]
+    name = posix.name.lower()
+    if any(part in ("__tests__", "test", "tests") for part in parts[:-1]):
+        return True
+    return name.endswith(_NODE_TEST_SUFFIXES)
+
+
+def is_any_test_path(rel_path: str) -> bool:
+    return is_python_test_path(rel_path) or is_node_test_path(rel_path)
+
+
+def is_node_protected_config(rel_path: str) -> bool:
+    normalized = normalize_policy_path(rel_path)
+    if is_policy_file(normalized):
+        return True
+    name = PurePosixPath(normalized).name.lower()
+    if name in _NODE_PROTECTED_FILENAMES:
+        return True
+    return any(name.startswith(prefix) for prefix in _NODE_PROTECTED_PREFIXES)
+
+
+def detect_language(
+    workspace_files: Mapping[str, str],
+    test_command: Sequence[str] | None = None,
+) -> LanguageId:
+    cmd_hint = _command_language_hint(test_command)
+    if cmd_hint is not None:
+        return cmd_hint
+
+    has_package_json = any(normalize_policy_path(k) == "package.json" for k in workspace_files)
+    if not has_package_json:
+        return "python"
+
+    has_pyproject = any(normalize_policy_path(k) == "pyproject.toml" for k in workspace_files)
+    has_py_tests = any(
+        k.endswith(".py") and is_python_test_path(k) for k in workspace_files
+    )
+    deps = _parse_package_json_deps(workspace_files)
+    if "vitest" in deps or "jest" in deps:
+        return "node"
+    if not has_pyproject and not has_py_tests:
+        return "node"
+    return "python"
+
+
+class LanguageAdapter(ABC):
+    language: LanguageId
+    display_name: str
+
+    @abstractmethod
+    def default_test_command(self, workspace_files: Mapping[str, str]) -> list[str]: ...
+
+    @abstractmethod
+    def build_repro_command(self, report: FailureReport, triage: TriageResult) -> list[str]: ...
+
+    @abstractmethod
+    def is_test_file(self, rel_path: str) -> bool: ...
+
+    @abstractmethod
+    def is_protected_config(self, rel_path: str) -> bool: ...
+
+    @abstractmethod
+    def extract_failure_signature(
+        self, triage: TriageResult | None, stdout: str, stderr: str
+    ) -> list[str]: ...
+
+    @abstractmethod
+    def matches_failure_signature(
+        self, combined_output: str, triage: TriageResult, report: FailureReport
+    ) -> tuple[bool, bool, str]: ...
+
+
+class PythonPytestAdapter(LanguageAdapter):
+    language: LanguageId = "python"
+    display_name: str = "Python"
+
+    def default_test_command(self, workspace_files: Mapping[str, str]) -> list[str]:
+        del workspace_files
+        return ["pytest", "-q"]
+
+    def build_repro_command(self, report: FailureReport, triage: TriageResult) -> list[str]:
+        target = (report.failing_test_hint or triage.failing_test_id).strip()
+        if target and "::" in target:
+            base = list(report.test_command) if report.test_command else ["pytest", "-q"]
+            return [*base, target]
+        return list(report.test_command) if report.test_command else ["pytest", "-q"]
+
+    def is_test_file(self, rel_path: str) -> bool:
+        return is_python_test_path(rel_path)
+
+    def is_protected_config(self, rel_path: str) -> bool:
+        return is_policy_file(rel_path)
+
+    def extract_failure_signature(
+        self, triage: TriageResult | None, stdout: str, stderr: str
+    ) -> list[str]:
+        items: set[str] = set()
+        if triage is not None and triage.failing_test_id.strip():
+            items.add(f"test:{triage.failing_test_id.strip()}")
+
+        combined = f"{stdout}\n{stderr}"
+        for match in _PY_FAILED_LINE_RE.finditer(combined):
+            node_id = match.group(1).strip()
+            if node_id:
+                items.add(f"test:{node_id}")
+
+        if items:
+            return sorted(items)
+
+        frames = _PY_TRACEBACK_FRAME_RE.findall(combined)
+        if frames:
+            file_path, func_name = frames[-1]
+            items.add(f"frame:{file_path.strip()}:{func_name.strip()}")
+
+        if triage is not None and triage.exception_type.strip():
+            items.add(f"exc:{triage.exception_type.strip()}")
+        else:
+            for line in reversed(combined.splitlines()):
+                exc_match = _PY_EXCEPTION_LINE_RE.match(line.strip())
+                if exc_match:
+                    items.add(f"exc:{exc_match.group(1)}")
+                    break
+
+        if not items:
+            items.add("unknown_failure")
+        return sorted(items)
+
+    def matches_failure_signature(
+        self, combined_output: str, triage: TriageResult, report: FailureReport
+    ) -> tuple[bool, bool, str]:
+        lower_out = combined_output.lower()
+        expected_exception = (report.expected_exception_hint or triage.exception_type).strip()
+        matched_exception = bool(expected_exception) and expected_exception.lower() in lower_out
+
+        test_target = (report.failing_test_hint or triage.failing_test_id).strip()
+        test_name = test_target.split("::")[-1].strip() if test_target else ""
+        matched_test_id = bool(test_target) and (
+            test_target.lower() in lower_out
+            or (bool(test_name) and test_name.lower() in lower_out)
+        )
+        return matched_exception, matched_test_id, expected_exception
+
+
+class NodeJsTsAdapter(LanguageAdapter):
+    language: LanguageId = "node"
+    display_name: str = "TypeScript/JavaScript"
+
+    def default_test_command(self, workspace_files: Mapping[str, str]) -> list[str]:
+        deps = _parse_package_json_deps(workspace_files)
+        if "vitest" in deps:
+            return ["npx", "--no-install", "vitest", "run"]
+        if "jest" in deps:
+            return ["npx", "--no-install", "jest", "--ci"]
+        return ["npx", "--no-install", "vitest", "run"]
+
+    def build_repro_command(self, report: FailureReport, triage: TriageResult) -> list[str]:
+        base = (
+            list(report.test_command)
+            if report.test_command
+            else ["npx", "--no-install", "vitest", "run"]
+        )
+        target = (report.failing_test_hint or triage.failing_test_id).strip()
+        if not target:
+            return base
+        file_part = target.split("::", 1)[0].split(" > ", 1)[0].split(" › ", 1)[0].strip()
+        file_part = normalize_policy_path(file_part)
+        if (
+            file_part
+            and not file_part.startswith("/")
+            and ".." not in file_part.split("/")
+            and " " not in file_part
+            and any(file_part.lower().endswith(suffix) for suffix in _NODE_TEST_SUFFIXES)
+            and file_part not in base
+        ):
+            return [*base, file_part]
+        return base
+
+    def is_test_file(self, rel_path: str) -> bool:
+        return is_node_test_path(rel_path)
+
+    def is_protected_config(self, rel_path: str) -> bool:
+        return is_node_protected_config(rel_path)
+
+    def extract_failure_signature(
+        self, triage: TriageResult | None, stdout: str, stderr: str
+    ) -> list[str]:
+        items: set[str] = set()
+        if triage is not None and triage.failing_test_id.strip():
+            items.add(f"test:{triage.failing_test_id.strip()}")
+
+        combined = _strip_ansi(f"{stdout}\n{stderr}")
+        for match in _NODE_FAIL_FILE_RE.finditer(combined):
+            path_part = normalize_policy_path(match.group(1).strip())
+            if path_part:
+                items.add(f"file:{path_part}")
+        for match in _NODE_CROSS_TEST_RE.finditer(combined):
+            label = " ".join(match.group(1).split())
+            if label:
+                items.add(f"test:{label}")
+        for match in _NODE_DOT_TEST_RE.finditer(combined):
+            label = " ".join(match.group(1).split())
+            if label:
+                items.add(f"test:{label}")
+
+        if items:
+            return sorted(items)
+
+        frames = _NODE_V8_FRAME_RE.findall(combined)
+        for frame_path, line_no, _col_no in frames:
+            if "node_modules" in frame_path:
+                continue
+            items.add(f"frame:{normalize_policy_path(frame_path)}:{line_no}")
+            break
+
+        err_match = _NODE_ERROR_RE.search(combined)
+        if err_match:
+            items.add(f"exc:{err_match.group(1)}")
+        elif triage is not None and triage.exception_type.strip():
+            items.add(f"exc:{triage.exception_type.strip()}")
+
+        if not items:
+            items.add("unknown_failure")
+        return sorted(items)
+
+    def matches_failure_signature(
+        self, combined_output: str, triage: TriageResult, report: FailureReport
+    ) -> tuple[bool, bool, str]:
+        cleaned = _strip_ansi(combined_output)
+        lower_out = cleaned.lower()
+        expected_exception = (report.expected_exception_hint or triage.exception_type).strip()
+        matched_exception = bool(expected_exception) and expected_exception.lower() in lower_out
+        if (
+            not matched_exception
+            and expected_exception.lower() in {"assertionerror", "jestassertionerror", "error"}
+            and ("fail " in lower_out or "× " in cleaned or "✕ " in cleaned or "● " in cleaned)
+            and ("expect(" in lower_out or "expected" in lower_out or "received" in lower_out)
+        ):
+            matched_exception = True
+
+        test_target = (report.failing_test_hint or triage.failing_test_id).strip()
+        leaf = (
+            test_target.split("::")[-1].split(" › ")[-1].split(" > ")[-1].strip()
+            if test_target
+            else ""
+        )
+        file_part = test_target.split("::", 1)[0].strip() if test_target else ""
+        matched_test_id = bool(test_target) and (
+            test_target.lower() in lower_out
+            or (bool(leaf) and leaf.lower() in lower_out)
+            or (bool(file_part) and file_part.lower() in lower_out)
+        )
+        return matched_exception, matched_test_id, expected_exception
+
+
+_PYTHON_ADAPTER = PythonPytestAdapter()
+_NODE_ADAPTER = NodeJsTsAdapter()
+
+
+def get_language_adapter(language: LanguageId) -> LanguageAdapter:
+    return _NODE_ADAPTER if language == "node" else _PYTHON_ADAPTER

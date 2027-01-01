@@ -1,0 +1,12 @@
+{
+  "fixture_id": "ts_bug_01",
+  "language": "node",
+  "description": "TypeScript billing tier boundaries use strict > instead of >= at 10 and 50 seats.",
+  "category": "ts_boundary",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/tiers.test.ts",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": ["npx", "--no-install", "vitest", "run"]
+}

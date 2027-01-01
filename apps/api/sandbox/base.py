@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,6 +38,7 @@ class ExecutionResult(BaseModel):
     deps_skipped: tuple[str, ...] = ()
     deps_binary_only: bool | None = None
     deps_warning: str | None = None
+    language: Literal["python", "node"] | None = None
 
 
 class SandboxProvider(ABC):

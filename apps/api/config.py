@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     vercel_project_id: str | None = None
     vercel_oidc_token: SecretStr | None = None
     vercel_sandbox_image: str = "vercel/sandbox/python:3.14"
+    vercel_node_sandbox_image: str = "vercel/sandbox/node:22"
 
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None

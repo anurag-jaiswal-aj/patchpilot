@@ -66,6 +66,7 @@ export interface ProofReproduction {
   deps_installed?: string[] | null;
   deps_skipped?: string[] | null;
   deps_binary_only?: boolean | null;
+  language?: "python" | "node" | null;
 }
 
 export interface ProofVerification {

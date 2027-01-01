@@ -1,0 +1,35 @@
+RUN  v3.2.7 /vercel
+
+ ❯ tests/session.test.ts (3 tests | 1 failed) 8ms
+   ✓ session expiration > keeps session active before TTL expires 1ms
+   × session expiration > treats session as expired at the exact TTL boundary 6ms
+     → expected false to be true // Object.is equality
+   ✓ session expiration > rejects revoked sessions 0ms
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 2 passed (3)
+   Start at  10:09:57
+   Duration  241ms (transform 35ms, setup 0ms, collect 29ms, tests 8ms, environment 0ms, prepare 66ms)
+
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/session.test.ts > session expiration > treats session as expired at the exact TTL boundary
+AssertionError: expected false to be true // Object.is equality
+
+- Expected
++ Received
+
+- true
++ false
+
+ ❯ tests/session.test.ts:12:44
+     10| 
+     11|   it("treats session as expired at the exact TTL boundary", () => {
+     12|     expect(isSessionExpired(base, 61_000)).toBe(true);
+       |                                            ^
+     13|     expect(isSessionActive(base, 61_000)).toBe(false);
+     14|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯

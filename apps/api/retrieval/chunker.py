@@ -2,10 +2,23 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import re
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 
 from retrieval.bm25 import build_search_text
 from retrieval.schemas import ChunkKind, CodeChunk
+
+_JS_TS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_EXCLUDED_CHUNK_DIRS = frozenset({"node_modules", "dist", ".next", "coverage"})
+_JS_TS_DECL_RE = re.compile(
+    r"^(?:export\s+(?:default\s+)?)?"
+    r"(?:(?:async\s+)?(function)\s+([A-Za-z_$][\w$]*)"
+    r"|(class)\s+([A-Za-z_$][\w$]*)"
+    r"|(interface|type|enum)\s+([A-Za-z_$][\w$]*)"
+    r"|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
+    r"(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*|function\b|class\b|\{|\[))"
+)
 
 
 def _compute_hash(file_path: str, symbol_name: str, content: str) -> str:
@@ -205,6 +218,85 @@ def _chunk_python_file(
     return chunks
 
 
+def _chunk_js_ts_file(
+    *,
+    repo_id: str,
+    file_path: str,
+    content: str,
+    window_lines: int,
+    overlap_lines: int,
+) -> list[CodeChunk]:
+    lines = content.splitlines(keepends=True)
+    if not lines:
+        return []
+
+    boundaries: list[tuple[int, str, ChunkKind]] = []
+    for idx, raw_line in enumerate(lines, start=1):
+        # Only split on top-level (unindented) declarations.
+        if not raw_line or raw_line[0].isspace():
+            continue
+        match = _JS_TS_DECL_RE.match(raw_line)
+        if not match:
+            continue
+        if match.group(1):
+            boundaries.append((idx, match.group(2), "function"))
+        elif match.group(3):
+            boundaries.append((idx, match.group(4), "class"))
+        elif match.group(5):
+            boundaries.append((idx, match.group(6), "class"))
+        elif match.group(7):
+            boundaries.append((idx, match.group(7), "function"))
+
+    if not boundaries:
+        return _window_chunks(
+            repo_id=repo_id,
+            file_path=file_path,
+            lines=lines,
+            window_lines=window_lines,
+            overlap_lines=overlap_lines,
+        )
+
+    chunks: list[CodeChunk] = []
+    first_decl_line = boundaries[0][0]
+    if first_decl_line > 1:
+        header = "".join(lines[: first_decl_line - 1])
+        if header.strip():
+            chunks.append(
+                _make_chunk(
+                    repo_id=repo_id,
+                    file_path=file_path,
+                    symbol_name="<module>",
+                    chunk_kind="module",
+                    start_line=1,
+                    end_line=first_decl_line - 1,
+                    content=header,
+                )
+            )
+
+    for pos, (start_line, symbol_name, kind) in enumerate(boundaries):
+        end_line = boundaries[pos + 1][0] - 1 if pos + 1 < len(boundaries) else len(lines)
+        snippet = "".join(lines[start_line - 1 : end_line])
+        if snippet.strip():
+            chunks.append(
+                _make_chunk(
+                    repo_id=repo_id,
+                    file_path=file_path,
+                    symbol_name=symbol_name,
+                    chunk_kind=kind,
+                    start_line=start_line,
+                    end_line=end_line,
+                    content=snippet,
+                )
+            )
+    return chunks or _window_chunks(
+        repo_id=repo_id,
+        file_path=file_path,
+        lines=lines,
+        window_lines=window_lines,
+        overlap_lines=overlap_lines,
+    )
+
+
 def chunk_file(
     repo_id: str,
     file_path: str,
@@ -225,6 +317,14 @@ def chunk_file(
             overlap_lines=overlap_lines,
             max_class_lines=max_class_lines,
         )
+    if file_path.lower().endswith(_JS_TS_SUFFIXES):
+        return _chunk_js_ts_file(
+            repo_id=repo_id,
+            file_path=file_path,
+            content=content,
+            window_lines=window_lines,
+            overlap_lines=overlap_lines,
+        )
     return _window_chunks(
         repo_id=repo_id,
         file_path=file_path,
@@ -237,5 +337,8 @@ def chunk_file(
 def chunk_workspace(repo_id: str, workspace_files: Mapping[str, str]) -> list[CodeChunk]:
     chunks: list[CodeChunk] = []
     for path in sorted(workspace_files):
+        parts = PurePosixPath(path.replace("\\", "/")).parts[:-1]
+        if any(part in _EXCLUDED_CHUNK_DIRS for part in parts):
+            continue
         chunks.extend(chunk_file(repo_id, path, workspace_files[path]))
     return chunks

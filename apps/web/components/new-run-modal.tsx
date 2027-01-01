@@ -20,7 +20,7 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
   const [fixture, setFixture] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
   const [gitRef, setGitRef] = useState("");
-  const [testCommand, setTestCommand] = useState("pytest -q");
+  const [testCommand, setTestCommand] = useState("");
   const [hybrid, setHybrid] = useState(false);
   const [flakyCheck, setFlakyCheck] = useState(true);
   const [force, setForce] = useState(false);
@@ -104,7 +104,7 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
           ? await createRun({
               repo_url: repoUrl.trim(),
               ref: gitRef.trim() || null,
-              test_command: testCommand.trim() || "pytest -q",
+              test_command: testCommand.trim() || undefined,
               flaky_check: flakyCheck,
               force,
               geminiApiKey: geminiApiKey.trim() || undefined,
@@ -229,18 +229,21 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
                     htmlFor="test-command"
                     className="mb-1.5 block font-mono text-[10px] tracking-widest text-neutral-400 uppercase"
                   >
-                    Pytest Command
+                    Test Command (Auto-detected)
                   </label>
                   <input
                     id="test-command"
                     type="text"
                     value={testCommand}
                     onChange={(e) => setTestCommand(e.target.value)}
-                    placeholder="pytest -q"
+                    placeholder="pytest -q | vitest | jest"
                     className="w-full border border-neutral-700 bg-black px-3 py-2 font-mono text-xs text-neutral-100 placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none"
                   />
                 </div>
               </div>
+              <p className="-mt-2 font-mono text-[10px] text-neutral-500">
+                Supports Python (pytest) and TypeScript/JavaScript (vitest / jest) public repos.
+              </p>
 
               <div className="space-y-3 border border-neutral-800 bg-black p-3">
                 <div className="flex items-center gap-1.5 font-mono text-[10px] text-emerald-300">

@@ -1,0 +1,12 @@
+{
+  "fixture_id": "ts_bug_02",
+  "language": "node",
+  "description": "TypeScript auth session TTL expiry check uses strict > instead of >= (triggers HIGH risk gate).",
+  "category": "ts_auth_high_risk",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/session.test.ts",
+  "expected_risk": "HIGH",
+  "expected_outcome": "AWAITING_APPROVAL",
+  "fixture_kind": "bug",
+  "test_command": ["npx", "--no-install", "vitest", "run"]
+}

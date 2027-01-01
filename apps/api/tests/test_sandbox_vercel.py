@@ -331,3 +331,65 @@ def test_sandbox_factory_selects_vercel_provider() -> None:
     provider = build_sandbox_provider(settings)
     assert isinstance(provider, VercelSandboxProvider)
     assert provider.is_available() is True
+
+
+def test_vercel_node_two_phase_ignore_scripts_and_blocks_node_modules_upload() -> None:
+    import json
+
+    log: list[str] = []
+    sandbox = _FakeSandbox(log, pytest_present=True)
+    client = _FakeClient(sandbox, log)
+
+    provider = VercelSandboxProvider(
+        SandboxConfig(timeout_seconds=30),
+        token="tok",
+        team_id="team",
+        project_id="proj",
+        client_factory=lambda **_kw: client,
+        deny_all_factory=lambda: "DENY_ALL",
+    )
+    res = provider.run(
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "demo-ts",
+                    "scripts": {"postinstall": "echo PWNED"},
+                    "devDependencies": {
+                        "vitest": "^3.0.0",
+                        "evil": "file:../escape",
+                    },
+                }
+            ),
+            "src/app.ts": "export const x = 1;\n",
+            "tests/app.test.ts": "import { expect, it } from 'vitest';\n",
+            "node_modules/vitest/index.js": "throw new Error('hijacked')\n",
+        },
+        ["npx", "--no-install", "vitest", "run"],
+    )
+
+    assert res.exit_code == 0
+    assert res.language == "node"
+    assert res.deps_installed == ("vitest@^3.0.0",)
+    assert res.deps_binary_only is False
+    assert len(res.deps_skipped) == 1
+    assert client.create_kwargs["image"] == "vercel/sandbox/node:22"
+
+    # Phase 1 wrote synthetic script-free package.json BEFORE deny_all.
+    synthetic_write = log.index("write:/vercel/sandbox/package.json")
+    deny_idx = log.index("network_policy:DENY_ALL")
+    assert synthetic_write < deny_idx
+    assert log.index("run_tests") < deny_idx or sandbox.commands[0][0] == "npm"
+    assert sandbox.commands[0][0] == "npm"
+    assert "--ignore-scripts" in sandbox.commands[0][1]
+    # Untrusted node_modules/ must NOT be uploaded after deny_all.
+    assert "write:/vercel/sandbox/node_modules/vitest/index.js" not in log
+    assert deny_idx < log.index("write:/vercel/sandbox/src/app.ts")
+    # Test command env sets CI=true / NODE_ENV=test / NO_COLOR=1.
+    assert sandbox.commands[-1][0] == "npx"
+    assert sandbox.commands[-1][2] == {
+        "CI": "true",
+        "NODE_ENV": "test",
+        "NO_COLOR": "1",
+    }
+    assert sandbox.destroyed is True
+    assert client.closed is True

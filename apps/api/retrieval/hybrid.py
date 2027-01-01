@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Protocol
 
+from agent.languages import SOURCE_EXTENSIONS, is_any_test_path
 from agent.schemas import RetrievedFile, TriageResult
 from resilience import BudgetExceededError
 from retrieval.bm25 import bm25_rank, tokenize_code
@@ -63,12 +64,7 @@ def _chunk_key(chunk: CodeChunk) -> ChunkKey:
 
 
 def _is_test_file(rel_path: str) -> bool:
-    posix = PurePosixPath(rel_path)
-    parts = [p.lower() for p in posix.parts]
-    name = posix.name.lower()
-    if any(part in ("test", "tests") for part in parts[:-1]):
-        return True
-    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+    return is_any_test_path(rel_path)
 
 
 def _compute_path_boost(chunk: CodeChunk, triage: TriageResult) -> float:
@@ -82,7 +78,7 @@ def _compute_path_boost(chunk: CodeChunk, triage: TriageResult) -> float:
         boost += 0.015
     if lower_path == test_module_hint:
         boost += 0.01
-    if not _is_test_file(chunk.file_path) and chunk.file_path.endswith(".py"):
+    if not _is_test_file(chunk.file_path) and PurePosixPath(lower_path).suffix in SOURCE_EXTENSIONS:
         boost += 0.002
     return boost
 

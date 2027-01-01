@@ -5,7 +5,6 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -15,6 +14,12 @@ from agent.dedup import (
     compute_failure_fingerprint,
     extract_failure_signature,
     normalize_repo_key,
+)
+from agent.languages import (
+    LanguageId,
+    detect_language,
+    get_language_adapter,
+    is_any_test_path,
 )
 from agent.policy import (
     LoadedPolicy,
@@ -115,18 +120,14 @@ class GraphState(TypedDict, total=False):
     risk_assessment: RiskAssessment | None
     proof_bundle: ProofBundle | None
     loaded_policy: LoadedPolicy
+    language: LanguageId
     history: list[PatchAttemptRecord]
     usage: list[LLMUsageRecord]
     abort_reason: str | None
 
 
 def is_test_path(rel_path: str) -> bool:
-    posix = PurePosixPath(rel_path)
-    parts = [p.lower() for p in posix.parts]
-    name = posix.name.lower()
-    if any(part in ("test", "tests") for part in parts[:-1]):
-        return True
-    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+    return is_any_test_path(rel_path)
 
 
 def validate_patch_edits(
@@ -134,7 +135,9 @@ def validate_patch_edits(
     workspace_files: Mapping[str, str],
     *,
     forbidden_paths: Sequence[str] = (),
+    language: LanguageId = "python",
 ) -> dict[str, str]:
+    adapter = get_language_adapter(language)
     patched: dict[str, str] = {}
     for edit in edits:
         try:
@@ -143,10 +146,12 @@ def validate_patch_edits(
             raise ValueError(f"Rejected unsafe edit path {edit.path!r}") from exc
         if normalized not in workspace_files:
             raise ValueError(f"Edit target does not exist in workspace: {normalized}")
-        if is_test_path(normalized):
+        if adapter.is_test_file(normalized) or is_test_path(normalized):
             raise ValueError(f"Refusing to modify test file: {normalized}")
         if is_policy_file(normalized):
             raise ValueError(f"Refusing to modify policy file: {normalized}")
+        if adapter.is_protected_config(normalized):
+            raise ValueError(f"Refusing to modify protected config file: {normalized}")
         if forbidden_paths:
             matched = matches_any_glob(normalized, forbidden_paths)
             if matched is not None:
@@ -175,17 +180,12 @@ def _signature_matches(
     combined_output: str,
     triage: TriageResult,
     report: FailureReport,
+    *,
+    language: LanguageId = "python",
 ) -> tuple[bool, bool, str]:
-    lower_out = combined_output.lower()
-    expected_exception = (report.expected_exception_hint or triage.exception_type).strip()
-    matched_exception = bool(expected_exception) and expected_exception.lower() in lower_out
-
-    test_target = (report.failing_test_hint or triage.failing_test_id).strip()
-    test_name = test_target.split("::")[-1].strip() if test_target else ""
-    matched_test_id = bool(test_target) and (
-        test_target.lower() in lower_out or (bool(test_name) and test_name.lower() in lower_out)
+    return get_language_adapter(language).matches_failure_signature(
+        combined_output, triage, report
     )
-    return matched_exception, matched_test_id, expected_exception
 
 
 def _remaining_sandbox_timeout(deadline: float, clock: Callable[[], float], cap: int) -> int:
@@ -195,11 +195,24 @@ def _remaining_sandbox_timeout(deadline: float, clock: Callable[[], float], cap:
     return max(1, min(cap, math.ceil(remaining)))
 
 
-def _build_repro_command(report: FailureReport, triage: TriageResult) -> list[str]:
-    target = (report.failing_test_hint or triage.failing_test_id).strip()
-    if target and "::" in target:
-        return ["pytest", "-q", target]
-    return list(report.test_command)
+def _build_repro_command(
+    report: FailureReport,
+    triage: TriageResult,
+    *,
+    language: LanguageId = "python",
+) -> list[str]:
+    return get_language_adapter(language).build_repro_command(report, triage)
+
+
+def _code_fence_for_path(path: str) -> str:
+    lower = path.lower()
+    if lower.endswith((".ts", ".tsx")):
+        return "typescript"
+    if lower.endswith((".js", ".jsx", ".mjs", ".cjs")):
+        return "javascript"
+    if lower.endswith(".json"):
+        return "json"
+    return "python"
 
 
 def _format_patch_prompt(
@@ -208,12 +221,20 @@ def _format_patch_prompt(
     reproduction: ReproductionResult,
     retrieved: list[RetrievedFile],
     history: list[PatchAttemptRecord],
+    *,
+    language: LanguageId = "python",
 ) -> str:
+    adapter = get_language_adapter(language)
     sections = [
         "## Failure Summary",
+        f"Language: {adapter.display_name}",
         triage.summary,
         f"Failing test: {triage.failing_test_id}",
         f"Expected exception: {triage.exception_type}",
+        (
+            "Return minimal idiomatic edits strictly in this language; "
+            "do not edit test or config files."
+        ),
         "",
         "## Reproduced Sandbox Failure Output",
         wrap_untrusted(reproduction.stdout),
@@ -227,7 +248,8 @@ def _format_patch_prompt(
         symbols = (
             f" [matched: {', '.join(item.matched_symbols)}]" if item.matched_symbols else ""
         )
-        sections.append(f"### {item.path}{label}{symbols}\n```python\n{item.content}\n```")
+        fence = _code_fence_for_path(item.path)
+        sections.append(f"### {item.path}{label}{symbols}\n```{fence}\n{item.content}\n```")
 
     if history:
         sections.extend(["", "## Previous Failed Patch Attempts"])
@@ -305,8 +327,11 @@ def build_graph(
         _emit("node.started", {"node": "ingest", "step": steps})
         report = state["report"]
         usage = list(state.get("usage", []))
+        lang: LanguageId = state.get("language", "python")
+        lang_name = get_language_adapter(lang).display_name
         prompt = (
             f"Fixture ID: {report.fixture_id}\n"
+            f"Language: {lang_name}\n"
             f"Failure traceback:\n{wrap_untrusted(report.raw_trace)}"
         )
         try:
@@ -419,11 +444,12 @@ def build_graph(
                 "abort_reason": str(exc),
             }
 
-        repro_cmd = _build_repro_command(report, triage)
+        lang: LanguageId = state.get("language", "python")
+        repro_cmd = _build_repro_command(report, triage, language=lang)
         result = sandbox.run(state["workspace_files"], repro_cmd, timeout_seconds=timeout)
         combined = f"{result.stdout}\n{result.stderr}"
         matched_exception, matched_test_id, expected_exception = _signature_matches(
-            combined, triage, report
+            combined, triage, report, language=lang
         )
 
         if result.timed_out:
@@ -575,7 +601,7 @@ def build_graph(
                 }
             combined_2 = f"{result_2.stdout}\n{result_2.stderr}"
             matched_exc_2, _matched_test_2, expected_exc_2 = _signature_matches(
-                combined_2, triage, report
+                combined_2, triage, report, language=lang
             )
             if not matched_exc_2:
                 repro = ReproductionResult(
@@ -624,6 +650,7 @@ def build_graph(
             deps_installed=list(result.deps_installed) if result.deps_installed else None,
             deps_skipped=list(result.deps_skipped) if result.deps_skipped else None,
             deps_binary_only=result.deps_binary_only,
+            language=result.language or lang,
         )
         _emit(
             "node.completed",
@@ -649,7 +676,9 @@ def build_graph(
         if dedup_check is not None and loaded_policy.policy.dedup_window_minutes > 0:
             effective_repo_key = normalize_repo_key(repo_key or report.fixture_id)
             effective_run_id = run_id or report.fixture_id
-            failure_items = extract_failure_signature(triage, result.stdout, result.stderr)
+            failure_items = extract_failure_signature(
+                triage, result.stdout, result.stderr, language=lang
+            )
             fingerprint = compute_failure_fingerprint(
                 effective_repo_key, repro_cmd, failure_items
             )
@@ -722,12 +751,14 @@ def build_graph(
 
         history = list(state.get("history", []))
         usage = list(state.get("usage", []))
+        lang: LanguageId = state.get("language", "python")
         prompt = _format_patch_prompt(
             state["report"],
             triage,
             reproduction,
             state.get("retrieved_files", []),
             history,
+            language=lang,
         )
 
         try:
@@ -769,6 +800,7 @@ def build_graph(
                 proposal.edits,
                 state["workspace_files"],
                 forbidden_paths=loaded_policy.policy.forbidden_paths,
+                language=lang,
             )
         except ValueError as exc:
             history.append(
@@ -918,6 +950,7 @@ def build_graph(
             )
             return {"steps": steps, "audit_verdict": verdict}
 
+        lang: LanguageId = state.get("language", "python")
         verdict, audit_usage = audit_patch(
             router=router,
             report=state["report"],
@@ -926,6 +959,7 @@ def build_graph(
             unified_diff=state.get("current_diff", ""),
             usage=usage,
             deadline=state["deadline"],
+            language_name=get_language_adapter(lang).display_name,
         )
         if audit_usage is not None:
             usage.append(audit_usage)
@@ -1169,6 +1203,7 @@ def run_remediation(
     repo_key: str | None = None,
 ) -> AgentRunResult:
     cfg = budget or BudgetConfig()
+    detected_language = detect_language(workspace_files, verify_command or report.test_command)
     effective_verify_command = (
         list(verify_command) if verify_command else list(report.test_command)
     )
@@ -1218,6 +1253,7 @@ def run_remediation(
         "risk_assessment": None,
         "proof_bundle": None,
         "loaded_policy": loaded_policy,
+        "language": detected_language,
         "history": [],
         "usage": [],
         "abort_reason": None,

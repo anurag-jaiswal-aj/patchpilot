@@ -100,6 +100,14 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                   {bundle.reproduction.flaky_checks_passed === 1 ? "" : "s"}
                 </div>
               </div>
+              {bundle.reproduction.language ? (
+                <div className="col-span-2 flex items-center justify-between border-t border-neutral-900 pt-1.5">
+                  <span className="text-[9px] text-neutral-500 uppercase">Runtime</span>
+                  <span className="border border-neutral-700 px-1.5 py-0 text-[9px] text-neutral-200 uppercase">
+                    {bundle.reproduction.language === "node" ? "NODE · TS/JS" : "PYTHON"}
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             {(bundle.reproduction.deps_installed &&
@@ -111,7 +119,12 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                   <div className="break-words whitespace-normal text-[10px] leading-relaxed text-neutral-200">
                     <span className="text-neutral-500">
                       Quarantined Deps
-                      {bundle.reproduction.deps_binary_only ? " (wheels only)" : ""}:{" "}
+                      {bundle.reproduction.language === "node"
+                        ? " (--ignore-scripts)"
+                        : bundle.reproduction.deps_binary_only
+                          ? " (wheels only)"
+                          : ""}
+                      :{" "}
                     </span>
                     {bundle.reproduction.deps_installed.join(", ")}
                   </div>

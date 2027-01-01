@@ -114,3 +114,33 @@ def test_ci_runner_timeout_kills_process_group_and_cleans_up() -> None:
 def test_fastapi_rejects_ci_runner_sandbox_provider() -> None:
     with pytest.raises(RuntimeError, match="ci_runner"):
         create_app(Settings(_env_file=None, sandbox_provider="ci_runner"))  # type: ignore[call-arg]
+
+
+def test_ci_runner_validates_node_commands_and_rejects_injection() -> None:
+    from sandbox.ci_runner_impl import _normalize_ci_command
+
+    assert _normalize_ci_command(["npx", "--no-install", "vitest", "run"], python_bin=None) == [
+        "npx",
+        "--no-install",
+        "vitest",
+        "run",
+    ]
+    assert _normalize_ci_command(["npx", "jest", "--ci"], python_bin=None) == [
+        "npx",
+        "jest",
+        "--ci",
+    ]
+    assert _normalize_ci_command(["npm", "test"], python_bin=None) == ["npm", "test"]
+    assert _normalize_ci_command(["./node_modules/.bin/vitest", "run"], python_bin=None) == [
+        "./node_modules/.bin/vitest",
+        "run",
+    ]
+    for bad in (
+        ["node", "-e", "process.exit(0)"],
+        ["npx", "malicious-pkg"],
+        ["npm", "exec", "evil"],
+        ["npx", "vitest", "run; rm -rf /"],
+        ["npx", "vitest", "$(whoami)"],
+    ):
+        with pytest.raises(ValueError):
+            _normalize_ci_command(bad, python_bin=None)

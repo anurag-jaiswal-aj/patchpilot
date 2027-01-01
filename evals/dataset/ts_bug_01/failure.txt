@@ -1,0 +1,67 @@
+RUN  v3.2.7 /vercel
+
+ ❯ tests/tiers.test.ts (3 tests | 2 failed) 11ms
+   ✓ calculateTierQuote > keeps starter pricing below 10 seats 1ms
+   × calculateTierQuote > applies growth tier at the exact 10-seat boundary 7ms
+     → expected { tier: 'starter', …(2) } to deeply equal { tier: 'growth', …(2) }
+   × calculateTierQuote > applies enterprise tier at the exact 50-seat boundary 1ms
+     → expected { tier: 'growth', …(2) } to deeply equal { tier: 'enterprise', …(2) }
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  10:09:44
+   Duration  254ms (transform 39ms, setup 0ms, collect 33ms, tests 11ms, environment 0ms, prepare 55ms)
+
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/tiers.test.ts > calculateTierQuote > applies growth tier at the exact 10-seat boundary
+AssertionError: expected { tier: 'starter', …(2) } to deeply equal { tier: 'growth', …(2) }
+
+- Expected
++ Received
+
+  {
+-   "discountPct": 10,
+-   "netCents": 9000,
+-   "tier": "growth",
++   "discountPct": 0,
++   "netCents": 10000,
++   "tier": "starter",
+  }
+
+ ❯ tests/tiers.test.ts:14:42
+     12| 
+     13|   it("applies growth tier at the exact 10-seat boundary", () => {
+     14|     expect(calculateTierQuote(10, 1000)).toEqual({
+       |                                          ^
+     15|       tier: "growth",
+     16|       discountPct: 10,
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  tests/tiers.test.ts > calculateTierQuote > applies enterprise tier at the exact 50-seat boundary
+AssertionError: expected { tier: 'growth', …(2) } to deeply equal { tier: 'enterprise', …(2) }
+
+- Expected
++ Received
+
+  {
+-   "discountPct": 20,
+-   "netCents": 40000,
+-   "tier": "enterprise",
++   "discountPct": 10,
++   "netCents": 45000,
++   "tier": "growth",
+  }
+
+ ❯ tests/tiers.test.ts:22:42
+     20| 
+     21|   it("applies enterprise tier at the exact 50-seat boundary", () => {
+     22|     expect(calculateTierQuote(50, 1000)).toEqual({
+       |                                          ^
+     23|       tier: "enterprise",
+     24|       discountPct: 20,
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯

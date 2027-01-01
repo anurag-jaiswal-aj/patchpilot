@@ -134,8 +134,10 @@ export interface CreateRunPayload {
 export function createRun(payload: CreateRunPayload): Promise<RunRecord> {
   const body: Record<string, unknown> = {
     hybrid: Boolean(payload.hybrid),
-    test_command: payload.test_command?.trim() || "pytest -q",
   };
+  if (payload.test_command?.trim()) {
+    body.test_command = payload.test_command.trim();
+  }
   if (payload.fixture?.trim()) {
     body.fixture = payload.fixture.trim();
   }

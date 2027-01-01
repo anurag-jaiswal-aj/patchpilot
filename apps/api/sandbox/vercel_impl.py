@@ -7,14 +7,21 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
+from agent.languages import detect_language
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxProvider
-from sandbox.deps import DependencyPlan, extract_dependency_plan
+from sandbox.deps import (
+    DependencyPlan,
+    build_synthetic_package_json,
+    extract_dependency_plan,
+    extract_node_dependency_plan,
+)
 from sandbox.docker_impl import _is_timeout_error, _truncate_output, validate_relative_path
 from sandbox.e2b_impl import normalize_e2b_command
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_VERCEL_SANDBOX_IMAGE = "vercel/sandbox/python:3.14"
+DEFAULT_VERCEL_NODE_IMAGE = "vercel/sandbox/node:22"
 _DEFAULT_WORKDIR = "/vercel/sandbox"
 _WHEEL_PIP_FLAGS: tuple[str, ...] = (
     "-m",
@@ -25,6 +32,13 @@ _WHEEL_PIP_FLAGS: tuple[str, ...] = (
     "--disable-pip-version-check",
     "--timeout",
     "30",
+)
+_NODE_INSTALL_ARGS: tuple[str, ...] = (
+    "install",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--prefer-offline",
 )
 
 
@@ -87,6 +101,7 @@ class VercelSandboxProvider(SandboxProvider):
         project_id: str | None = None,
         oidc_token: str | None = None,
         image: str = DEFAULT_VERCEL_SANDBOX_IMAGE,
+        node_image: str = DEFAULT_VERCEL_NODE_IMAGE,
         client_factory: Callable[..., Any] | None = None,
         deny_all_factory: Callable[[], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -101,6 +116,7 @@ class VercelSandboxProvider(SandboxProvider):
             or None
         )
         self._image = image.strip() or DEFAULT_VERCEL_SANDBOX_IMAGE
+        self._node_image = node_image.strip() or DEFAULT_VERCEL_NODE_IMAGE
         self._client_factory = client_factory or _default_client_factory
         self._has_injected_factory = client_factory is not None
         self._deny_all_factory = deny_all_factory or _default_deny_all_policy
@@ -195,6 +211,38 @@ class VercelSandboxProvider(SandboxProvider):
                 )
         return (), True, None
 
+    def _install_node_phase_one(
+        self,
+        sandbox: Any,
+        workdir: str,
+        plan: DependencyPlan,
+    ) -> tuple[tuple[str, ...], bool, str | None]:
+        """Install quarantined npm packages with --ignore-scripts from a script-free manifest."""
+        synthetic_pkg = build_synthetic_package_json(plan)
+        sandbox.fs.write_text((PurePosixPath(workdir) / "package.json").as_posix(), synthetic_pkg)
+        try:
+            install = sandbox.run_command(
+                "npm",
+                list(_NODE_INSTALL_ARGS),
+                cwd=workdir,
+                kill_after=120,
+                capture_output=True,
+            )
+            if int(getattr(install, "returncode", 1)) == 0:
+                return plan.packages, False, None
+            raw_err = getattr(install, "stderr", b"") or getattr(install, "stdout", b"") or b""
+            warning = (
+                "Quarantined npm install (--ignore-scripts) failed: "
+                f"{_sanitize_warning(raw_err)}"
+            )
+            return (), False, warning
+        except Exception as exc:
+            return (
+                (),
+                False,
+                f"Quarantined npm install (--ignore-scripts) failed: {_sanitize_warning(str(exc))}",
+            )
+
     def run(
         self,
         files: Mapping[str, str],
@@ -203,13 +251,29 @@ class VercelSandboxProvider(SandboxProvider):
         timeout_seconds: int | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecutionResult:
-        cmd = normalize_e2b_command(command)
+        raw_cmd = list(command)
+        if not raw_cmd:
+            raise ValueError("Sandbox command must not be empty")
+        language = detect_language(files, raw_cmd)
+        cmd = normalize_e2b_command(raw_cmd) if language == "python" else raw_cmd
         # Validate all paths and parse dependencies statically on the host BEFORE booting a microVM.
         validated_files = [
             (validate_relative_path(raw_path), content)
             for raw_path, content in sorted(files.items())
         ]
-        plan = extract_dependency_plan(files)
+        if language == "node":
+            plan = extract_node_dependency_plan(files, command=cmd)
+            upload_files = [
+                (rel_path, content)
+                for rel_path, content in validated_files
+                if "node_modules" not in rel_path.parts
+            ]
+            selected_image = self._node_image
+        else:
+            plan = extract_dependency_plan(files)
+            upload_files = validated_files
+            selected_image = self._image
+
         if not self.is_available():
             raise RuntimeError(
                 "Vercel Sandbox credentials missing. Set VERCEL_TOKEN + VERCEL_TEAM_ID + "
@@ -221,9 +285,16 @@ class VercelSandboxProvider(SandboxProvider):
         )
         effective_timeout = max(1, min(requested_timeout, self._config.timeout_seconds, 60))
         is_pytest_cmd = (
-            len(cmd) >= 3 and cmd[0] == "python3" and cmd[1] == "-m" and cmd[2] == "pytest"
+            language == "python"
+            and len(cmd) >= 3
+            and cmd[0] == "python3"
+            and cmd[1] == "-m"
+            and cmd[2] == "pytest"
         )
-        time_limit_margin = 105 if (is_pytest_cmd and plan.packages) else 45
+        if language == "node":
+            time_limit_margin = 135
+        else:
+            time_limit_margin = 105 if (is_pytest_cmd and plan.packages) else 45
         started_at = self._clock()
         timed_out = False
         exit_code = 1
@@ -241,14 +312,18 @@ class VercelSandboxProvider(SandboxProvider):
         )
         try:
             with client.create_sandbox(
-                image=self._image,
+                image=selected_image,
                 persistent=False,
                 execution_time_limit=effective_timeout + time_limit_margin,
                 destroy=True,
             ) as sandbox:
                 workdir = str(getattr(sandbox, "cwd", None) or _DEFAULT_WORKDIR)
-                # Phase 1: Install pytest + quarantined wheels on the clean empty sandbox.
-                if is_pytest_cmd:
+                # Phase 1: Install quarantined deps on the clean empty sandbox.
+                if language == "node":
+                    deps_installed, deps_binary_only, deps_warning = self._install_node_phase_one(
+                        sandbox, workdir, plan
+                    )
+                elif is_pytest_cmd:
                     deps_installed, deps_binary_only, deps_warning = self._install_phase_one(
                         sandbox, workdir, plan
                     )
@@ -260,19 +335,25 @@ class VercelSandboxProvider(SandboxProvider):
                 else:
                     sandbox.update(network_policy=deny_policy)
 
-                self._upload_files(sandbox, workdir, validated_files)
+                self._upload_files(sandbox, workdir, upload_files)
 
-                has_src_layout = any(
-                    rel_path.parts and rel_path.parts[0] == "src"
-                    for rel_path, _ in validated_files
-                )
-                pythonpath = f"{workdir}:{workdir}/src" if has_src_layout else workdir
-
-                sandbox_env: dict[str, str] = {
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTHONUNBUFFERED": "1",
-                    "PYTHONPATH": pythonpath,
-                }
+                if language == "node":
+                    sandbox_env: dict[str, str] = {
+                        "CI": "true",
+                        "NODE_ENV": "test",
+                        "NO_COLOR": "1",
+                    }
+                else:
+                    has_src_layout = any(
+                        rel_path.parts and rel_path.parts[0] == "src"
+                        for rel_path, _ in upload_files
+                    )
+                    pythonpath = f"{workdir}:{workdir}/src" if has_src_layout else workdir
+                    sandbox_env = {
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONUNBUFFERED": "1",
+                        "PYTHONPATH": pythonpath,
+                    }
                 if env:
                     sandbox_env.update(env)
 
@@ -315,4 +396,5 @@ class VercelSandboxProvider(SandboxProvider):
             deps_skipped=plan.skipped,
             deps_binary_only=deps_binary_only,
             deps_warning=deps_warning,
+            language=language,
         )

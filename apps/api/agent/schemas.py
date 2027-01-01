@@ -107,6 +107,7 @@ class ReproductionResult(BaseModel):
     deps_installed: list[str] | None = None
     deps_skipped: list[str] | None = None
     deps_binary_only: bool | None = None
+    language: Literal["python", "node"] | None = None
 
 
 class FileEdit(BaseModel):
@@ -222,6 +223,7 @@ class ProofReproduction(BaseModel):
     deps_installed: list[str] | None = None
     deps_skipped: list[str] | None = None
     deps_binary_only: bool | None = None
+    language: Literal["python", "node"] | None = None
 
 
 class ProofVerification(BaseModel):

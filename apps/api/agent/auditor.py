@@ -53,6 +53,7 @@ def _format_audit_prompt(
     triage: TriageResult | None,
     reproduction: ReproductionResult | None,
     unified_diff: str,
+    language_name: str = "Python",
 ) -> str:
     summary = triage.summary if triage else "No triage summary available."
     failing_test = triage.failing_test_id if triage else (report.failing_test_hint or "unknown")
@@ -63,6 +64,7 @@ def _format_audit_prompt(
     return "\n".join(
         [
             "## Failure Summary",
+            f"Language: {language_name}",
             f"Summary: {summary}",
             f"Failing test: {failing_test}",
             f"Expected exception: {exception_type}",
@@ -103,6 +105,7 @@ def audit_patch(
     unified_diff: str,
     usage: Sequence[LLMUsageRecord],
     deadline: float | None = None,
+    language_name: str = "Python",
 ) -> tuple[AuditVerdict, LLMUsageRecord | None]:
     last_patch = find_last_patch_usage(usage)
     patch_provider = last_patch.provider if last_patch else None
@@ -112,6 +115,7 @@ def audit_patch(
         triage=triage,
         reproduction=reproduction,
         unified_diff=unified_diff,
+        language_name=language_name,
     )
 
     select_fn = getattr(router, "select_audit_target", None)

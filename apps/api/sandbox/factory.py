@@ -43,6 +43,7 @@ def build_sandbox_provider(
                 else None
             ),
             image=settings.vercel_sandbox_image,
+            node_image=settings.vercel_node_sandbox_image,
         )
     if settings.sandbox_provider == "ci_runner":
         return CIRunnerSandboxProvider(
