@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-from agent.graph import run_remediation
+from agent.graph import _format_patch_prompt, run_remediation
 from agent.languages import get_language_adapter
-from agent.patcher import AnchoredFileEdit, PatchApplyError, apply_anchored_edits
+from agent.patcher import (
+    AnchoredFileEdit,
+    PatchApplyError,
+    apply_anchored_edits,
+    apply_anchored_edits_with_stats,
+)
 from agent.policy import RepoPolicy
 from agent.router import LLMResponse
 from agent.schemas import (
@@ -14,6 +19,8 @@ from agent.schemas import (
     LLMUsageRecord,
     ModelTask,
     PatchProposal,
+    ReproductionResult,
+    RetrievedFile,
     RunStatus,
     TriageResult,
 )
@@ -283,3 +290,377 @@ def test_traceback_pinned_and_import_graph_retrieval_python_and_ts() -> None:
     assert resolve_local_imports(
         "src/orders/pricing.ts", ts_ws["src/orders/pricing.ts"], ts_ws, "node"
     ) == ["src/orders/currency.ts"]
+
+
+def test_tier2_trailing_whitespace_and_crlf_tolerance() -> None:
+    ws = {
+        "src/calc.py": (
+            "def compute(x: int) -> int:  \r\n"
+            "    if x < 0:\t\r\n"
+            "        return 0\r\n"
+            "    return x + 1\r\n"
+        )
+    }
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    patched, diff, tiers = apply_anchored_edits_with_stats(
+        ws,
+        [
+            AnchoredFileEdit(
+                path="src/calc.py",
+                search="def compute(x: int) -> int:\n    if x < 0:\n        return 0",
+                replace="def compute(x: int) -> int:\n    if x <= 0:\n        return 0",
+            )
+        ],
+        adapter,
+        policy,
+    )
+    assert tiers == {"rstrip_newline": 1}
+    assert patched["src/calc.py"] == (
+        "def compute(x: int) -> int:\r\n"
+        "    if x <= 0:\r\n"
+        "        return 0\r\n"
+        "    return x + 1\r\n"
+    )
+    assert "-    if x < 0:" in diff
+    assert "+    if x <= 0:" in diff
+
+
+def test_tier3_indentation_shift_and_nested_reindentation() -> None:
+    ws = {
+        "src/handler.py": (
+            "class Handler:\n"
+            "    def process(self, items: list[int]) -> int:\n"
+            "        total = 0\n"
+            "        if items:\n"
+            "            for item in items:\n"
+            "                total += item\n"
+            "\n"
+            "            return total\n"
+            "        return -1\n"
+        )
+    }
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    patched, _diff, tiers = apply_anchored_edits_with_stats(
+        ws,
+        [
+            AnchoredFileEdit(
+                path="src/handler.py",
+                search=(
+                    "if items:\n"
+                    "    for item in items:\n"
+                    "        total += item\n"
+                    "    \n"
+                    "    return total\n"
+                ),
+                replace=(
+                    "if items:\n"
+                    "    for item in items:\n"
+                    "        if item > 0:\n"
+                    "            total += item\n"
+                    "\n"
+                    "    return total\n"
+                ),
+            )
+        ],
+        adapter,
+        policy,
+    )
+    assert tiers == {"dedent_indent": 1}
+    expected = (
+        "class Handler:\n"
+        "    def process(self, items: list[int]) -> int:\n"
+        "        total = 0\n"
+        "        if items:\n"
+        "            for item in items:\n"
+        "                if item > 0:\n"
+        "                    total += item\n"
+        "\n"
+        "            return total\n"
+        "        return -1\n"
+    )
+    assert patched["src/handler.py"] == expected
+
+
+def test_tier2_and_tier3_reject_ambiguous_matches_with_line_numbers() -> None:
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    # Tier 2 ambiguity: trailing whitespace differs, two identical normalized windows at L2 & L6.
+    ws_t2 = {
+        "src/dup2.py": (
+            "def f():\n"
+            "    if cond:  \n"
+            "        return 1\n"
+            "    x = 0\n"
+            "    y = 0\n"
+            "    if cond:\t\n"
+            "        return 1\n"
+        )
+    }
+    with pytest.raises(PatchApplyError) as exc_t2:
+        apply_anchored_edits_with_stats(
+            ws_t2,
+            [
+                AnchoredFileEdit(
+                    path="src/dup2.py",
+                    search="    if cond:\n        return 1",
+                    replace="    if cond:\n        return 2",
+                )
+            ],
+            adapter,
+            policy,
+        )
+    assert exc_t2.value.retryable is True
+    msg_t2 = str(exc_t2.value)
+    assert "matched 2 locations" in msg_t2
+    assert "L2" in msg_t2 and "L6" in msg_t2
+
+    # Tier 3 ambiguity: same relative structure at different base indents (L2 and L6).
+    ws_t3 = {
+        "src/dup3.py": (
+            "def f():\n"
+            "    if cond:\n"
+            "        return 1\n"
+            "    else:\n"
+            "        while True:\n"
+            "            if cond:\n"
+            "                return 1\n"
+        )
+    }
+    with pytest.raises(PatchApplyError) as exc_t3:
+        apply_anchored_edits_with_stats(
+            ws_t3,
+            [
+                AnchoredFileEdit(
+                    path="src/dup3.py",
+                    search="  if cond:\n      return 1",
+                    replace="  if cond:\n      return 2",
+                )
+            ],
+            adapter,
+            policy,
+        )
+    assert exc_t3.value.retryable is True
+    msg_t3 = str(exc_t3.value)
+    assert "matched 2 locations" in msg_t3
+    assert "L2" in msg_t3 and "L6" in msg_t3
+
+
+def test_strip_line_number_prefixes_search_and_replace() -> None:
+    ws = {
+        "src/math_ops.py": (
+            "def add(a: int, b: int) -> int:\n"
+            "    return a - b\n"
+        )
+    }
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    patched, _diff, tiers = apply_anchored_edits_with_stats(
+        ws,
+        [
+            AnchoredFileEdit(
+                path="src/math_ops.py",
+                search="1 | def add(a: int, b: int) -> int:\n2 |     return a - b",
+                replace="1 | def add(a: int, b: int) -> int:\n2 |     return a + b",
+            )
+        ],
+        adapter,
+        policy,
+    )
+    assert tiers == {"exact": 1}
+    assert patched["src/math_ops.py"] == "def add(a: int, b: int) -> int:\n    return a + b\n"
+
+    # Also handles L142: style copied into search/replace + indentation shift.
+    ws_indent = {
+        "src/nested.py": (
+            "class C:\n"
+            "    def get(self) -> int:\n"
+            "        return 0\n"
+        )
+    }
+    patched_l, _diff_l, tiers_l = apply_anchored_edits_with_stats(
+        ws_indent,
+        [
+            AnchoredFileEdit(
+                path="src/nested.py",
+                search="L2: def get(self) -> int:\nL3:     return 0",
+                replace="L2: def get(self) -> int:\nL3:     return 42",
+            )
+        ],
+        adapter,
+        policy,
+    )
+    assert tiers_l == {"dedent_indent": 1}
+    assert "        return 42\n" in patched_l["src/nested.py"]
+
+
+def test_zero_match_includes_14_line_nearest_snippet_excerpt() -> None:
+    lines = [f"def fn_{i}():\n    return {i}\n" for i in range(25)]
+    target = (
+        "".join(lines[:12])
+        + "def parse_marker(value: str) -> str:\n"
+        + "    cleaned = value.strip()\n"
+        + "    return cleaned.lower()\n"
+        + "".join(lines[12:])
+    )
+    ws = {"src/markers.py": target}
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    with pytest.raises(PatchApplyError) as exc:
+        apply_anchored_edits_with_stats(
+            ws,
+            [
+                AnchoredFileEdit(
+                    path="src/markers.py",
+                    search=(
+                        "def parse_marker(value: str) -> str:\n"
+                        "    cleaned = value.upper()\n"
+                        "    return cleaned.strip()"
+                    ),
+                    replace="def parse_marker(value: str) -> str:\n    return value",
+                )
+            ],
+            adapter,
+            policy,
+        )
+    assert exc.value.retryable is True
+    msg = str(exc.value)
+    assert "Nearest snippet in src/markers.py (L" in msg
+    assert "def parse_marker(value: str) -> str:" in msg
+    excerpt_lines = msg.split("Nearest snippet in src/markers.py", 1)[1].splitlines()[1:]
+    assert len(excerpt_lines) == 14
+
+
+def test_nonexistent_path_suggests_top_8_source_files() -> None:
+    ws = {
+        "src/packaging/dependency_groups.py": "def resolve(): pass\n",
+        "src/packaging/requirements.py": "pass\n",
+        "src/packaging/markers.py": "pass\n",
+        "src/packaging/specifiers.py": "pass\n",
+        "src/packaging/version.py": "pass\n",
+        "src/packaging/tags.py": "pass\n",
+        "src/packaging/utils.py": "pass\n",
+        "src/packaging/metadata.py": "pass\n",
+        "src/packaging/licenses.py": "pass\n",
+        "tests/test_dependency_groups.py": "def test_d(): pass\n",
+        ".patchpilot.yml": "max_files_touched: 3\n",
+    }
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    with pytest.raises(PatchApplyError) as exc:
+        apply_anchored_edits_with_stats(
+            ws,
+            [
+                AnchoredFileEdit(
+                    path="src/pip/_internal/models/dependency_groups.py",
+                    search="def resolve(): pass",
+                    replace="def resolve(): return []",
+                )
+            ],
+            adapter,
+            policy,
+        )
+    assert exc.value.retryable is True
+    msg = str(exc.value)
+    assert "Closest existing source files in workspace:" in msg
+    suggested = [line[2:] for line in msg.splitlines() if line.startswith("- ")]
+    assert len(suggested) == 8
+    assert suggested[0] == "src/packaging/dependency_groups.py"
+    assert "tests/test_dependency_groups.py" not in suggested
+    assert ".patchpilot.yml" not in suggested
+
+
+def test_atomic_rollback_across_all_tiers_and_forbidden_paths() -> None:
+    ws = {
+        "src/a.py": "def a():\r\n    return 1  \r\n",
+        "src/b.py": "class B:\n    def b(self):\n        return 1\n",
+        "src/secret.py": "KEY = 'x'\n",
+    }
+    snapshot = dict(ws)
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy(forbidden_paths=["src/secret.py"])
+
+    with pytest.raises(PatchApplyError, match="forbidden path") as exc:
+        apply_anchored_edits_with_stats(
+            ws,
+            [
+                # Would match Tier 2
+                AnchoredFileEdit(
+                    path="src/a.py",
+                    search="def a():\n    return 1",
+                    replace="def a():\n    return 2",
+                ),
+                # Would match Tier 3
+                AnchoredFileEdit(
+                    path="src/b.py",
+                    search="def b(self):\n    return 1",
+                    replace="def b(self):\n    return 2",
+                ),
+                # Forbidden
+                AnchoredFileEdit(
+                    path="src/secret.py",
+                    search="KEY = 'x'",
+                    replace="KEY = 'y'",
+                ),
+            ],
+            adapter,
+            policy,
+        )
+    assert exc.value.retryable is False
+    assert ws == snapshot
+
+
+def test_patch_prompt_renders_numbered_file_headers_and_anchor_rules() -> None:
+    prompt = _format_patch_prompt(
+        FailureReport(fixture_id="f", raw_trace="AssertionError"),
+        TriageResult(
+            exception_type="AssertionError",
+            error_message_snippet="boom",
+            failing_test_id="tests/test_x.py::test_x",
+            suspected_files=["src/core.py"],
+            summary="bad value",
+        ),
+        ReproductionResult(
+            reproduced=True,
+            exit_code=1,
+            matched_exception=True,
+            matched_test_id=True,
+            stdout="FAILED",
+            stderr="",
+            timed_out=False,
+            reason="ok",
+        ),
+        [
+            RetrievedFile(
+                path="src/core.py",
+                content=(
+                    "# --- lines 140-142 of 500 ---\n"
+                    "def run():\n"
+                    "    x = 1\n"
+                    "    return x\n"
+                    "# ... [omitted lines] ...\n"
+                    "# --- lines 220-221 of 500 ---\n"
+                    "def stop():\n"
+                    "    return 0\n"
+                ),
+                score=0.9,
+                matched_symbols=["run:140-142"],
+            )
+        ],
+        [],
+        language="python",
+    )
+    assert "FILE: src/core.py (lines 140-142)" in prompt
+    assert "140 | def run():" in prompt
+    assert "142 |     return x" in prompt
+    assert "FILE: src/core.py (lines 220-221)" in prompt
+    assert "220 | def stop():" in prompt
+    assert "3-8 distinctive lines" in prompt
+    assert "omit line-number prefixes" in prompt

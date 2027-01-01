@@ -225,7 +225,11 @@ def _slice_file_window(
             ranges.append((lo, hi))
 
     if not ranges:
-        return content[:max_file_chars] + "\n# ... [file truncated]\n"
+        cut = content[:max_file_chars]
+        nl_pos = cut.rfind("\n")
+        if nl_pos >= 200:
+            cut = cut[: nl_pos + 1]
+        return cut + "\n# ... [file truncated]\n"
 
     ranges.sort()
     merged: list[tuple[int, int]] = [ranges[0]]
@@ -245,9 +249,17 @@ def _slice_file_window(
         if used + len(block) > max_file_chars:
             remaining = max(0, max_file_chars - used - len(header) - 40)
             if remaining >= 200:
-                parts.append(header + body[:remaining] + "\n# ... [window truncated]\n")
+                cut = body[:remaining]
+                nl_pos = cut.rfind("\n")
+                if nl_pos >= 200:
+                    cut = cut[: nl_pos + 1]
+                parts.append(header + cut + "\n# ... [window truncated]\n")
             elif not parts:
-                parts.append(header + body[:max_file_chars] + "\n# ... [window truncated]\n")
+                cut = body[:max_file_chars]
+                nl_pos = cut.rfind("\n")
+                if nl_pos >= 200:
+                    cut = cut[: nl_pos + 1]
+                parts.append(header + cut + "\n# ... [window truncated]\n")
             break
         parts.append(block)
         used += len(block)

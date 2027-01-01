@@ -192,6 +192,7 @@ def run_benchmark(
     )
 
     rows: list[dict[str, Any]] = []
+    anchor_tier_totals: dict[str, int] = {}
     for idx, entry in enumerate(entries):
         entry_id = str(entry["id"])
         cmd = [str(tok) for tok in entry["test_command"]]
@@ -205,6 +206,24 @@ def run_benchmark(
         if len(raw_trace) > 16_000:
             raw_trace = raw_trace[:16_000] + "\n... [truncated]"
 
+        bug_anchor_tiers: dict[str, int] = {}
+        bug_retry_errors: list[str] = []
+
+        def _on_event(event_type: str, payload: dict[str, Any]) -> None:
+            if event_type != "node.completed" or payload.get("node") != "patch":
+                return
+            if payload.get("ok"):
+                raw_tiers = payload.get("anchor_tiers")
+                if isinstance(raw_tiers, dict):
+                    for tier, count in raw_tiers.items():
+                        key = str(tier)
+                        val = int(count)
+                        bug_anchor_tiers[key] = bug_anchor_tiers.get(key, 0) + val
+            else:
+                err = payload.get("error")
+                if isinstance(err, str) and err:
+                    bug_retry_errors.append(err.splitlines()[0][:180])
+
         report = FailureReport(
             fixture_id=entry_id,
             raw_trace=raw_trace,
@@ -217,6 +236,7 @@ def run_benchmark(
             sandbox=sandbox,
             retriever=retriever,
             budget=budget,
+            on_event=_on_event,
             sandbox_provider="docker",
             network_disabled=True,
             verify_command=cmd,
@@ -227,6 +247,8 @@ def run_benchmark(
             ),
             repo_key=str(entry["repo"]),
         )
+        for tier, count in bug_anchor_tiers.items():
+            anchor_tier_totals[tier] = anchor_tier_totals.get(tier, 0) + count
         solved = result.status in {
             RunStatus.READY_FOR_PR,
             RunStatus.AWAITING_APPROVAL,
@@ -273,6 +295,8 @@ def run_benchmark(
             "total_input_tokens": tokens_in,
             "total_output_tokens": tokens_out,
             "estimated_cost_usd": round(cost_usd, 6),
+            "anchor_tiers": bug_anchor_tiers,
+            "patch_retry_errors": bug_retry_errors,
             "proof_bundle_sha256": (
                 result.proof_bundle.bundle_sha256 if result.proof_bundle else None
             ),
@@ -282,7 +306,7 @@ def run_benchmark(
         print(
             f"  -> {result.status.value} solved={solved} pass@1={pass_at_1} "
             f"attempts={result.patch_attempts} elapsed={result.elapsed_seconds:.2f}s "
-            f"files={files_touched} cost=${cost_usd:.6f}",
+            f"tiers={bug_anchor_tiers} files={files_touched} cost=${cost_usd:.6f}",
             flush=True,
         )
         if pace_seconds > 0 and idx < len(entries) - 1:
@@ -305,7 +329,7 @@ def run_benchmark(
         else 0.0
     )
     summary = {
-        "benchmark": "oss_benchmark_v1",
+        "benchmark": output_path.stem,
         "sandbox": "docker (network_disabled=True)",
         "total_bugs": total,
         "solved": f"{(100 * solved_count / total):.1f}% ({solved_count}/{total})" if total else "n/a",
@@ -314,6 +338,7 @@ def run_benchmark(
             f"{(100 * repro_count / total):.1f}% ({repro_count}/{total})" if total else "n/a"
         ),
         "multi_file_fixes": multi_count,
+        "anchor_tier_totals": anchor_tier_totals,
         "median_latency_seconds": round(statistics.median(latencies), 2) if latencies else 0.0,
         "avg_tokens_per_bug": avg_tokens,
         "avg_estimated_cost_usd": avg_cost,
