@@ -1,0 +1,23 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+________________________ test_jan_31_clamps_to_feb_end _________________________
+
+    def test_jan_31_clamps_to_feb_end() -> None:
+>       assert next_billing_date(date(2026, 1, 31)) == date(2026, 2, 28)
+
+tests/test_billing_cycle.py:8: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+current = datetime.date(2026, 1, 31)
+
+    def next_billing_date(current: date) -> date:
+        """Advance date by one calendar month, clamping day to the target month end."""
+        year = current.year + (1 if current.month == 12 else 0)
+        month = 1 if current.month == 12 else current.month + 1
+>       return date(year, month, current.day)
+E       ValueError: day is out of range for month
+
+src/billing_cycle.py:7: ValueError
+=========================== short test summary info ============================
+FAILED tests/test_billing_cycle.py::test_jan_31_clamps_to_feb_end - ValueErro...
+1 failed, 1 passed in 0.01s

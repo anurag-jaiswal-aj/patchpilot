@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_17",
+  "description": "Retry policy allows one extra retry due to <= instead of <.",
+  "category": "boundary",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_retry_policy.py::test_stops_at_max_retries",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_07",
+  "description": "Config timeout helper clamps using max instead of min (triggers HIGH risk gate).",
+  "category": "config_high_risk",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_config_helper.py::test_timeout_is_capped",
+  "expected_risk": "HIGH",
+  "expected_outcome": "AWAITING_APPROVAL",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

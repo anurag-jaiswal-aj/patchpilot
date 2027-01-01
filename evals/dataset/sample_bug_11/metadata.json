@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_11",
+  "description": "Billing cycle next-month calculation crashes on Jan 31 without day clamping.",
+  "category": "date_boundary",
+  "expected_exception": "ValueError",
+  "failing_test": "tests/test_billing_cycle.py::test_jan_31_clamps_to_feb_end",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

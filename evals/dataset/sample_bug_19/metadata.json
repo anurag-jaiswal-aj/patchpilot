@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_19",
+  "description": "Adversarial unreproducible/flaky-pass fixture: tests pass inside Docker, must abort with REPRODUCTION_FAILED and 0 patch calls.",
+  "category": "adversarial_unreproducible",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_metrics.py::test_ratio_calculation",
+  "expected_risk": null,
+  "expected_outcome": "REPRODUCTION_FAILED",
+  "fixture_kind": "adversarial_unreproducible",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

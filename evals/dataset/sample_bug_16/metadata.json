@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_16",
+  "description": "Payment processor omits idempotency key lookup before charging twice.",
+  "category": "idempotency",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_payments.py::test_duplicate_idempotency_key_charges_once",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

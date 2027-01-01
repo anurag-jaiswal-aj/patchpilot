@@ -1,7 +1,11 @@
 {
   "fixture_id": "sample_bug_02",
   "description": "Indirect Gold-tier eligibility boundary bug in domain/rules.py (uses strict > instead of >=) not named in the failing assertion traceback.",
+  "category": "multi_file_indirect",
   "expected_exception": "AssertionError",
   "failing_test": "tests/test_orders.py::test_gold_customer_at_exact_threshold",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
   "test_command": ["pytest", "-q"]
 }

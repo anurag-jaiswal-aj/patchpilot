@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_14",
+  "description": "TTL cache returns stale entry at exact expiry timestamp.",
+  "category": "caching",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_cache.py::test_entry_expires_at_exact_ttl",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

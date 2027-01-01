@@ -1,0 +1,13 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_______________________ test_lookup_is_case_insensitive ________________________
+
+    def test_lookup_is_case_insensitive() -> None:
+>       assert get_header({"Content-Type": "application/json"}, "content-type") == "application/json"
+E       AssertionError: assert None == 'application/json'
+E        +  where None = get_header({'Content-Type': 'application/json'}, 'content-type')
+
+tests/test_headers.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_headers.py::test_lookup_is_case_insensitive - AssertionErro...
+1 failed, 1 passed in 0.01s

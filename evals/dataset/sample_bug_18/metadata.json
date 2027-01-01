@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_18",
+  "description": "Proration helper uses floor division instead of round-half-up cents.",
+  "category": "rounding",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_proration.py::test_rounds_half_up",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

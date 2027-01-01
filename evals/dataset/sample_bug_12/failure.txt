@@ -1,0 +1,25 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+________________________ test_preserves_equals_in_value ________________________
+
+    def test_preserves_equals_in_value() -> None:
+>       assert parse_query_pairs("sig=abc==&k=1") == {"sig": "abc==", "k": "1"}
+
+tests/test_parser.py:7: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+raw = 'sig=abc==&k=1'
+
+    def parse_query_pairs(raw: str) -> dict[str, str]:
+        """Parse `k=v&k2=v2` splitting only on the first `=` per pair."""
+        result: dict[str, str] = {}
+        for part in raw.strip().split("&"):
+            if not part:
+                continue
+>           key, value = part.split("=")
+E           ValueError: too many values to unpack (expected 2)
+
+src/parser.py:7: ValueError
+=========================== short test summary info ============================
+FAILED tests/test_parser.py::test_preserves_equals_in_value - ValueError: too...
+1 failed, 1 passed in 0.06s

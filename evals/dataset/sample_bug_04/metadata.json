@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_04",
+  "description": "1-indexed pagination uses page * page_size instead of (page - 1) * page_size.",
+  "category": "boundary",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_pagination.py::test_first_page_starts_at_zero",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

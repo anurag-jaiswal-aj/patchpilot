@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_08",
+  "description": "RBAC permission check uses `and` instead of `or` for admin override (HIGH risk).",
+  "category": "security_high_risk",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_rbac.py::test_admin_override_allows_access",
+  "expected_risk": "HIGH",
+  "expected_outcome": "AWAITING_APPROVAL",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

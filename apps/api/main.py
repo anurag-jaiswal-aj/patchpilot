@@ -30,11 +30,12 @@ from db.runs import (
     RunSummary,
 )
 from integrations.github_pr import DryRunPRPublisher, GitHubPRPublisher, PRPublisher
+from observability.langfuse_tracer import RunTracer, build_tracer
 from retrieval.embeddings import GeminiEmbeddingProvider
 from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
 from retrieval.store import PgVectorRetrievalStore
-from sandbox.base import SandboxConfig, SandboxProvider
-from sandbox.docker_impl import DockerSandboxProvider
+from sandbox.base import SandboxProvider
+from sandbox.factory import build_sandbox_provider
 
 logger = logging.getLogger(__name__)
 
@@ -187,15 +188,7 @@ def _default_pr_publisher(settings: Settings) -> PRPublisher:
 
 
 def _default_sandbox(settings: Settings) -> SandboxProvider:
-    return DockerSandboxProvider(
-        SandboxConfig(
-            image=settings.sandbox_image,
-            mem_limit=settings.sandbox_mem_limit,
-            nano_cpus=settings.sandbox_nano_cpus,
-            pids_limit=settings.sandbox_pids_limit,
-            timeout_seconds=settings.sandbox_timeout_seconds,
-        )
-    )
+    return build_sandbox_provider(settings)
 
 
 def _build_default_retriever(settings: Settings, *, hybrid: bool) -> CodeRetriever:
@@ -225,6 +218,7 @@ def create_app(
     router: StructuredLLMClient | None = None,
     sandbox: SandboxProvider | None = None,
     retriever: CodeRetriever | None = None,
+    tracer: RunTracer | None = None,
     datasets_root: Path = _DATASETS_ROOT,
 ) -> FastAPI:
     cfg = settings or Settings()
@@ -292,6 +286,7 @@ def create_app(
             active_router = llm_router or LLMRouter(settings=cfg)
             active_sandbox = sb or _default_sandbox(cfg)
             active_retriever = retriever or _build_default_retriever(cfg, hybrid=hybrid)
+            active_tracer = tracer or build_tracer(cfg)
             budget = BudgetConfig.from_settings(cfg)
 
             def _on_graph_event(ev_type: str, payload: dict[str, Any]) -> None:
@@ -306,6 +301,8 @@ def create_app(
                 retriever=active_retriever,
                 budget=budget,
                 on_event=_on_graph_event,
+                tracer=active_tracer,
+                run_id=run_id,
             )
 
             risk_level = result.risk_assessment.level if result.risk_assessment else None

@@ -308,7 +308,8 @@ class PostgresRunRepository(RunRepository):
         self._database_url = database_url
 
     def _connect(self) -> psycopg.Connection[Any]:
-        return psycopg.connect(self._database_url, autocommit=False)
+        # prepare_threshold=None ensures compatibility with Neon PgBouncer transaction pooling.
+        return psycopg.connect(self._database_url, autocommit=False, prepare_threshold=None)
 
     def ensure_schema(self) -> None:
         with self._connect() as conn, conn.cursor() as cur:

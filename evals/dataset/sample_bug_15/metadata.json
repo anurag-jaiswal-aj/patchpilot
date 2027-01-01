@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_15",
+  "description": "Cache key builder concatenates tuple segments without delimiter causing collisions.",
+  "category": "caching",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_memo.py::test_distinct_segments_produce_distinct_keys",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

@@ -15,10 +15,11 @@ __pycache__/
 dist/
 build/
 
-# Node / Next.js (future milestones)
+# Node / Next.js
 node_modules/
 .next/
 out/
+*.tsbuildinfo
 
 # Generated evaluation traces (keep dataset fixtures tracked)
 evals/traces/*.json

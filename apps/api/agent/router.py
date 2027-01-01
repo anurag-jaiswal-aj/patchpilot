@@ -6,7 +6,7 @@ import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar
 
 from google import genai
 from openai import OpenAI
@@ -100,6 +100,7 @@ class LLMRouter:
         groq_client: Any | None = None,
         gemini_limiter: TokenBucketRateLimiter | None = None,
         groq_limiter: TokenBucketRateLimiter | None = None,
+        patch_provider: Literal["gemini", "groq"] = "gemini",
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
@@ -107,6 +108,7 @@ class LLMRouter:
         self._settings = settings or Settings()
         self._gemini_client = gemini_client
         self._groq_client = groq_client
+        self._patch_provider = patch_provider
         self._clock = clock
         self._sleep = sleep
         self._rng = rng or random.Random()
@@ -320,6 +322,26 @@ class LLMRouter:
     ) -> LLMResponse[TModel]:
         gemini_client = self._get_gemini_client()
         groq_client = self._get_groq_client()
+
+        if task == ModelTask.PATCH and self._patch_provider == "groq":
+            if groq_client is None:
+                raise RouterError("GROQ_API_KEY is required when patch_provider='groq'.")
+            try:
+                return self._call_groq(
+                    client=groq_client,
+                    task=task,
+                    system_instruction=system_instruction,
+                    prompt=prompt,
+                    schema=schema,
+                    deadline=deadline,
+                )
+            except BudgetExceededError:
+                raise
+            except Exception as exc:
+                raise RouterError(
+                    f"Groq primary patch failed ({self._settings.groq_fallback_model}): {exc}"
+                ) from exc
+
         if gemini_client is None and groq_client is None:
             raise RouterError(
                 "No LLM provider configured. Set GEMINI_API_KEY (or GROQ_API_KEY) in .env."

@@ -1,0 +1,13 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+__________________________ test_debit_reduces_balance __________________________
+
+    def test_debit_reduces_balance() -> None:
+>       assert apply_migration_delta(1000, 250, 400) == 850
+E       assert 1650 == 850
+E        +  where 1650 = apply_migration_delta(1000, 250, 400)
+
+tests/test_ledger.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_ledger.py::test_debit_reduces_balance - assert 1650 == 850
+1 failed, 1 passed in 0.01s

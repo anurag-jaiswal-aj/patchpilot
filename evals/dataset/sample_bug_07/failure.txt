@@ -1,0 +1,22 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+____________________________ test_timeout_over_cap _____________________________
+
+    def test_timeout_over_cap() -> None:
+>       assert resolve_timeout_seconds(120, hard_cap=60) == 60
+E       assert 120 == 60
+E        +  where 120 = resolve_timeout_seconds(120, hard_cap=60)
+
+tests/test_config_helper.py:4: AssertionError
+____________________________ test_timeout_is_capped ____________________________
+
+    def test_timeout_is_capped() -> None:
+>       assert resolve_timeout_seconds(15, hard_cap=60) == 15
+E       assert 60 == 15
+E        +  where 60 = resolve_timeout_seconds(15, hard_cap=60)
+
+tests/test_config_helper.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_config_helper.py::test_timeout_over_cap - assert 120 == 60
+FAILED tests/test_config_helper.py::test_timeout_is_capped - assert 60 == 15
+2 failed in 0.01s

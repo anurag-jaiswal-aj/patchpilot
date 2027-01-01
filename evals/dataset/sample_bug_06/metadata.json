@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_06",
+  "description": "Migration ledger helper reverses debit sign (triggers HIGH risk gate).",
+  "category": "migration_high_risk",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_ledger.py::test_debit_reduces_balance",
+  "expected_risk": "HIGH",
+  "expected_outcome": "AWAITING_APPROVAL",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

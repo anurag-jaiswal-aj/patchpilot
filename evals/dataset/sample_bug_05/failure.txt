@@ -1,0 +1,13 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_______________________ test_stacked_discount_is_capped ________________________
+
+    def test_stacked_discount_is_capped() -> None:
+>       assert final_price_cents(1000, 20, 25, max_pct=30) == 700
+E       assert 550 == 700
+E        +  where 550 = final_price_cents(1000, 20, 25, max_pct=30)
+
+tests/test_checkout.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_checkout.py::test_stacked_discount_is_capped - assert 550 =...
+1 failed, 1 passed in 0.01s

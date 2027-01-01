@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_10",
+  "description": "Timezone normalization assumes naive timestamps are local instead of UTC.",
+  "category": "datetime_timezone",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_scheduler.py::test_is_due_normalizes_to_utc",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

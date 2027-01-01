@@ -59,7 +59,8 @@ class PgVectorRetrievalStore(RetrievalStore):
         self._embedding_dim = validate_embedding_dim(embedding_dim)
 
     def _connect(self, *, register_pgvector: bool = True) -> psycopg.Connection[Any]:
-        conn = psycopg.connect(self._database_url, autocommit=False)
+        # prepare_threshold=None ensures compatibility with Neon PgBouncer transaction pooling.
+        conn = psycopg.connect(self._database_url, autocommit=False, prepare_threshold=None)
         if register_pgvector:
             register_vector(conn)
         return conn

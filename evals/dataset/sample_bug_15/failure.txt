@@ -1,0 +1,14 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_________________ test_distinct_segments_produce_distinct_keys _________________
+
+    def test_distinct_segments_produce_distinct_keys() -> None:
+>       assert make_cache_key("ab", "c") != make_cache_key("a", "bc")
+E       AssertionError: assert 'abc' != 'abc'
+E        +  where 'abc' = make_cache_key('ab', 'c')
+E        +  and   'abc' = make_cache_key('a', 'bc')
+
+tests/test_memo.py:7: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_memo.py::test_distinct_segments_produce_distinct_keys - Ass...
+1 failed, 1 passed in 0.06s

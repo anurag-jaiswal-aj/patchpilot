@@ -1,0 +1,17 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+____________________ test_sorted_cart_does_not_mutate_input ____________________
+
+    def test_sorted_cart_does_not_mutate_input() -> None:
+        original = ["z", "a", "m"]
+        assert get_sorted_skus(original) == ["a", "m", "z"]
+>       assert original == ["z", "a", "m"]
+E       AssertionError: assert ['a', 'm', 'z'] == ['z', 'a', 'm']
+E         
+E         At index 0 diff: 'a' != 'z'
+E         Use -v to get more diff
+
+tests/test_cart.py:9: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_cart.py::test_sorted_cart_does_not_mutate_input - Assertion...
+1 failed, 1 passed in 0.01s

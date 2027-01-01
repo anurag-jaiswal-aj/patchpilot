@@ -38,11 +38,18 @@ class Settings(BaseSettings):
     agent_max_patch_retries: int = Field(default=3, ge=1)
     agent_max_wall_clock_seconds: float = Field(default=120.0, gt=0)
 
+    sandbox_provider: Literal["docker", "e2b"] = "docker"
     sandbox_image: str = "patchpilot-sandbox:py313"
     sandbox_mem_limit: str = "256m"
     sandbox_nano_cpus: int = Field(default=500_000_000, gt=0)
     sandbox_pids_limit: int = Field(default=64, gt=0)
     sandbox_timeout_seconds: int = Field(default=60, ge=1, le=60)
+    e2b_api_key: SecretStr | None = None
+    e2b_template: str | None = None
+
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
 
     embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: AllowedEmbeddingDim = 768

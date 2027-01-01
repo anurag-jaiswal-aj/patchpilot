@@ -10,11 +10,11 @@ from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMRouter
 from agent.schemas import FailureReport, RunStatus
 from config import Settings
+from observability.langfuse_tracer import build_tracer
 from retrieval.embeddings import GeminiEmbeddingProvider
 from retrieval.hybrid import HybridCodeRetriever
 from retrieval.store import PgVectorRetrievalStore
-from sandbox.base import SandboxConfig
-from sandbox.docker_impl import DockerSandboxProvider
+from sandbox.factory import build_sandbox_provider
 
 _IGNORED_DIRS = {"__pycache__", ".pytest_cache", ".git", ".mypy_cache", ".ruff_cache", ".venv"}
 _FIXTURE_META_FILES = {"failure.txt", "metadata.json"}
@@ -131,22 +131,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         sandbox_timeout_seconds=settings.sandbox_timeout_seconds,
     )
-    sandbox = DockerSandboxProvider(
-        SandboxConfig(
-            image=settings.sandbox_image,
-            mem_limit=settings.sandbox_mem_limit,
-            nano_cpus=settings.sandbox_nano_cpus,
-            pids_limit=settings.sandbox_pids_limit,
-            timeout_seconds=settings.sandbox_timeout_seconds,
-        )
-    )
+    sandbox = build_sandbox_provider(settings)
     if not sandbox.is_available():
-        print("Error: Docker daemon is not reachable.", file=sys.stderr)
+        print(
+            f"Error: Sandbox provider '{settings.sandbox_provider}' is not reachable/configured.",
+            file=sys.stderr,
+        )
         return 2
 
     report, workspace_files = load_fixture(args.fixture)
     router = LLMRouter(settings=settings)
     retriever = _build_retriever(settings, hybrid=bool(args.hybrid))
+    tracer = build_tracer(settings)
     result = run_remediation(
         report=report,
         workspace_files=workspace_files,
@@ -154,6 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sandbox=sandbox,
         retriever=retriever,
         budget=budget,
+        tracer=tracer,
     )
 
     if args.json:

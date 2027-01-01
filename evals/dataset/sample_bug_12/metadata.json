@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_12",
+  "description": "Query string parser fails on values containing '=' characters.",
+  "category": "parsing",
+  "expected_exception": "ValueError",
+  "failing_test": "tests/test_parser.py::test_preserves_equals_in_value",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

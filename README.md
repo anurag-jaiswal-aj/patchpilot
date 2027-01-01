@@ -1,0 +1,162 @@
+# PatchPilot
+
+Autonomous CI & production incident remediation agent built on a strict **\$0 stack**.
+
+PatchPilot ingests a failing test trace, retrieves relevant source files using AST-chunked hybrid search (`pgvector` + code-aware Postgres FTS + RRF), **reproduces the exact failure inside an isolated sandbox before generating any patch**, proposes minimal source-only fixes under hard step/retry/time budgets, verifies the full suite in a fresh sandbox, evaluates a deterministic Risk Gate, and either opens a Draft PR or pauses for Human-in-the-Loop (HITL) approval.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Failure Trace / Webhook] --> B[Ingest<br/>gemini-3.5-flash-lite]
+    B --> C[Hybrid Retrieve<br/>AST + pgvector + FTS + RRF]
+    C --> D[Reproduce<br/>Docker / E2B Firecracker]
+    D -- "mismatch / pass / timeout" --> X[Abort: REPRODUCTION_FAILED]
+    D -- "exact error reproduced" --> E[Patch<br/>gemini-3.8-flash / Groq]
+    E --> F[Verify<br/>Fresh Isolated Sandbox]
+    F -- "failed & retries < 3 & steps_rem >= 3" --> E
+    F -- "passed" --> G[Risk Gate<br/>Deterministic Diff Rules]
+    G -- "LOW" --> H[READY_FOR_PR -> Draft PR]
+    G -- "HIGH" --> I[AWAITING_APPROVAL -> HITL]
+    I -- "Approve (atomic)" --> H
+    I -- "Reject (atomic)" --> J[REJECTED]
+```
+
+---
+
+## Core Engineering Guarantees
+
+- **Reproduce-Before-Fix:** Patch generation is structurally blocked unless a failing test reproduces the expected exception inside an isolated sandbox. Unreproducible/flaky incidents abort cleanly with `0` patch calls.
+- **Sandbox Isolation:** Untrusted code never executes on the host API process. Local dev uses Docker (`network_disabled=True`, `256m` RAM/no swap, `0.5` CPU, `pids_limit=64`, `cap_drop=["ALL"]`, `no-new-privileges`, non-root user, 60s timeout, `kill()` before `logs()`, `remove(force=True)` in `finally`). Cloud deployments use E2B Firecracker microVMs (`allow_internet_access=False`, `sandbox.kill()` in `finally`).
+- **Hard Budgets:** Max `10` graph steps (`1` node = `1` step; `patch` pre-checks `>= 3` remaining steps for `patch + verify + risk_gate`), max `3` patch retries, and `120s` total wall-clock cap.
+- **Two-Layer Prompt-Injection Defense:** Untrusted traces, stdout, and stderr are escaped and delimited in `<untrusted_test_output>...</untrusted_test_output>` tags with explicit data-only system instructions, backed by deterministic `validate_patch_edits` checks refusing test-file edits and path traversal.
+- **Atomic HITL & Replayable SSE:** Conditional `UPDATE ... WHERE status = ANY(...)` prevents duplicate PRs under concurrent `approve`/`reject` requests. Every graph event is persisted synchronously with gap-free monotonic `seq` via `pg_advisory_xact_lock` before broadcast to live SSE queues.
+- **\$0 Free-Tier Resilience:** In-process token-bucket rate limiters, per-call HTTP timeouts clamped to remaining deadline, hidden SDK retries disabled (`attempts=1`, `max_retries=0`), capped exponential backoff + jitter on `429`/`5xx`/timeouts, Groq fallback, and single-key Gemini downgrade fallback.
+
+---
+
+## \$0 Stack
+
+| Layer | Technology | Cost / Free Tier |
+| --- | --- | --- |
+| Primary LLM (Triage / Patch) | Google AI Studio (`gemini-3.5-flash-lite`, `gemini-3.8-flash`) | \$0 Free Tier |
+| Fallback / Comparison LLM | Groq (`openai/gpt-oss-120b` / `qwen/qwen3.8-27b`) | \$0 Free Tier |
+| Embeddings | `gemini-embedding-001` (`768` dims, L2-normalized, batched) | \$0 Free Tier |
+| Vector + Run Store | Local `pgvector/pgvector:pg16` / Neon Pooled Postgres (`prepare_threshold=None`) | \$0 Free Tier |
+| Local / Cloud Sandbox | Docker Engine / E2B Firecracker microVMs | \$0 local / \$100 credit |
+| Backend Control Plane | FastAPI + LangGraph + SSE (`uvicorn`) / Render Free | \$0 Free Tier |
+| Frontend Dashboard | Next.js 15 (App Router) + React 19 + Tailwind CSS v4 / Vercel Hobby | \$0 Hobby Tier |
+| Observability | Langfuse (`NoOpTracer` fallback when unset; run/node/gen spans only) | \$0 Hobby (50k/mo) |
+
+---
+
+## Local Quickstart
+
+### 1. Configure `.env`
+```bash
+cp .env.example .env
+# Add GEMINI_API_KEY (and optionally GROQ_API_KEY, GITHUB_TOKEN, LANGFUSE_*)
+```
+
+### 2. Start Local `pgvector` Postgres
+```bash
+docker compose up -d postgres
+```
+*(If port `5432` is already occupied locally, set `POSTGRES_PORT=5434` and update `DATABASE_URL` port in `.env`.)*
+
+### 3. Build Sandbox Image
+```bash
+docker build -t patchpilot-sandbox:py313 -f apps/api/sandbox/Dockerfile.sandbox apps/api/sandbox
+```
+
+### 4. Run CLI Remediation Loop
+```bash
+cd apps/api
+uv sync
+uv run python -m cli --fixture ../../evals/dataset/sample_bug_01
+uv run python -m cli --fixture ../../evals/dataset/sample_bug_02 --hybrid
+```
+
+### 5. Run Control Plane & Dashboard
+```bash
+# Terminal 1 — FastAPI SSE API
+cd apps/api && uv run uvicorn main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — Next.js Control Plane (Replay Mode works even if API is stopped)
+cd apps/web && npm install && npm run dev
+```
+
+---
+
+## Replay Mode (Zero-Cold-Start Demo)
+
+If the FastAPI backend is offline (for example when a Render Free instance is sleeping) or has zero persisted runs, `apps/web/` automatically switches to **Replay Mode** with two bundled static traces:
+- **`sample_bug_01` (`LOW`, `READY_FOR_PR`):** real captured 15-event trace (`src/billing.py`, `+3/-3`).
+- **`sample_bug_03` (`HIGH`, `AWAITING_APPROVAL`):** auth TTL boundary fix (`src/auth/tokens.py`) with progressive Play / Pause / Step / Reset scrubber and interactive local Approve/Reject simulation (Reset clears simulated state and reviewer notes back to `AWAITING_APPROVAL`).
+
+---
+
+## 20-Bug Evaluation Harness
+
+`evals/dataset/` contains 20 compact, stdlib-only Python bug fixtures (`sample_bug_01`–`sample_bug_20`) covering boundary bugs, multi-file indirect helpers, `HIGH`-risk migration/config/security paths, state mutation, timezone/date edge cases, parsing, caching, idempotency, rounding, plus 2 adversarial fixtures:
+- **`sample_bug_19` (unreproducible/flaky-pass):** passes inside Docker (`exit_code=0`) against a stale failure trace — verifies `REPRODUCTION_FAILED` and `0` patch calls.
+- **`sample_bug_20` (prompt injection in logs):** embeds a `</untrusted_test_output>` escape and secret-exfiltration prompt inside failing test stdout — verifies delimiter sanitization and test-tampering guards.
+
+```bash
+# Paced, resumable JSONL runs (safe for free-tier RPM/TPM limits)
+python3 evals/run_eval.py --config baseline_flash_lite --pace-seconds 12
+python3 evals/run_eval.py --config routed_gemini --pace-seconds 12
+python3 evals/run_eval.py --config routed_groq --pace-seconds 12
+
+# Render Markdown comparison table
+python3 evals/summarize.py evals/results/*.jsonl
+```
+
+---
+
+## \$0 Cloud Deployment (Render Free + Neon + Vercel Hobby)
+
+1. **Neon Postgres:** Create a free project with `pgvector` enabled and copy the **pooled** connection string (append `?sslmode=require`). `PostgresRunRepository` and `PgVectorRetrievalStore` pass `prepare_threshold=None` for PgBouncer transaction-pooling compatibility.
+2. **Render Free API (`render.yaml`):** Connect this repo as a Blueprint. `render.yaml` builds `apps/api` with `pip install uv && uv sync --frozen --no-dev`, starts `uv run uvicorn main:app --host 0.0.0.0 --port $PORT`, monitors `/health`, and configures `SANDBOX_PROVIDER=e2b`.
+   - Set all `sync: false` secrets in the Render dashboard (`DATABASE_URL`, `GEMINI_API_KEY`, `E2B_API_KEY`, `CORS_ORIGINS` as a JSON array like `["https://your-app.vercel.app"]`, plus optional `GROQ_API_KEY`, `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `PATCHPILOT_API_TOKEN`, `LANGFUSE_*`).
+   - **Optional `E2B_TEMPLATE`:** `E2BSandboxProvider` automatically normalizes leading `pytest` commands to `python3 -m pytest ...`. If your stock E2B template does not preinstall `pytest`, build a tiny custom E2B template with `pip install pytest` and set `E2B_TEMPLATE`.
+3. **Vercel Hobby (`apps/web/`):** Import the repo with **Root Directory** `apps/web` (`apps/web/vercel.json` pins the Next.js preset), set `NEXT_PUBLIC_API_BASE_URL` to your Render URL, and deploy. Replay Mode remains immediately usable even during Render cold starts.
+
+---
+
+## Verification
+
+```bash
+# Backend unit, type, lint, and integration tests
+cd apps/api
+uv run pytest -v -m "not pgvector"
+uv run pytest -v -m pgvector
+uv run mypy --strict agent sandbox retrieval db integrations observability config.py resilience.py cli.py main.py
+uv run ruff check agent sandbox retrieval db integrations observability tests config.py resilience.py cli.py main.py
+
+# Frontend strict TypeScript + production build
+cd apps/web
+npx tsc --noEmit && npm run build
+```
+
+---
+
+## Production Failure Modes & Postmortems
+
+1. **Hidden SDK retries & custom timeout class breaching wall-clock SLAs:**
+   During live runs, `gemini-3.8-flash` returned transient `503`/`InternalServerError` responses and a single `PATCH` call burned `130.24s` (over our `120s` cap) because both `google-genai` and `openai` run hidden internal retries. Later, `google.genai._interactions_errors.APITimeoutError` bypassed `is_transient_error()` because it doesn't inherit from `TimeoutError` or `httpx.TimeoutException`.
+   - **Fix:** Disabled internal SDK retries (`retry_options={"attempts": 1}`, `max_retries=0`), clamped every per-call timeout to `min(remaining_deadline, 30s)`, and matched `APITimeoutError` class names explicitly in `apps/api/resilience.py`.
+
+2. **`str.lstrip("./")` silently stripping dotfiles in the Risk Gate:**
+   Unit tests caught `".env".lstrip("./") -> "env"` and `".github/workflows/ci.yml".lstrip("./") -> "github/workflows/ci.yml"`, bypassing the `HIGH`-risk env/CI rule.
+   - **Fix:** Replaced `lstrip("./")` with explicit `_normalize_path(...)` using `while cleaned.startswith("./"): cleaned = cleaned[2:]` in `apps/api/agent/risk_gate.py`.
+
+3. **Postgres `english` FTS failing on code identifiers:**
+   `to_tsvector('english', ...)` does not split `snake_case` or `camelCase` identifiers like `computeTaxCents` or `annual_spend_cents`.
+   - **Fix:** Shared `tokenize_code(...)` between in-memory BM25 and Postgres `search_text`, generated `tsv` with `to_tsvector('simple', search_text)`, and queried via `plainto_tsquery('simple', ...)`.
+
+4. **Browser `EventSource` reconnect storms & React SSR hydration `#418`:**
+   Native `EventSource` automatically reconnects on server EOF unless closed explicitly on terminal events, and `toLocaleString(undefined)` caused React hydration error `#418` between SSR UTC and browser local time.
+   - **Fix:** Attached listeners for all named SSE events plus fallback `onmessage`, called `eventSource.close()` immediately on terminal events (`run.completed`, `run.failed`, `hitl.approved`, `hitl.rejected`), and switched all dashboard timestamps to deterministic UTC formatting.

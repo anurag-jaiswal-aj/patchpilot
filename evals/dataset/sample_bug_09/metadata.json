@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_09",
+  "description": "Cart helper mutates caller's list in place instead of returning a new list.",
+  "category": "state_mutation",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_cart.py::test_sorted_cart_does_not_mutate_input",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}

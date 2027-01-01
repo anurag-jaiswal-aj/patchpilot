@@ -1,0 +1,14 @@
+{
+  "fixture_id": "sample_bug_13",
+  "description": "Header lookup is case-sensitive instead of normalizing keys to lowercase.",
+  "category": "parsing",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_headers.py::test_lookup_is_case_insensitive",
+  "expected_risk": "LOW",
+  "expected_outcome": "READY_FOR_PR",
+  "fixture_kind": "bug",
+  "test_command": [
+    "pytest",
+    "-q"
+  ]
+}
