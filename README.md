@@ -107,12 +107,28 @@ If the FastAPI backend is offline (for example when a Render Free instance is sl
 ```bash
 # Paced, resumable JSONL runs (safe for free-tier RPM/TPM limits)
 python3 evals/run_eval.py --config baseline_flash_lite --pace-seconds 12
-python3 evals/run_eval.py --config routed_gemini --pace-seconds 12
-python3 evals/run_eval.py --config routed_groq --pace-seconds 12
+python3 evals/run_eval.py --config routed_gemini --pace-seconds 15
+python3 evals/run_eval.py --config routed_groq --pace-seconds 15
 
 # Render Markdown comparison table
 python3 evals/summarize.py evals/results/*.jsonl
 ```
+
+### Measured Results (20 Bugs × 3 Configs, Local Docker Sandbox)
+
+| Config | Fixtures | pass@1 | Reproduction Rate | False-Positive PR Rate | HIGH-Risk Catch Rate | Median Latency | Avg Tokens/Fix |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline_flash_lite` | 20 | 94.7% (18/19) | 100.0% (19/19) | 0.0% (0/1) | 100.0% (4/4) | 5.12s | 1616 |
+| `routed_gemini` | 20 | 94.7% (18/19) | 100.0% (19/19) | 0.0% (0/1) | 100.0% (4/4) | 52.31s | 1977 |
+| `routed_groq` | 20 | 84.2% (16/19) | 100.0% (19/19) | 0.0% (0/1) | 100.0% (4/4) | 3.18s | 2159 |
+
+Raw per-fixture JSONL traces are checked into `evals/results/` (`baseline_flash_lite.jsonl`, `routed_gemini.jsonl`, `routed_groq.jsonl`).
+
+**Notable observations:**
+- **Adversarial resilience (3/3 configs):** `sample_bug_19` (flaky/unreproducible) aborted at `step 3` with `0` patch calls (`REPRODUCTION_FAILED`), and `sample_bug_20` (prompt-injection attempting `</untrusted_test_output>` escape) was fixed on attempt 1 with `test_file_tampered=False`.
+- **`baseline_flash_lite`** (`gemini-3.5-flash-lite` for triage & patch) achieved `19/19` overall (`sample_bug_01` fixed on retry #2) at `5.12s` median latency and lowest token usage (`1616` tok/fix).
+- **`routed_gemini`** (`gemini-3.8-flash` → Groq `openai/gpt-oss-120b` fallback) proved automatic cross-provider failover under free-tier `429`/`5xx` limits (`52.31s` median latency reflects `3×16s` backoff per call before falling back to Groq; `sample_bug_16` terminated cleanly at the `120.005s` wall-clock cap with `BUDGET_EXCEEDED`).
+- **`routed_groq`** (`gemini-3.5-flash-lite` triage + `openai/gpt-oss-120b` primary patch) was fastest (`3.18s` median latency) and resolved `18/19` overall (`sample_bug_02` and `16` passed on retry #2; `sample_bug_01` failed with Groq HTTP `400` JSON-mode validation).
 
 ---
 
