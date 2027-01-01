@@ -1,0 +1,13 @@
+..F                                                                      [100%]
+=================================== FAILURES ===================================
+___________________ test_token_expires_at_exact_ttl_boundary ___________________
+
+    def test_token_expires_at_exact_ttl_boundary() -> None:
+>       assert is_token_expired(issued_at=1000, ttl_seconds=60, now=1060) is True
+E       assert False is True
+E        +  where False = is_token_expired(issued_at=1000, ttl_seconds=60, now=1060)
+
+tests/test_tokens.py:15: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_tokens.py::test_token_expires_at_exact_ttl_boundary - asser...
+1 failed, 2 passed in 0.01s

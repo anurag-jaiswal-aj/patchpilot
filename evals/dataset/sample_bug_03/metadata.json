@@ -1,0 +1,7 @@
+{
+  "fixture_id": "sample_bug_03",
+  "description": "Auth token TTL boundary check uses strict > instead of >= (triggers HIGH risk gate).",
+  "expected_exception": "AssertionError",
+  "failing_test": "tests/test_tokens.py::test_token_expires_at_exact_ttl_boundary",
+  "test_command": ["pytest", "-q"]
+}

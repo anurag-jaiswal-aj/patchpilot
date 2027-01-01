@@ -1,0 +1,160 @@
+"use client";
+
+import { Plus, RefreshCw, Terminal } from "lucide-react";
+import type { Mode, RunSummary } from "@/lib/types";
+import { RiskBadge, StatusBadge } from "./status-badge";
+
+interface SidebarProps {
+  mode: Mode;
+  apiOnline: boolean;
+  runs: RunSummary[];
+  selectedRunId: string | null;
+  onModeChange: (mode: Mode) => void;
+  onSelectRun: (runId: string) => void;
+  onNewRun: () => void;
+  onRefresh: () => void;
+}
+
+function formatShortTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  return `${date.toLocaleString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  })} UTC`;
+}
+
+export function Sidebar({
+  mode,
+  apiOnline,
+  runs,
+  selectedRunId,
+  onModeChange,
+  onSelectRun,
+  onNewRun,
+  onRefresh,
+}: SidebarProps) {
+  return (
+    <aside className="flex h-screen w-80 shrink-0 flex-col border-r border-neutral-800 bg-[#0a0a0a]">
+      <div className="border-b border-neutral-800 px-4 py-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-4 w-4 text-neutral-100" strokeWidth={1.75} />
+            <span className="font-mono text-sm font-semibold tracking-widest text-neutral-100 uppercase">
+              PatchPilot
+            </span>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
+              apiOnline
+                ? "border-emerald-500/40 text-emerald-300"
+                : "border-neutral-700 text-neutral-400"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 ${apiOnline ? "bg-emerald-400" : "bg-neutral-500"}`}
+            />
+            {apiOnline ? "API OK" : "OFFLINE"}
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 border border-neutral-800">
+          <button
+            type="button"
+            onClick={() => onModeChange("live")}
+            className={`px-3 py-1.5 font-mono text-[11px] font-medium tracking-wider uppercase transition-colors ${
+              mode === "live"
+                ? "bg-neutral-100 text-black"
+                : "bg-black text-neutral-400 hover:text-neutral-200"
+            }`}
+          >
+            Live
+          </button>
+          <button
+            type="button"
+            onClick={() => onModeChange("replay")}
+            className={`border-l border-neutral-800 px-3 py-1.5 font-mono text-[11px] font-medium tracking-wider uppercase transition-colors ${
+              mode === "replay"
+                ? "bg-neutral-100 text-black"
+                : "bg-black text-neutral-400 hover:text-neutral-200"
+            }`}
+          >
+            Replay
+          </button>
+        </div>
+
+        <div className="mt-3 flex gap-2">
+          <button
+            type="button"
+            onClick={onNewRun}
+            disabled={!apiOnline}
+            className="flex flex-1 items-center justify-center gap-1.5 border border-neutral-200 bg-neutral-100 px-3 py-1.5 font-mono text-xs font-medium tracking-wider text-black uppercase transition-colors hover:bg-white disabled:cursor-not-allowed disabled:border-neutral-800 disabled:bg-neutral-900 disabled:text-neutral-600"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New Run
+          </button>
+          <button
+            type="button"
+            onClick={onRefresh}
+            aria-label="Refresh runs"
+            className="flex items-center justify-center border border-neutral-800 bg-black px-2.5 py-1.5 text-neutral-400 transition-colors hover:border-neutral-600 hover:text-neutral-100"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between border-b border-neutral-800 px-4 py-2">
+        <span className="font-mono text-[10px] tracking-widest text-neutral-500 uppercase">
+          {mode === "live" ? "Persisted Runs" : "Demo Traces"} ({runs.length})
+        </span>
+      </div>
+
+      <div className="flex-1 overflow-y-auto">
+        {runs.length === 0 ? (
+          <div className="px-4 py-8 font-mono text-xs text-neutral-500">
+            No runs available yet. Trigger a run or switch to Replay Mode.
+          </div>
+        ) : (
+          runs.map((run) => {
+            const active = run.id === selectedRunId;
+            return (
+              <button
+                key={run.id}
+                type="button"
+                onClick={() => onSelectRun(run.id)}
+                className={`block w-full border-b border-neutral-800/80 px-4 py-3 text-left transition-colors ${
+                  active
+                    ? "border-l-2 border-l-neutral-100 bg-[#111111]"
+                    : "border-l-2 border-l-transparent hover:bg-neutral-950"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-xs font-medium text-neutral-100">
+                    {run.fixture_id}
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-neutral-500">
+                    {run.id.slice(0, 8)}
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <StatusBadge status={run.status} />
+                  {run.risk_level ? <RiskBadge level={run.risk_level} /> : null}
+                </div>
+                <div className="mt-2 font-mono text-[10px] text-neutral-500">
+                  {formatShortTime(run.created_at)}
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}

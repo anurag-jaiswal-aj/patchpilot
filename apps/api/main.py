@@ -71,6 +71,51 @@ class ApproveResponse(BaseModel):
     pr: PRResult
 
 
+class FixtureInfo(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    fixture_id: str
+    description: str = ""
+    expected_exception: str | None = None
+    failing_test: str | None = None
+
+
+def _list_fixtures(datasets_root: Path) -> list[FixtureInfo]:
+    root = datasets_root.resolve()
+    if not root.is_dir():
+        return []
+    fixtures: list[FixtureInfo] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith("."):
+            continue
+        resolved = entry.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_dir():
+            continue
+        if not (resolved / "failure.txt").is_file():
+            continue
+        metadata: dict[str, object] = {}
+        metadata_path = resolved / "metadata.json"
+        if metadata_path.is_file():
+            try:
+                loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    metadata = loaded
+            except (OSError, json.JSONDecodeError):
+                metadata = {}
+        expected_exc = metadata.get("expected_exception")
+        failing_test = metadata.get("failing_test")
+        fixtures.append(
+            FixtureInfo(
+                fixture_id=str(metadata.get("fixture_id") or entry.name),
+                description=str(metadata.get("description") or ""),
+                expected_exception=str(expected_exc) if expected_exc else None,
+                failing_test=str(failing_test) if failing_test else None,
+            )
+        )
+    fixtures.sort(key=lambda item: item.fixture_id)
+    return fixtures
+
+
 class RunEventHub:
     def __init__(self) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[RunEventRecord]]] = {}
@@ -356,6 +401,10 @@ def create_app(
             "storage": storage_backend,
             "sandbox_available": active_sandbox.is_available(),
         }
+
+    @app.get("/api/fixtures", response_model=list[FixtureInfo])
+    async def list_fixtures() -> list[FixtureInfo]:
+        return _list_fixtures(datasets_root)
 
     @app.post(
         "/api/runs",

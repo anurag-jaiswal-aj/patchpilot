@@ -374,3 +374,28 @@ async def test_github_webhook_hmac_verification() -> None:
         stored = repo.get_run(run_id)
         assert stored is not None
         assert stored.repo_url == "https://github.com/acme/api"
+
+
+@pytest.mark.anyio
+async def test_list_fixtures_endpoint(tmp_path: Path) -> None:
+    _make_fixture(tmp_path, "zeta_bug", "src/z.py")
+    _make_fixture(tmp_path, "alpha_bug", "src/a.py")
+    (tmp_path / "alpha_bug" / "metadata.json").write_text("{broken-json", encoding="utf-8")
+    empty_dir = tmp_path / "incomplete_dir"
+    empty_dir.mkdir()
+
+    app = create_app(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        repository=InMemoryRunRepository(),
+        datasets_root=tmp_path,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get("/api/fixtures")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [item["fixture_id"] for item in data] == ["alpha_bug", "zeta_bug"]
+        assert data[0]["expected_exception"] is None
+        assert data[1]["expected_exception"] == "AssertionError"
+        assert data[1]["failing_test"] == "tests/test_mod.py::test_ok"

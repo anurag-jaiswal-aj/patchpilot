@@ -60,4 +60,6 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = None
     github_webhook_secret: SecretStr | None = None
     github_base_branch: str = "main"
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
+    )
