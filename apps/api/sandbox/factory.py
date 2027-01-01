@@ -14,6 +14,7 @@ def build_sandbox_provider(
     settings: Settings,
     *,
     allow_host_exec: bool = False,
+    require_network_isolation: bool = False,
     python_bin: str | None = None,
     base_env: Mapping[str, str] | None = None,
 ) -> SandboxProvider:
@@ -49,6 +50,7 @@ def build_sandbox_provider(
         return CIRunnerSandboxProvider(
             config,
             allow_host_exec=allow_host_exec,
+            require_network_isolation=require_network_isolation,
             python_bin=python_bin,
             base_env=base_env,
         )

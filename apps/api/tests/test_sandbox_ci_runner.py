@@ -144,3 +144,174 @@ def test_ci_runner_validates_node_commands_and_rejects_injection() -> None:
     ):
         with pytest.raises(ValueError):
             _normalize_ci_command(bad, python_bin=None)
+
+
+def test_ci_runner_probe_a_unprivileged_netns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    from typing import Any
+
+    probe_calls: list[list[str]] = []
+    popen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        probe_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    class _FakeProc:
+        pid = 9999
+        returncode = 0
+
+        def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+            del timeout
+            return b"1 passed\n", b""
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        popen_calls.append((cmd, dict(kwargs["env"])))
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    provider = CIRunnerSandboxProvider(
+        base_env={"GITHUB_ACTIONS": "true", "PATH": "/usr/bin", "GEMINI_API_KEY": "secret"},
+        platform="linux",
+        probe_runner=_fake_probe,
+    )
+    res = provider.run({"app.py": "x = 1\n"}, ["pytest", "-q"])
+    assert res.network_disabled is True
+    assert res.isolation_mode == "linux_netns"
+    assert len(probe_calls) == 1
+    assert probe_calls[0][:4] == ["unshare", "--user", "--map-root-user", "--net"]
+    assert popen_calls[0][0][:5] == ["unshare", "--user", "--map-root-user", "--net", "--"]
+    assert "GEMINI_API_KEY" not in popen_calls[0][1]
+
+    # Cached probe is not re-run on subsequent invocations.
+    res2 = provider.run({"app.py": "x = 1\n"}, ["pytest", "-q"])
+    assert res2.isolation_mode == "linux_netns"
+    assert len(probe_calls) == 1
+
+
+def test_ci_runner_probe_b_sudo_setpriv_drops_uid_and_scrubs_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import subprocess
+    from typing import Any
+
+    probe_calls: list[list[str]] = []
+    popen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        probe_calls.append(cmd)
+        # Fail Probe A (AppArmor restricting userns), succeed Probe B.
+        rc = 1 if cmd[0] == "unshare" else 0
+        return subprocess.CompletedProcess(cmd, rc)
+
+    class _FakeProc:
+        pid = 9998
+        returncode = 0
+
+        def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+            del timeout
+            return b"ok\n", b""
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        popen_calls.append((cmd, dict(kwargs["env"])))
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    provider = CIRunnerSandboxProvider(
+        base_env={
+            "GITHUB_ACTIONS": "true",
+            "PATH": "/usr/bin",
+            "HOME": "/home/runner",
+            "GITHUB_TOKEN": "gh-secret",
+            "GEMINI_API_KEY": "gem-secret",
+        },
+        platform="linux",
+        probe_runner=_fake_probe,
+    )
+    res = provider.run({"app.py": "x = 1\n"}, [sys.executable, "-c", "print(1)"])
+    assert res.network_disabled is True
+    assert res.isolation_mode == "linux_netns"
+    assert len(probe_calls) == 2
+    wrapped = popen_calls[0][0]
+    assert wrapped[:6] == ["sudo", "-n", "unshare", "--net", "--", "setpriv"]
+    assert f"--reuid={os.getuid()}" in wrapped
+    assert f"--regid={os.getgid()}" in wrapped
+    assert "--clear-groups" in wrapped
+    assert "env" in wrapped and "-i" in wrapped
+    assert not any("gh-secret" in tok or "gem-secret" in tok for tok in wrapped)
+    assert "GITHUB_TOKEN" not in popen_calls[0][1]
+    assert "GEMINI_API_KEY" not in popen_calls[0][1]
+
+
+def test_ci_runner_fallback_and_fail_closed_and_proof_hash_compat() -> None:
+    import subprocess
+    from typing import Any
+
+    from agent.policy import LoadedPolicy, RepoPolicy
+    from agent.schemas import (
+        AuditVerdict,
+        ProofBundle,
+        ReproductionResult,
+        RiskAssessment,
+        RiskLevel,
+        VerificationResult,
+    )
+    from integrations.proof_bundle import build_proof_bundle, verify_proof_bundle
+
+    def _fail_probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 1)
+
+    open_provider = CIRunnerSandboxProvider(
+        allow_host_exec=True,
+        require_network_isolation=False,
+        platform="linux",
+        probe_runner=_fail_probe,
+    )
+    res = open_provider.run({"ok.py": "x = 1\n"}, [sys.executable, "-c", "print('open')"])
+    assert res.exit_code == 0
+    assert res.network_disabled is False
+    assert res.isolation_mode == "host_process"
+
+    strict_provider = CIRunnerSandboxProvider(
+        allow_host_exec=True,
+        require_network_isolation=True,
+        platform="linux",
+        probe_runner=_fail_probe,
+    )
+    with pytest.raises(PermissionError, match="linux_netns"):
+        strict_provider.run({"ok.py": "x = 1\n"}, [sys.executable, "-c", "print('nope')"])
+
+    # Backward compatibility: isolation_mode=None is stripped from canonical hash.
+    repro = ReproductionResult(
+        reproduced=True,
+        exit_code=1,
+        matched_exception=True,
+        matched_test_id=True,
+        stdout="FAIL",
+        stderr="",
+        timed_out=False,
+        reason="ok",
+    )
+    bundle = build_proof_bundle(
+        repro_command=["pytest", "-q"],
+        verify_command=["pytest", "-q"],
+        reproduction=repro,
+        verification=VerificationResult(
+            passed=True, exit_code=0, stdout="1 passed", stderr="", timed_out=False
+        ),
+        unified_diff="",
+        loaded_policy=LoadedPolicy(policy=RepoPolicy(), source="defaults", policy_sha256="a" * 64),
+        risk_assessment=RiskAssessment(level=RiskLevel.LOW),
+        audit_verdict=AuditVerdict(
+            approved=True, severity="LOW", auditor_provider="mock", auditor_model="m"
+        ),
+        steps_used=7,
+        max_steps=11,
+        patch_attempts=1,
+        elapsed_seconds=1.2,
+        usage=[],
+    )
+    dumped = bundle.model_dump(mode="json")
+    dumped["reproduction"].pop("isolation_mode", None)
+    assert verify_proof_bundle(ProofBundle.model_validate(dumped)) is True

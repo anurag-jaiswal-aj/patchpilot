@@ -6,13 +6,13 @@ import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.languages import LanguageAdapter, is_any_test_path
 from agent.policy import RepoPolicy, is_policy_file, matches_any_glob
-from agent.schemas import FileEdit
+from agent.schemas import FileEdit, normalize_edit_aliases
 from sandbox.base import SandboxPathError
 from sandbox.docker_impl import validate_relative_path
 
@@ -36,6 +36,11 @@ _MAX_PATH_SUGGESTIONS = 8
 
 class AnchoredFileEdit(BaseModel):
     model_config = ConfigDict(frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, value: Any) -> Any:
+        return normalize_edit_aliases(value)
 
     path: str = Field(description="Relative POSIX path of an existing non-test source file.")
     start_line: int | None = Field(
@@ -663,7 +668,12 @@ def apply_anchored_edits_with_stats(
                 if not edit.search or edit.replace is None:
                     raise PatchApplyError(
                         f"Incomplete search/replace edit for {normalized}; provide non-empty "
-                        "'search' (3-8 distinctive lines) and 'replace'.",
+                        "'search' (3-8 distinctive lines) and 'replace'.\n"
+                        "Example valid edit JSON:\n"
+                        "{\n"
+                        f'  "path": "{normalized}", "start_line": 120, "end_line": 126,\n'
+                        '  "search": "exact 3-8 lines", "replace": "updated lines"\n'
+                        "}",
                         retryable=True,
                     )
             elif has_full:
@@ -674,7 +684,12 @@ def apply_anchored_edits_with_stats(
                 seen_full_file_paths.add(normalized)
             else:
                 raise PatchApplyError(
-                    f"Edit for {normalized} must provide search/replace or updated_content.",
+                    f"Edit for {normalized} must provide search/replace or updated_content.\n"
+                    "Example valid edit JSON:\n"
+                    "{\n"
+                    f'  "path": "{normalized}", "start_line": 120, "end_line": 126,\n'
+                    '  "search": "exact 3-8 lines", "replace": "updated lines"\n'
+                    "}",
                     retryable=True,
                 )
 

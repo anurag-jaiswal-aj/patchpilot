@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ChunkKind = Literal["function", "class", "module", "window"]
 RetrievalMode = Literal["hybrid_pgvector", "bm25_fallback"]
+RetrievalBackend = Literal["local_ast_bm25", "pgvector_hybrid"]
 
 ALLOWED_EMBEDDING_DIMS = frozenset({768, 1536, 3072})
 
@@ -47,6 +48,8 @@ class RetrievalDiagnostics(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     mode: RetrievalMode
+    backend: RetrievalBackend = "local_ast_bm25"
+    duration_ms: float = 0.0
     indexed_chunks: int = 0
     skipped_unchanged: int = 0
     pruned_chunks: int = 0

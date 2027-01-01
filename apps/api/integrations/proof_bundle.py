@@ -40,7 +40,13 @@ _REFERENCE_RATES_PER_1M_USD: dict[str, tuple[float, float]] = {
 }
 
 
-_OPTIONAL_REPRO_KEYS = ("deps_installed", "deps_skipped", "deps_binary_only", "language")
+_OPTIONAL_REPRO_KEYS = (
+    "deps_installed",
+    "deps_skipped",
+    "deps_binary_only",
+    "language",
+    "isolation_mode",
+)
 _EXCLUDED_HASH_KEYS = frozenset({"bundle_sha256", "signature"})
 
 
@@ -205,17 +211,23 @@ def build_proof_bundle(
     rounded_elapsed = round(max(0.0, elapsed_seconds), 3)
     rounded_cost = round(estimate_cost_usd(usage), 6)
 
+    effective_net_disabled = (
+        reproduction.network_disabled
+        if reproduction.network_disabled is not None
+        else network_disabled
+    )
     proof_repro = ProofReproduction(
         command=list(repro_command),
         exit_code=reproduction.exit_code,
         matched_exception=reproduction.matched_exception,
         sandbox_provider=sandbox_provider,
-        network_disabled=network_disabled,
+        network_disabled=effective_net_disabled,
         flaky_checks_passed=reproduction.flaky_checks_passed,
         deps_installed=reproduction.deps_installed,
         deps_skipped=reproduction.deps_skipped,
         deps_binary_only=reproduction.deps_binary_only,
         language=reproduction.language,
+        isolation_mode=reproduction.isolation_mode,
     )
     proof_verify = ProofVerification(
         command=list(verify_command),
@@ -297,6 +309,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         else "- No findings reported."
     )
     net_label = "network=off" if repro.network_disabled else "network=on"
+    iso_label = f", {repro.isolation_mode}" if repro.isolation_mode else ""
     lang_label = f", lang={repro.language}" if repro.language else ""
     deps_lines: list[str] = []
     if repro.deps_installed:
@@ -335,7 +348,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         (
             f"| Reproduction | `exit {repro.exit_code}` "
             f"(matched={repro.matched_exception}) | "
-            f"`{repro.sandbox_provider}` ({net_label}{lang_label}), "
+            f"`{repro.sandbox_provider}` ({net_label}{iso_label}{lang_label}), "
             f"flaky_checks={repro.flaky_checks_passed} |"
         ),
         (

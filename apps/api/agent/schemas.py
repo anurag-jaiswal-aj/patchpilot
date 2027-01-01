@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.policy import PolicySource
 from retrieval.schemas import RetrievalDiagnostics
@@ -57,6 +57,32 @@ TERMINAL_OR_PAUSED_STATUSES = frozenset(
 )
 
 
+_SEARCH_ALIASES = ("old_str", "old_code", "before")
+_REPLACE_ALIASES = ("new_str", "new_code", "after")
+
+
+def normalize_edit_aliases(data: Any) -> Any:
+    """Normalize unambiguous small-model edit key aliases into search/replace."""
+    if not isinstance(data, dict):
+        return data
+    updated = dict(data)
+    if updated.get("search") is None:
+        for alias in _SEARCH_ALIASES:
+            val = updated.get(alias)
+            if isinstance(val, str):
+                updated["search"] = val
+                updated.pop(alias, None)
+                break
+    if updated.get("replace") is None:
+        for alias in _REPLACE_ALIASES:
+            val = updated.get(alias)
+            if isinstance(val, str):
+                updated["replace"] = val
+                updated.pop(alias, None)
+                break
+    return updated
+
+
 class FailureReport(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -108,10 +134,17 @@ class ReproductionResult(BaseModel):
     deps_skipped: list[str] | None = None
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
+    network_disabled: bool | None = None
+    isolation_mode: Literal["linux_netns", "host_process"] | None = None
 
 
 class FileEdit(BaseModel):
     model_config = ConfigDict(frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, value: Any) -> Any:
+        return normalize_edit_aliases(value)
 
     path: str = Field(description="Relative POSIX path of an existing non-test source file.")
     start_line: int | None = Field(
@@ -252,6 +285,7 @@ class ProofReproduction(BaseModel):
     deps_skipped: list[str] | None = None
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
+    isolation_mode: Literal["linux_netns", "host_process"] | None = None
 
 
 class ProofVerification(BaseModel):

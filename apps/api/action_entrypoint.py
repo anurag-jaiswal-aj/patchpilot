@@ -52,6 +52,7 @@ class ActionInputs(BaseModel):
     base_branch: str = "main"
     flaky_check: bool = True
     open_pr: bool = True
+    require_network_isolation: bool = False
     sandbox: Literal["docker", "e2b", "ci_runner"] = "ci_runner"
     working_directory: str = "."
     python_bin: str = ""
@@ -121,6 +122,11 @@ def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
         base_branch=resolve_base_branch(source),
         flaky_check=_parse_bool(source.get("INPUT_FLAKY_CHECK"), default=True),
         open_pr=_parse_bool(source.get("INPUT_OPEN_PR"), default=True),
+        require_network_isolation=_parse_bool(
+            source.get("INPUT_REQUIRE_NETWORK_ISOLATION")
+            or source.get("PATCHPILOT_REQUIRE_NETWORK_ISOLATION"),
+            default=False,
+        ),
         sandbox=sandbox_literal,
         working_directory=(source.get("INPUT_WORKING_DIRECTORY") or ".").strip() or ".",
         python_bin=python_bin,
@@ -323,10 +329,17 @@ def run_action(
     if inputs.github_token is not None:
         settings_overrides["github_token"] = inputs.github_token
 
+    workspace = load_workspace(working_dir, repo_id=inputs.github_repository or working_dir.name)
+    loaded_policy = load_policy_from_workspace(workspace.files)
+    require_netns = (
+        inputs.require_network_isolation or loaded_policy.policy.require_network_isolation
+    )
+
     settings = Settings(_env_file=None, **settings_overrides)  # type: ignore[call-arg,arg-type]
     active_sandbox = sandbox or build_sandbox_provider(
         settings,
         allow_host_exec=False,
+        require_network_isolation=require_netns,
         python_bin=inputs.python_bin or None,
         base_env=source,
     )
@@ -334,8 +347,6 @@ def run_action(
         raise RuntimeError(
             f"Sandbox provider '{inputs.sandbox}' is unavailable in this environment."
         )
-
-    workspace = load_workspace(working_dir, repo_id=inputs.github_repository or working_dir.name)
 
     if inputs.failure_log:
         log_path = Path(inputs.failure_log)
@@ -505,8 +516,19 @@ def run_action(
         ),
     )
 
+    repro_net = (
+        result.proof_bundle.reproduction.network_disabled
+        if result.proof_bundle is not None
+        else (inputs.sandbox != "ci_runner")
+    )
+    repro_iso = (
+        result.proof_bundle.reproduction.isolation_mode
+        if result.proof_bundle is not None
+        else None
+    )
     print(
         f"PatchPilot finished: status={effective_status} risk={risk_level or 'N/A'} "
+        f"network_disabled={repro_net} isolation_mode={repro_iso or 'default'} "
         f"steps={result.steps}/{budget.max_steps} proof={proof_sha[:12] or 'none'}"
     )
     return 0 if effective_status in _ZERO_EXIT_STATUSES else 1

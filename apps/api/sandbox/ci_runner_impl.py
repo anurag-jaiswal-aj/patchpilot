@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any, Literal
 
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxPathError, SandboxProvider
 from sandbox.docker_impl import _truncate_output, validate_relative_path
@@ -96,6 +97,32 @@ def _normalize_ci_command(command: Sequence[str], *, python_bin: str | None) -> 
     return cmd
 
 
+_ProbeRunner = Callable[..., subprocess.CompletedProcess[bytes]]
+
+
+def _build_netns_probes(
+    uid: int, gid: int
+) -> list[tuple[Literal["unprivileged", "sudo_setpriv"], tuple[str, ...]]]:
+    return [
+        ("unprivileged", ("unshare", "--user", "--map-root-user", "--net", "--")),
+        (
+            "sudo_setpriv",
+            (
+                "sudo",
+                "-n",
+                "unshare",
+                "--net",
+                "--",
+                "setpriv",
+                f"--reuid={uid}",
+                f"--regid={gid}",
+                "--clear-groups",
+                "--",
+            ),
+        ),
+    ]
+
+
 class CIRunnerSandboxProvider(SandboxProvider):
     """Ephemeral GitHub Actions runner sandbox using a temp copy and scrubbed env."""
 
@@ -104,12 +131,16 @@ class CIRunnerSandboxProvider(SandboxProvider):
         config: SandboxConfig | None = None,
         *,
         allow_host_exec: bool = False,
+        require_network_isolation: bool = False,
         python_bin: str | None = None,
         base_env: Mapping[str, str] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        platform: str | None = None,
+        probe_runner: _ProbeRunner | None = None,
     ) -> None:
         self._config = config or SandboxConfig()
         self._allow_host_exec = allow_host_exec
+        self._require_network_isolation = require_network_isolation
         self._base_env = base_env
         resolved_python = python_bin
         if not resolved_python:
@@ -117,6 +148,59 @@ class CIRunnerSandboxProvider(SandboxProvider):
             resolved_python = env_source.get(TARGET_PYTHON_ENV) or None
         self._python_bin = resolved_python
         self._clock = clock
+        self._platform = sys.platform if platform is None else platform
+        self._probe_runner: _ProbeRunner = probe_runner or subprocess.run
+        self._netns_probed = False
+        self._netns_kind: Literal["unprivileged", "sudo_setpriv"] | None = None
+        self._netns_prefix: tuple[str, ...] | None = None
+
+    def _detect_netns_wrapper(
+        self,
+    ) -> tuple[Literal["unprivileged", "sudo_setpriv"] | None, tuple[str, ...] | None]:
+        if self._netns_probed:
+            return self._netns_kind, self._netns_prefix
+        self._netns_probed = True
+        if not self._platform.startswith("linux"):
+            return None, None
+
+        probe_env = build_scrubbed_env(workdir="/tmp", base_env=self._base_env)
+        uid = os.getuid()
+        gid = os.getgid()
+        for kind, prefix in _build_netns_probes(uid, gid):
+            probe_cmd = [*prefix, "true"]
+            try:
+                completed: Any = self._probe_runner(
+                    probe_cmd,
+                    env=probe_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError):
+                continue
+            if getattr(completed, "returncode", 1) == 0:
+                self._netns_kind = kind
+                self._netns_prefix = prefix
+                logger.info("CI runner enabled linux_netns isolation via %s probe", kind)
+                return kind, prefix
+        logger.warning("CI runner linux_netns probes unavailable; falling back to host_process")
+        return None, None
+
+    def _wrap_command_with_netns(
+        self,
+        cmd: list[str],
+        scrubbed_env: Mapping[str, str],
+        kind: Literal["unprivileged", "sudo_setpriv"] | None,
+        prefix: tuple[str, ...] | None,
+    ) -> list[str]:
+        if kind is None or prefix is None:
+            return cmd
+        if kind == "sudo_setpriv":
+            # Double-scrub inside setpriv after UID drop so sudo never leaks host secrets.
+            env_pairs = [f"{k}={v}" for k, v in sorted(scrubbed_env.items())]
+            return [*prefix, "env", "-i", *env_pairs, *cmd]
+        return [*prefix, *cmd]
 
     def _is_permitted(self) -> bool:
         if self._allow_host_exec:
@@ -142,6 +226,17 @@ class CIRunnerSandboxProvider(SandboxProvider):
             )
 
         cmd = _normalize_ci_command(command, python_bin=self._python_bin)
+        netns_kind, netns_prefix = self._detect_netns_wrapper()
+        network_disabled = netns_prefix is not None
+        isolation_mode: Literal["linux_netns", "host_process"] = (
+            "linux_netns" if network_disabled else "host_process"
+        )
+        if self._require_network_isolation and not network_disabled:
+            raise PermissionError(
+                "Kernel network isolation (linux_netns) is required by policy/config "
+                "but neither unprivileged unshare nor sudo setpriv netns probe succeeded."
+            )
+
         requested_timeout = (
             self._config.timeout_seconds if timeout_seconds is None else timeout_seconds
         )
@@ -168,9 +263,12 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 base_env=self._base_env,
                 extra_env=env,
             )
+            exec_cmd = self._wrap_command_with_netns(
+                cmd, scrubbed_env, netns_kind, netns_prefix
+            )
 
             proc = subprocess.Popen(
-                cmd,
+                exec_cmd,
                 cwd=str(root_path),
                 env=scrubbed_env,
                 stdout=subprocess.PIPE,
@@ -183,8 +281,21 @@ class CIRunnerSandboxProvider(SandboxProvider):
             except subprocess.TimeoutExpired:
                 timed_out = True
                 exit_code = 124
-                with contextlib.suppress(ProcessLookupError):
+                try:
                     os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    if netns_kind == "sudo_setpriv":
+                        with contextlib.suppress(OSError):
+                            self._probe_runner(
+                                ["sudo", "-n", "kill", "-9", f"-{proc.pid}"],
+                                env=scrubbed_env,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5,
+                                check=False,
+                            )
                 try:
                     stdout_raw, stderr_raw = proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -202,4 +313,6 @@ class CIRunnerSandboxProvider(SandboxProvider):
             stderr=_truncate_output(stderr_raw, self._config.max_output_bytes),
             timed_out=timed_out,
             duration_seconds=duration,
+            network_disabled=network_disabled,
+            isolation_mode=isolation_mode,
         )

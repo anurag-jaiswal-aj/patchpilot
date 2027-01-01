@@ -559,6 +559,8 @@ def build_graph(
                 "step": steps,
                 "ok": True,
                 "mode": diagnostics.mode,
+                "retrieval_backend": diagnostics.backend,
+                "retrieval_duration_ms": diagnostics.duration_ms,
                 "files": [item.path for item in retrieved],
                 "indexed_chunks": diagnostics.indexed_chunks,
                 "skipped_unchanged": diagnostics.skipped_unchanged,
@@ -804,6 +806,8 @@ def build_graph(
             deps_skipped=list(result.deps_skipped) if result.deps_skipped else None,
             deps_binary_only=result.deps_binary_only,
             language=result.language or lang,
+            network_disabled=result.network_disabled,
+            isolation_mode=result.isolation_mode,
         )
         _emit(
             "node.completed",
@@ -813,6 +817,16 @@ def build_graph(
                 "reproduced": True,
                 "exit_code": result.exit_code,
                 "flaky_checks_passed": flaky_checks_passed,
+                **(
+                    {"network_disabled": result.network_disabled}
+                    if result.network_disabled is not None
+                    else {}
+                ),
+                **(
+                    {"isolation_mode": result.isolation_mode}
+                    if result.isolation_mode is not None
+                    else {}
+                ),
                 **(
                     {"deps_installed": list(result.deps_installed)}
                     if result.deps_installed

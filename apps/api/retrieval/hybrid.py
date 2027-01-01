@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
-from typing import Protocol
+from typing import Literal, Protocol
 
 from agent.languages import SOURCE_EXTENSIONS, detect_language, is_any_test_path
+from agent.policy import is_policy_file
 from agent.schemas import RetrievedFile, TriageResult
 from resilience import BudgetExceededError
 from retrieval.bm25 import bm25_rank, tokenize_code
@@ -341,12 +343,42 @@ def _build_lexical_segments(raw_trace: str, triage: TriageResult) -> list[str]:
     return segments
 
 
+_VENDOR_PREFIXES = (
+    "node_modules/",
+    ".venv/",
+    "venv/",
+    "__pycache__/",
+    ".git/",
+    "dist/",
+    "build/",
+    ".next/",
+)
+
+
+_SOURCE_EXT_TUPLE = tuple(SOURCE_EXTENSIONS)
+
+
+def _count_non_test_source_files(workspace_files: Mapping[str, str]) -> int:
+    count = 0
+    for path in workspace_files:
+        norm = path.replace("\\", "/").lstrip("./")
+        if any(norm.startswith(p) or f"/{p}" in norm for p in _VENDOR_PREFIXES):
+            continue
+        if is_any_test_path(norm) or is_policy_file(norm):
+            continue
+        if norm.lower().endswith(_SOURCE_EXT_TUPLE):
+            count += 1
+    return count
+
+
 class HybridCodeRetriever:
     def __init__(
         self,
         *,
         store: RetrievalStore | None = None,
         embedding_provider: EmbeddingProvider | None = None,
+        mode: Literal["auto", "local", "pgvector"] = "auto",
+        pgvector_min_files: int = 250,
         top_k_chunks: int = 12,
         top_k_files: int = 5,
         rrf_k: int = 60,
@@ -354,6 +386,8 @@ class HybridCodeRetriever:
     ) -> None:
         self._store = store
         self._embedding_provider = embedding_provider
+        self._mode = mode
+        self._pgvector_min_files = pgvector_min_files
         self._top_k_chunks = top_k_chunks
         self._top_k_files = top_k_files
         self._rrf_k = rrf_k
@@ -397,6 +431,7 @@ class HybridCodeRetriever:
         triage: TriageResult,
         *,
         degraded_reason: str | None = None,
+        duration_ms: float = 0.0,
     ) -> tuple[list[RetrievedFile], RetrievalDiagnostics]:
         query = _build_query_text(raw_trace, triage)
         bm25_hits = bm25_rank([c.search_text for c in chunks], query)
@@ -436,7 +471,12 @@ class HybridCodeRetriever:
         )
         return (
             files,
-            RetrievalDiagnostics(mode="bm25_fallback", degraded_reason=degraded_reason),
+            RetrievalDiagnostics(
+                mode="bm25_fallback",
+                backend="local_ast_bm25",
+                duration_ms=duration_ms,
+                degraded_reason=degraded_reason,
+            ),
         )
 
     def retrieve(
@@ -448,13 +488,29 @@ class HybridCodeRetriever:
         *,
         deadline: float | None = None,
     ) -> tuple[list[RetrievedFile], RetrievalDiagnostics]:
+        t0 = time.perf_counter()
         chunks = chunk_workspace(repo_id, workspace_files)
         if not chunks:
-            return [], RetrievalDiagnostics(mode="bm25_fallback")
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            return [], RetrievalDiagnostics(
+                mode="bm25_fallback", backend="local_ast_bm25", duration_ms=elapsed
+            )
 
-        if self._store is None or self._embedding_provider is None:
-            return self._bm25_fallback(chunks, workspace_files, raw_trace, triage)
+        use_local = (
+            self._mode == "local"
+            or self._store is None
+            or self._embedding_provider is None
+            or (
+                self._mode == "auto"
+                and _count_non_test_source_files(workspace_files) < self._pgvector_min_files
+            )
+        )
+        if use_local:
+            files, diag = self._bm25_fallback(chunks, workspace_files, raw_trace, triage)
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            return files, diag.model_copy(update={"duration_ms": elapsed})
 
+        assert self._store is not None and self._embedding_provider is not None
         store = self._store
         embedder = self._embedding_provider
         try:
@@ -507,10 +563,13 @@ class HybridCodeRetriever:
                 top_k_files=self._top_k_files,
                 max_total_chars=self._max_total_chars,
             )
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
             return (
                 files,
                 RetrievalDiagnostics(
                     mode="hybrid_pgvector",
+                    backend="pgvector_hybrid",
+                    duration_ms=elapsed,
                     indexed_chunks=indexed,
                     skipped_unchanged=skipped,
                     pruned_chunks=pruned,
@@ -520,10 +579,12 @@ class HybridCodeRetriever:
             raise
         except Exception as exc:
             logger.warning("Hybrid retrieval unavailable (%s); falling back to BM25", exc)
-            return self._bm25_fallback(
+            files, diag = self._bm25_fallback(
                 chunks,
                 workspace_files,
                 raw_trace,
                 triage,
                 degraded_reason=f"{type(exc).__name__}: {exc}",
             )
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            return files, diag.model_copy(update={"duration_ms": elapsed})

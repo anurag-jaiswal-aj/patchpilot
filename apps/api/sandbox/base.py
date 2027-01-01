@@ -39,6 +39,8 @@ class ExecutionResult(BaseModel):
     deps_binary_only: bool | None = None
     deps_warning: str | None = None
     language: Literal["python", "node"] | None = None
+    network_disabled: bool | None = None
+    isolation_mode: Literal["linux_netns", "host_process"] | None = None
 
 
 class SandboxProvider(ABC):

@@ -31,6 +31,7 @@ class RepoPolicy(BaseModel):
     strict_audit: bool = False
     dedup_window_minutes: int = Field(default=60, ge=0, le=1440)
     max_prs_per_day: int = Field(default=5, ge=1, le=50)
+    require_network_isolation: bool = False
 
 
 class LoadedPolicy(BaseModel):

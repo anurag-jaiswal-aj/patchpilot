@@ -70,6 +70,8 @@ class Settings(BaseSettings):
             return int(value.strip())
         return value
 
+    retrieval_mode: Literal["auto", "local", "pgvector"] = "auto"
+    retrieval_pgvector_min_files: int = Field(default=250, ge=1)
     retrieval_top_k_chunks: int = Field(default=12, ge=1, le=100)
     retrieval_top_k_files: int = Field(default=5, ge=1, le=20)
     retrieval_rrf_k: int = Field(default=60, ge=1)

@@ -163,6 +163,8 @@ def _build_retriever(settings: Settings, *, hybrid: bool) -> HybridCodeRetriever
     return HybridCodeRetriever(
         store=store,
         embedding_provider=embedder,
+        mode=settings.retrieval_mode,
+        pgvector_min_files=settings.retrieval_pgvector_min_files,
         top_k_chunks=settings.retrieval_top_k_chunks,
         top_k_files=settings.retrieval_top_k_files,
         rrf_k=settings.retrieval_rrf_k,

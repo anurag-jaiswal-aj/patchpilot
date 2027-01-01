@@ -778,3 +778,50 @@ def test_scoped_line_hint_disambiguates_duplicate_blocks_and_falls_back() -> Non
             policy,
         )
     assert exc_test.value.retryable is False
+
+
+def test_edit_alias_normalization_and_schema_retry_hint() -> None:
+    ws = {"src/app.py": "def run():\n    return 1\n"}
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    edit_code = AnchoredFileEdit.model_validate(
+        {
+            "path": "src/app.py",
+            "old_code": "def run():\n    return 1",
+            "new_code": "def run():\n    return 2",
+        }
+    )
+    patched, _diff, tiers = apply_anchored_edits_with_stats(ws, [edit_code], adapter, policy)
+    assert tiers == {"exact": 1}
+    assert "return 2" in patched["src/app.py"]
+
+    edit_str = FileEdit.model_validate(
+        {
+            "path": "src/app.py",
+            "old_str": "return 1",
+            "new_str": "return 3",
+        }
+    )
+    patched2, _diff2, _t2 = apply_anchored_edits_with_stats(ws, [edit_str], adapter, policy)
+    assert "return 3" in patched2["src/app.py"]
+
+    edit_before_after = FileEdit.model_validate(
+        {
+            "path": "src/app.py",
+            "before": "return 1",
+            "after": "return 4",
+        }
+    )
+    patched3, _diff3, _t3 = apply_anchored_edits_with_stats(
+        ws, [edit_before_after], adapter, policy
+    )
+    assert "return 4" in patched3["src/app.py"]
+
+    with pytest.raises(PatchApplyError) as exc_empty:
+        apply_anchored_edits_with_stats(ws, [FileEdit(path="src/app.py")], adapter, policy)
+    msg = str(exc_empty.value)
+    assert exc_empty.value.retryable is True
+    assert "Example valid edit JSON:" in msg
+    assert '"start_line": 120' in msg
+    assert '"search":' in msg and '"replace":' in msg

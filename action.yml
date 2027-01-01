@@ -40,6 +40,10 @@ inputs:
     description: "Sandbox provider (ci_runner, docker, or e2b)."
     required: false
     default: "ci_runner"
+  require-network-isolation:
+    description: "Fail closed if Linux kernel network namespace isolation (unshare --net) is unavailable."
+    required: false
+    default: "false"
   working-directory:
     description: "Repository subdirectory relative to GITHUB_WORKSPACE."
     required: false
@@ -108,6 +112,7 @@ runs:
         INPUT_FLAKY_CHECK: ${{ inputs.flaky-check }}
         INPUT_OPEN_PR: ${{ inputs.open-pr }}
         INPUT_SANDBOX: ${{ inputs.sandbox }}
+        INPUT_REQUIRE_NETWORK_ISOLATION: ${{ inputs.require-network-isolation }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
         PATCHPILOT_TARGET_PYTHON: ${{ steps.capture_target_env.outputs.python }}

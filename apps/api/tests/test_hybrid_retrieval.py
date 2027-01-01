@@ -203,10 +203,14 @@ def test_hybrid_retriever_skips_unchanged_and_degrades_gracefully() -> None:
     triage = _sample_bug_02_triage()
     store = FakeStore()
     embedder = FakeEmbedder()
-    retriever = HybridCodeRetriever(store=store, embedding_provider=embedder, top_k_files=4)
+    retriever = HybridCodeRetriever(
+        store=store, embedding_provider=embedder, mode="pgvector", top_k_files=4
+    )
 
     res1, diag1 = retriever.retrieve("sample_bug_02", files, "assert 6480 == 5832", triage)
     assert diag1.mode == "hybrid_pgvector"
+    assert diag1.backend == "pgvector_hybrid"
+    assert diag1.duration_ms >= 0.0
     assert diag1.indexed_chunks > 0
     assert diag1.skipped_unchanged == 0
     assert any(f.path == "domain/rules.py" for f in res1)
@@ -216,8 +220,46 @@ def test_hybrid_retriever_skips_unchanged_and_degrades_gracefully() -> None:
     assert diag2.indexed_chunks == 0
     assert diag2.skipped_unchanged == diag1.indexed_chunks
 
-    broken = HybridCodeRetriever(store=FakeStore(fail=True), embedding_provider=embedder)
+    broken = HybridCodeRetriever(
+        store=FakeStore(fail=True), embedding_provider=embedder, mode="pgvector"
+    )
     res_fb, diag_fb = broken.retrieve("sample_bug_02", files, "Gold threshold rebate", triage)
     assert diag_fb.mode == "bm25_fallback"
+    assert diag_fb.backend == "local_ast_bm25"
     assert diag_fb.degraded_reason is not None
     assert any(f.path == "domain/rules.py" for f in res_fb)
+
+
+def test_auto_retrieval_mode_uses_local_first_below_threshold() -> None:
+    files = _sample_bug_02_files()
+    triage = _sample_bug_02_triage()
+    store = FakeStore()
+    embedder = FakeEmbedder()
+
+    auto_retriever = HybridCodeRetriever(
+        store=store,
+        embedding_provider=embedder,
+        mode="auto",
+        pgvector_min_files=250,
+        top_k_files=4,
+    )
+    res, diag = auto_retriever.retrieve("sample_bug_02", files, "assert 6480 == 5832", triage)
+    assert diag.mode == "bm25_fallback"
+    assert diag.backend == "local_ast_bm25"
+    assert diag.duration_ms >= 0.0
+    assert embedder.doc_calls == []
+    assert store.rows == {}
+    assert any(f.path == "domain/rules.py" for f in res)
+
+    local_retriever = HybridCodeRetriever(
+        store=store,
+        embedding_provider=embedder,
+        mode="local",
+        pgvector_min_files=1,
+        top_k_files=4,
+    )
+    _res_l, diag_l = local_retriever.retrieve(
+        "sample_bug_02", files, "assert 6480 == 5832", triage
+    )
+    assert diag_l.backend == "local_ast_bm25"
+    assert embedder.doc_calls == []

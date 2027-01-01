@@ -34,6 +34,10 @@ services:
         value: gemini-embedding-001
       - key: EMBEDDING_DIMENSIONS
         value: "768"
+      - key: RETRIEVAL_MODE
+        value: auto
+      - key: RETRIEVAL_PGVECTOR_MIN_FILES
+        value: "250"
       - key: RETRIEVAL_MAX_TOTAL_CHARS
         value: "24000"
       - key: GITHUB_BASE_BRANCH
