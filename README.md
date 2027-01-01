@@ -4,6 +4,8 @@ Autonomous CI & production incident remediation agent built on a strict **\$0 st
 
 PatchPilot ingests a failing test trace, retrieves relevant source files using AST-chunked hybrid search (`pgvector` + code-aware Postgres FTS + RRF), **reproduces the exact failure inside an isolated sandbox before generating any patch**, proposes minimal source-only fixes under hard step/retry/time budgets, verifies the full suite in a fresh sandbox, evaluates a deterministic Risk Gate, and either opens a Draft PR or pauses for Human-in-the-Loop (HITL) approval.
 
+![PatchPilot Control Plane Demo](docs/demo.gif)
+
 ---
 
 ## Architecture
