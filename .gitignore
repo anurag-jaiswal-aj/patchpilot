@@ -30,3 +30,4 @@ evals/traces/*.json
 .idea/
 .neon
 evals/.oss_cache/
+evals/.oss_ts_cache/

@@ -437,6 +437,56 @@ def _validate_npm_entry(name: object, version: object) -> tuple[str | None, str 
     return pkg_name, spec, None
 
 
+_NON_TEST_DEV_EXACT = frozenset(
+    {
+        "eslint",
+        "prettier",
+        "oxlint",
+        "oxlint-tsgolint",
+        "oxfmt",
+        "changelogen",
+        "automd",
+        "unbuild",
+        "tsup",
+        "size-limit",
+        "editorconfig-checker",
+        "husky",
+        "lint-staged",
+        "typedoc",
+        "publint",
+        "bumpp",
+        "np",
+        "release-it",
+        "semantic-release",
+        "c8",
+        "nyc",
+        "stylelint",
+        "commitlint",
+        "knip",
+        "rimraf",
+    }
+)
+_NON_TEST_DEV_PREFIXES = (
+    "eslint-",
+    "@eslint/",
+    "@typescript-eslint/",
+    "prettier-",
+    "@prettier/",
+    "@size-limit/",
+    "@changesets/",
+    "@commitlint/",
+    "@vitest/coverage-",
+    "@vitest/ui",
+    "@logux/oxc-",
+)
+
+
+def _is_non_test_dev_dep(pkg_name: str) -> bool:
+    if pkg_name in _NON_TEST_DEV_EXACT:
+        return True
+    return any(pkg_name.startswith(prefix) for prefix in _NON_TEST_DEV_PREFIXES)
+
+
 def extract_node_dependency_plan(
     workspace_files: Mapping[str, str],
     *,
@@ -450,17 +500,25 @@ def extract_node_dependency_plan(
             break
 
     cmd_text = " ".join(tok.lower() for tok in (command or ()))
+    is_node_builtin_test = (
+        command is not None
+        and len(command) >= 2
+        and command[0] == "node"
+        and "--test" in command[1:]
+    )
     wants_jest = "jest" in cmd_text and "vitest" not in cmd_text
     default_runner = "jest" if wants_jest else "vitest"
 
     if pkg_json_raw is None:
+        if is_node_builtin_test:
+            return DependencyPlan(packages=(), skipped=(), sources=(), truncated=False)
         return DependencyPlan(packages=(default_runner,), skipped=(), sources=(), truncated=False)
 
     try:
         parsed = json.loads(pkg_json_raw)
     except (json.JSONDecodeError, TypeError):
         return DependencyPlan(
-            packages=(default_runner,),
+            packages=() if is_node_builtin_test else (default_runner,),
             skipped=("package.json (invalid JSON)",),
             sources=("package.json",),
             truncated=False,
@@ -468,29 +526,31 @@ def extract_node_dependency_plan(
 
     if not isinstance(parsed, Mapping):
         return DependencyPlan(
-            packages=(default_runner,),
+            packages=() if is_node_builtin_test else (default_runner,),
             skipped=("package.json (root must be an object)",),
             sources=("package.json",),
             truncated=False,
         )
 
-    raw_pairs: list[tuple[object, object]] = []
+    raw_pairs: list[tuple[str, object, object]] = []
     for section in ("dependencies", "devDependencies"):
         table = parsed.get(section)
         if isinstance(table, Mapping):
-            raw_pairs.extend(table.items())
+            raw_pairs.extend((section, k, v) for k, v in table.items())
 
     packages: list[str] = []
     seen_names: set[str] = set()
     skipped: list[str] = []
     truncated = False
 
-    for raw_name, raw_spec in raw_pairs:
+    for section, raw_name, raw_spec in raw_pairs:
         pkg_name, spec, skip_reason = _validate_npm_entry(raw_name, raw_spec)
         if skip_reason is not None:
             skipped.append(skip_reason)
             continue
         if pkg_name is None or spec is None or pkg_name in seen_names:
+            continue
+        if section == "devDependencies" and _is_non_test_dev_dep(pkg_name):
             continue
         seen_names.add(pkg_name)
         if len(packages) >= MAX_QUARANTINED_DEPS:
@@ -500,7 +560,7 @@ def extract_node_dependency_plan(
         packages.append(f"{pkg_name}@{spec}")
 
     has_runner = "vitest" in seen_names or "jest" in seen_names
-    if not has_runner:
+    if not has_runner and not is_node_builtin_test:
         if len(packages) < MAX_QUARANTINED_DEPS:
             packages.append(default_runner)
         else:
@@ -513,6 +573,50 @@ def extract_node_dependency_plan(
         sources=("package.json",),
         truncated=truncated,
     )
+
+
+_KNOWN_NATIVE_ADDONS = (
+    "better-sqlite3",
+    "sharp",
+    "prisma",
+    "canvas",
+    "bcrypt",
+    "sqlite3",
+    "re2",
+)
+_NATIVE_ERROR_SIGNALS = (
+    "err_dlopen_failed",
+    "could not locate the bindings file",
+    "node-gyp",
+    "prebuild-install",
+    ".node",
+    "libvips",
+)
+
+
+def detect_native_addon_failure(output: str) -> str | None:
+    """Return an actionable warning when --ignore-scripts prevented a native addon build."""
+    if not output:
+        return None
+    lower = output.lower()
+    matched_addon = next((pkg for pkg in _KNOWN_NATIVE_ADDONS if pkg in lower), None)
+    has_signal = any(sig in lower for sig in _NATIVE_ERROR_SIGNALS)
+    if matched_addon and (
+        has_signal
+        or "cannot find module" in lower
+        or "failed to load" in lower
+        or "bindings" in lower
+    ):
+        return (
+            f"Native addon '{matched_addon}' appears missing its compiled binding because "
+            "npm lifecycle scripts are disabled (--ignore-scripts) for sandbox safety."
+        )
+    if "err_dlopen_failed" in lower or "could not locate the bindings file" in lower:
+        return (
+            "A native Node addon failed to load because npm lifecycle scripts are disabled "
+            "(--ignore-scripts) for sandbox safety."
+        )
+    return None
 
 
 def build_synthetic_package_json(plan: DependencyPlan) -> str:

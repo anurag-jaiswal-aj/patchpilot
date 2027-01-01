@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from agent.languages import validate_node_test_command
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxPathError, SandboxProvider
 from sandbox.docker_impl import _truncate_output, validate_relative_path
 
@@ -56,31 +57,7 @@ def build_scrubbed_env(
     return scrubbed
 
 
-_SHELL_META_CHARS = frozenset({";", "|", "&", "`", "$", "<", ">", "\n", "\r", "\x00"})
 _NODE_BIN_PATHS = frozenset({"./node_modules/.bin/vitest", "./node_modules/.bin/jest"})
-
-
-def _validate_node_ci_command(cmd: list[str]) -> list[str]:
-    for token in cmd:
-        if any(ch in _SHELL_META_CHARS for ch in token):
-            raise ValueError(f"Disallowed shell character in command token: {token!r}")
-    head = cmd[0]
-    if head == "node":
-        raise ValueError("Direct 'node' execution (e.g. node -e) is forbidden in CI runner")
-    if head == "npm":
-        if cmd not in (["npm", "test"], ["npm", "run", "test"]):
-            raise ValueError(f"Only 'npm test' is allowed for npm commands, got {cmd!r}")
-        return cmd
-    if head == "npx":
-        idx = 1
-        if idx < len(cmd) and cmd[idx] == "--no-install":
-            idx += 1
-        if idx >= len(cmd) or cmd[idx] not in {"vitest", "jest"}:
-            raise ValueError("Only 'npx [--no-install] vitest|jest ...' commands are allowed")
-        return cmd
-    if head in _NODE_BIN_PATHS:
-        return cmd
-    raise ValueError(f"Unsupported Node command in CI runner: {head!r}")
 
 
 def _normalize_ci_command(command: Sequence[str], *, python_bin: str | None) -> list[str]:
@@ -91,9 +68,9 @@ def _normalize_ci_command(command: Sequence[str], *, python_bin: str | None) -> 
         interpreter = python_bin or sys.executable
         return [interpreter, "-m", "pytest", *cmd[1:]]
     if cmd[0] in {"npx", "npm", "node"} or cmd[0] in _NODE_BIN_PATHS:
-        return _validate_node_ci_command(cmd)
+        return validate_node_test_command(cmd)
     if cmd[0] in {"vitest", "jest"}:
-        return _validate_node_ci_command(["npx", "--no-install", *cmd])
+        return validate_node_test_command(["npx", "--no-install", *cmd])
     return cmd
 
 

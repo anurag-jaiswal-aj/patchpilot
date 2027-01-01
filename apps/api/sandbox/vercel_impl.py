@@ -12,6 +12,7 @@ from sandbox.base import ExecutionResult, SandboxConfig, SandboxProvider
 from sandbox.deps import (
     DependencyPlan,
     build_synthetic_package_json,
+    detect_native_addon_failure,
     extract_dependency_plan,
     extract_node_dependency_plan,
 )
@@ -38,6 +39,7 @@ _NODE_INSTALL_ARGS: tuple[str, ...] = (
     "--ignore-scripts",
     "--no-audit",
     "--no-fund",
+    "--legacy-peer-deps",
     "--prefer-offline",
 )
 
@@ -385,11 +387,15 @@ class VercelSandboxProvider(SandboxProvider):
                     logger.warning("Vercel Sandbox client close failed: %s", exc)
 
         duration = max(0.0, self._clock() - started_at)
+        stdout_text = _truncate_output(stdout_raw, self._config.max_output_bytes)
+        stderr_text = _truncate_output(stderr_raw, self._config.max_output_bytes)
+        if language == "node" and exit_code != 0 and deps_warning is None:
+            deps_warning = detect_native_addon_failure(f"{stdout_text}\n{stderr_text}")
         return ExecutionResult(
             command=cmd,
             exit_code=exit_code,
-            stdout=_truncate_output(stdout_raw, self._config.max_output_bytes),
-            stderr=_truncate_output(stderr_raw, self._config.max_output_bytes),
+            stdout=stdout_text,
+            stderr=stderr_text,
             timed_out=timed_out,
             duration_seconds=duration,
             deps_installed=deps_installed,
@@ -397,4 +403,5 @@ class VercelSandboxProvider(SandboxProvider):
             deps_binary_only=deps_binary_only,
             deps_warning=deps_warning,
             language=language,
+            network_disabled=True,
         )

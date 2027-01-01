@@ -48,8 +48,11 @@ _PYTEST_FAILED_RE = re.compile(
     r"FAILED\s+([^\s:]+\.py)::([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)"
 )
 _VITEST_FAIL_RE = re.compile(r"FAIL\s+([^\s]+\.(?:[cm]?[jt]sx?))")
-_VITEST_CASE_RE = re.compile(r"[×●]\s+(?:.+?[>›]\s*)?([^\n]+)")
+_VITEST_CASE_RE = re.compile(
+    r"(?:[×✕●✖]\s+(?:failing tests?:)?|not ok\s+\d+\s*-\s*)(?:.+?[>›]\s*)?([^\n]+)"
+)
 _V8_FRAME_RE = re.compile(r"([^\s()]+\.(?:[cm]?[jt]sx?)):(\d+):(\d+)")
+_JS_TEST_CALL_RE = re.compile(r"^\s*(?:it|test)(?:\.\w+)?\s*\(")
 _REDOS_PATTERNS = (
     re.compile(r"\([^)]*[+*][^)]*\)\s*[+*]"),
     re.compile(r"\.\*.*\.\*"),
@@ -440,6 +443,22 @@ def _extract_python_test_slice(
     return None
 
 
+def _find_js_test_end(lines: Sequence[str], start_idx: int, max_lines: int) -> int:
+    depth = 0
+    saw_open = False
+    limit = min(len(lines), start_idx + max_lines)
+    for idx in range(start_idx, limit):
+        for ch in lines[idx]:
+            if ch in "{(":
+                depth += 1
+                saw_open = True
+            elif ch in "})":
+                depth -= 1
+                if saw_open and depth <= 0:
+                    return idx + 1
+    return min(len(lines), start_idx + max_lines)
+
+
 def _extract_js_test_slice(
     content: str,
     trace: str,
@@ -449,15 +468,21 @@ def _extract_js_test_slice(
     lines = content.splitlines()
     if not lines:
         return None
-    case_match = _VITEST_CASE_RE.search(trace)
-    if case_match:
-        case_name = case_match.group(1).strip()
-        if case_name:
-            needle = case_name[:40].lower()
-            for idx, line in enumerate(lines, start=1):
-                if needle in line.lower():
-                    lo = max(1, idx - 4)
-                    return lo, min(len(lines), lo + max_lines - 1)
+    for case_match in _VITEST_CASE_RE.finditer(trace):
+        raw_case = re.sub(r"\s+\(\d+(?:\.\d+)?ms\)\s*$", "", case_match.group(1)).strip()
+        if not raw_case or raw_case.lower().startswith("failing tests"):
+            continue
+        needle = raw_case[:48].lower()
+        for idx, line in enumerate(lines):
+            if needle in line.lower() and (
+                _JS_TEST_CALL_RE.match(line) or idx == 0 or "it(" in line or "test(" in line
+            ):
+                end_line = _find_js_test_end(lines, idx, max_lines)
+                return idx + 1, end_line
+        for idx, line in enumerate(lines):
+            if needle in line.lower():
+                lo = max(1, idx - 2)
+                return lo, min(len(lines), lo + max_lines - 1)
 
     for frame in _V8_FRAME_RE.finditer(trace):
         frame_path = frame.group(1).replace("\\", "/")
@@ -480,10 +505,20 @@ def extract_failing_test_context(
         return ""
 
     if language == "node":
+        test_path: str | None = None
         fail_match = _VITEST_FAIL_RE.search(trace)
-        if not fail_match:
-            return ""
-        test_path = _resolve_test_file(fail_match.group(1), workspace_files)
+        if fail_match:
+            test_path = _resolve_test_file(fail_match.group(1), workspace_files)
+        if test_path is None:
+            # node --test TAP/spec output may omit a `FAIL <file>` header; scan V8 frames.
+            for frame in _V8_FRAME_RE.finditer(trace):
+                cand = frame.group(1).replace("\\", "/")
+                if "node_modules" in cand or cand.startswith("node:"):
+                    continue
+                resolved = _resolve_test_file(cand, workspace_files)
+                if resolved and is_any_test_path(resolved):
+                    test_path = resolved
+                    break
         if test_path is None:
             return ""
         span = _extract_js_test_slice(workspace_files[test_path], trace, test_path, max_lines)

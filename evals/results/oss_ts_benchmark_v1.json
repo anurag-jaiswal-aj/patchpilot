@@ -1,0 +1,246 @@
+{
+  "benchmark": "oss_ts_benchmark_v1",
+  "language": "node (TypeScript/JavaScript)",
+  "sandbox": "docker node22 (network_mode=none, --ignore-scripts)",
+  "total_bugs": 6,
+  "solved": "50.0% (3/6)",
+  "pass_at_1": "16.7% (1/6)",
+  "valid_patch_rate": "100.0% (6/6)",
+  "reproduction_rate": "100.0% (6/6)",
+  "total_investigation_tool_calls": 7,
+  "anchor_tier_totals": {
+    "scoped_exact": 17
+  },
+  "median_latency_seconds": 56.24,
+  "avg_tokens_per_bug": 22171,
+  "avg_estimated_cost_usd": 0.002653,
+  "results": [
+    {
+      "id": "ts_01_pathe_e78663c5",
+      "repo": "unjs/pathe",
+      "language": "node",
+      "pr_or_issue_url": "https://github.com/unjs/pathe/commit/e78663c58ef172169f9c1c4d4dbc64191eee3885",
+      "base_commit": "c284a3dca51e973dc48609cac7761adeea8fc905",
+      "fix_commit": "e78663c58ef172169f9c1c4d4dbc64191eee3885",
+      "test_command": "npx --no-install vitest run test/index.spec.ts",
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 10,
+      "elapsed_seconds": 56.692,
+      "retrieval_duration_ms": 44.56,
+      "files_touched": [],
+      "risk_level": null,
+      "audit": null,
+      "total_input_tokens": 30214,
+      "total_output_tokens": 1012,
+      "estimated_cost_usd": 0.003426,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [
+        "src/_path.ts"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 3
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    },
+    {
+      "id": "ts_02_pathe_b52fcacc",
+      "repo": "unjs/pathe",
+      "language": "node",
+      "pr_or_issue_url": "https://github.com/unjs/pathe/commit/b52fcacc59717a1e4a8783d4bbfae7fa81b4db07",
+      "base_commit": "55a21be8a14b70ec67098d3f68f54a34f3796fd4",
+      "fix_commit": "b52fcacc59717a1e4a8783d4bbfae7fa81b4db07",
+      "test_command": "npx --no-install vitest run test/index.spec.ts",
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 10,
+      "elapsed_seconds": 76.379,
+      "retrieval_duration_ms": 48.48,
+      "files_touched": [],
+      "risk_level": null,
+      "audit": null,
+      "total_input_tokens": 25193,
+      "total_output_tokens": 897,
+      "estimated_cost_usd": 0.002878,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [
+        "src/_path.ts"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 3
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    },
+    {
+      "id": "ts_03_defu_11ba0221",
+      "repo": "unjs/defu",
+      "language": "node",
+      "pr_or_issue_url": "https://github.com/unjs/defu/commit/11ba02213d4b1c6b02dd686041f75edc479c98e9",
+      "base_commit": "3942bfbbcaa72084bd4284846c83bd61ed7c8b29",
+      "fix_commit": "11ba02213d4b1c6b02dd686041f75edc479c98e9",
+      "test_command": "npx --no-install vitest run test/defu.test.ts",
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": true,
+      "reproduced": true,
+      "patch_attempts": 1,
+      "steps": 7,
+      "elapsed_seconds": 11.827,
+      "retrieval_duration_ms": 76.95,
+      "files_touched": [
+        "src/defu.ts"
+      ],
+      "risk_level": "LOW",
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": false,
+        "skip_reason": null
+      },
+      "total_input_tokens": 6945,
+      "total_output_tokens": 881,
+      "estimated_cost_usd": 0.001205,
+      "investigation_skipped": true,
+      "investigation_tool_calls": 0,
+      "investigation_files": [],
+      "anchor_tiers": {
+        "scoped_exact": 1
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "ebf191eada3864142169e17ddd0f333c009117541ce9e1cac6243896da41e560",
+      "failure_reason": null
+    },
+    {
+      "id": "ts_04_ufo_eb299454",
+      "repo": "unjs/ufo",
+      "language": "node",
+      "pr_or_issue_url": "https://github.com/unjs/ufo/commit/eb29945470c8629309764f026a36e7f477a9a1ff",
+      "base_commit": "5fb179d51384301ffb66b48e213863a27cadd1ff",
+      "fix_commit": "eb29945470c8629309764f026a36e7f477a9a1ff",
+      "test_command": "npx --no-install vitest run test/base.test.ts",
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 2,
+      "steps": 10,
+      "elapsed_seconds": 55.795,
+      "retrieval_duration_ms": 85.75,
+      "files_touched": [
+        "src/utils.ts"
+      ],
+      "risk_level": "LOW",
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": false,
+        "skip_reason": null
+      },
+      "total_input_tokens": 19551,
+      "total_output_tokens": 2295,
+      "estimated_cost_usd": 0.003097,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [
+        "src/utils.ts"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 4
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "af1891c6dcd9b02d1bf33241e3b9f1201f64b36bad06b8f2afb403952a226742",
+      "failure_reason": null
+    },
+    {
+      "id": "ts_05_defu_3942bfbb",
+      "repo": "unjs/defu",
+      "language": "node",
+      "pr_or_issue_url": "https://github.com/unjs/defu/commit/3942bfbbcaa72084bd4284846c83bd61ed7c8b29",
+      "base_commit": "d3ef16dabe861713192ba8679c5db8e0ac143f9b",
+      "fix_commit": "3942bfbbcaa72084bd4284846c83bd61ed7c8b29",
+      "test_command": "npx --no-install vitest run test/defu.test.ts",
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 9,
+      "elapsed_seconds": 18.268,
+      "retrieval_duration_ms": 92.02,
+      "files_touched": [],
+      "risk_level": null,
+      "audit": null,
+      "total_input_tokens": 17383,
+      "total_output_tokens": 1086,
+      "estimated_cost_usd": 0.002173,
+      "investigation_skipped": true,
+      "investigation_tool_calls": 0,
+      "investigation_files": [],
+      "anchor_tiers": {
+        "scoped_exact": 3
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    },
+    {
+      "id": "ts_06_nanoid_0b2cec58",
+      "repo": "ai/nanoid",
+      "language": "node",
+      "pr_or_issue_url": "https://github.com/ai/nanoid/commit/0b2cec58ffd5ddc45978bf75a3bab46f53c76128",
+      "base_commit": "ccb0e6ee5582eeb241ed3ea361eb98d5c5c7aea4",
+      "fix_commit": "0b2cec58ffd5ddc45978bf75a3bab46f53c76128",
+      "test_command": "node --test --test-name-pattern=node test/index.test.js",
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 12,
+      "elapsed_seconds": 70.3,
+      "retrieval_duration_ms": 62.08,
+      "files_touched": [
+        "index.js"
+      ],
+      "risk_level": "LOW",
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": true,
+        "skip_reason": "RouterError: Groq audit failed (openai/gpt-oss-120b): Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01k9232j2cfwksjwt49f93tbhf` service tier `on_demand` on tokens per day (TPD): Limit 200000, Used"
+      },
+      "total_input_tokens": 26287,
+      "total_output_tokens": 1281,
+      "estimated_cost_usd": 0.003141,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 1,
+      "investigation_files": [
+        "index.js"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 3
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "7453fb1b3ce1aad458ef3af605fbc0379d6a1db6dc1f407ddd694bc312b0eed4",
+      "failure_reason": null
+    }
+  ]
+}

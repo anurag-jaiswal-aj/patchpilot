@@ -54,4 +54,4 @@ def build_sandbox_provider(
             python_bin=python_bin,
             base_env=base_env,
         )
-    return DockerSandboxProvider(config)
+    return DockerSandboxProvider(config, node_image=settings.docker_node_sandbox_image)

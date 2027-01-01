@@ -481,3 +481,29 @@ def test_extract_failure_tail_strips_boilerplate_and_graph_runs_investigate_on_l
         and not payload.get("skipped")
         for ev, payload in events
     )
+
+
+def test_extract_failing_test_context_node_builtin_test_runner() -> None:
+    ws = {
+        "tests/math.test.js": (
+            "import test from 'node:test';\n"
+            "import assert from 'node:assert/strict';\n"
+            "test('passes fine', () => {\n"
+            "  assert.equal(1, 1);\n"
+            "});\n"
+            "test('handles negative input', () => {\n"
+            "  const out = -1;\n"
+            "  assert.equal(out, 0);\n"
+            "});\n"
+        )
+    }
+    trace = (
+        "✖ handles negative input (1.2ms)\n"
+        "  AssertionError [ERR_ASSERTION]: -1 !== 0\n"
+        "    at TestContext.<anonymous> (/workspace/tests/math.test.js:8:10)\n"
+    )
+    ctx = extract_failing_test_context(trace, ws, language="node")
+    assert "[READ-ONLY TEST FILE — DO NOT EDIT]" in ctx
+    assert "6 | test('handles negative input', () => {" in ctx
+    assert "8 |   assert.equal(out, 0);" in ctx
+    assert "passes fine" not in ctx

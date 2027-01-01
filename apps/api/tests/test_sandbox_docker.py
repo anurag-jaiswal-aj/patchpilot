@@ -164,3 +164,103 @@ def test_docker_sandbox_truncates_large_output() -> None:
     result = provider.run({"a.py": "pass\n"}, ["python", "a.py"])
     assert "[truncated to 1024 bytes]" in result.stdout
     assert "[truncated to 1024 bytes]" in result.stderr
+
+
+def test_docker_node_two_phase_quarantine_and_zero_network() -> None:
+    import io
+    import json
+    import tarfile
+
+    from docker.errors import NotFound
+
+    containers: list[FakeContainer] = []
+    create_calls: list[dict[str, Any]] = []
+    volumes_store: dict[str, dict[str, str]] = {}
+
+    class _FakeVolumes:
+        def get(self, name: str) -> dict[str, str]:
+            if name not in volumes_store:
+                raise NotFound("volume not found")
+            return volumes_store[name]
+
+        def create(self, *, name: str, labels: dict[str, str]) -> Any:
+            volumes_store[name] = labels
+            return type("V", (), {"remove": lambda _self, force=False: volumes_store.pop(name)})()
+
+    class _SeqDockerClient:
+        def __init__(self) -> None:
+            self.containers = self
+            self.volumes = _FakeVolumes()
+
+        def ping(self) -> bool:
+            return True
+
+        def create(self, **kwargs: Any) -> FakeContainer:
+            create_calls.append(kwargs)
+            if kwargs["working_dir"] == "/quarantine":
+                c = FakeContainer(wait_response={"StatusCode": 0}, stdout=b"added 1 package\n")
+            else:
+                c = FakeContainer(
+                    wait_response={"StatusCode": 1},
+                    stdout=b"",
+                    stderr=b"Error: Could not locate the bindings file for sharp.node",
+                )
+            containers.append(c)
+            return c
+
+    provider = DockerSandboxProvider(
+        SandboxConfig(timeout_seconds=30),
+        node_image="patchpilot-sandbox:node22",
+        docker_client=_SeqDockerClient(),
+    )
+    ws = {
+        "package.json": json.dumps(
+            {
+                "name": "demo",
+                "scripts": {"postinstall": "evil"},
+                "devDependencies": {"vitest": "^3.0.0"},
+            }
+        ),
+        "src/index.ts": "export const x = 1;\n",
+        "node_modules/evil/index.js": "throw new Error('should not upload');\n",
+    }
+    res = provider.run(ws, ["npx", "--no-install", "vitest", "run"])
+    assert res.language == "node"
+    assert res.network_disabled is True
+    assert res.deps_installed == ("vitest@^3.0.0",)
+    assert res.deps_warning is not None and "sharp" in res.deps_warning
+    assert len(create_calls) == 2
+
+    # Phase 1: clean container installing script-free package.json into named volume.
+    p1 = create_calls[0]
+    assert p1["image"] == "patchpilot-sandbox:node22"
+    assert p1["working_dir"] == "/quarantine"
+    assert "--ignore-scripts" in p1["command"]
+    assert containers[0].archive_args is not None
+    assert containers[0].archive_args[0] == "/quarantine"
+    with tarfile.open(fileobj=io.BytesIO(containers[0].archive_args[1]), mode="r") as tf:
+        names = tf.getnames()
+        assert names == ["package.json"]
+        fobj = tf.extractfile("package.json")
+        assert fobj is not None
+        pkg_json = json.loads(fobj.read().decode("utf-8"))
+        assert "scripts" not in pkg_json
+    assert containers[0].removed_force is True
+
+    # Phase 2: zero network, read-only volume mount, cap_drop ALL, no node_modules uploaded.
+    p2 = create_calls[1]
+    assert p2["network_mode"] == "none"
+    assert p2["cap_drop"] == ["ALL"]
+    assert p2["environment"]["NODE_ENV"] == "test"
+    assert p2["environment"]["CI"] == "true"
+    mount_cfg = next(iter(p2["volumes"].values()))
+    assert mount_cfg == {"bind": "/opt/patchpilot-deps", "mode": "ro"}
+    assert containers[1].archive_args is not None
+    with tarfile.open(fileobj=io.BytesIO(containers[1].archive_args[1]), mode="r") as tf2:
+        assert not any("node_modules" in n for n in tf2.getnames())
+    assert containers[1].removed_force is True
+
+    # Second run hits named-volume cache -> skips Phase 1 completely.
+    provider.run(ws, ["npx", "--no-install", "vitest", "run"])
+    assert len(create_calls) == 3
+    assert create_calls[2]["network_mode"] == "none"

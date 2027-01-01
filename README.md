@@ -215,6 +215,25 @@ PatchPilot ran all 4 iterations honestly on the **exact same 10 commits** with i
 
 ---
 
+## Real Open-Source TypeScript/JavaScript Benchmark (6 Upstream Bugs)
+
+`evals/oss_ts_manifest.json` pins **6 real historical bug-fix commits** across **4 widely used TypeScript/JavaScript repositories** (`unjs/pathe`, `unjs/ufo`, `unjs/defu`, `ai/nanoid`) using both `vitest` and Node 22's built-in `node --test` runner. Every entry passed the mandatory zero-network Docker pre-validation gate (`evals/oss_ts_benchmark.py --validate` on `patchpilot-sandbox:node22`, `network_mode="none"`, two-phase `--ignore-scripts --legacy-peer-deps` named-volume quarantine, read-only package symlinks): overlaying only the upstream regression test onto `base_commit` **fails** (`exit 1`) and applying the upstream `fix_commit` source diff **passes** (`exit 0`).
+
+- **Summary (`evals/results/oss_ts_benchmark_v1.json`):** **`50.0%` (`3/6`) solved**, `16.7%` (`1/6`) `pass@1`, **`100.0%` (`6/6`) valid-patch rate**, **`100.0%` (`6/6`) reproduction rate**, `anchor_tier_totals: {"scoped_exact": 17}` (`0` anchor misses, `0` collisions), `7` investigation tool calls, **`56.24s` median latency**, `44–92ms` local AST/BM25 retrieval, `22,171` avg tokens/bug, **`$0.002653` avg est. ref. API cost**.
+
+| ID | Repo | Runner | Upstream Commit | Status | pass@1 | Attempts | Ret. (ms) | Inv | Tiers | Time | Cost (ref.) | Files / Failure Reason |
+| --- | --- | --- | --- | --- | :---: | :---: | ---: | :---: | --- | ---: | ---: | --- |
+| `ts_01` | `unjs/pathe` | `vitest` | [`e78663c5`](https://github.com/unjs/pathe/commit/e78663c58ef172169f9c1c4d4dbc64191eee3885) | `MAX_RETRIES_EXCEEDED` | — | 3 | 44.56 | 2 | `scoped_exact:3` | 56.69s | `$0.003426` | Reached max patch retries (3) |
+| `ts_02` | `unjs/pathe` | `vitest` | [`b52fcacc`](https://github.com/unjs/pathe/commit/b52fcacc59717a1e4a8783d4bbfae7fa81b4db07) | `MAX_RETRIES_EXCEEDED` | — | 3 | 48.48 | 2 | `scoped_exact:3` | 76.38s | `$0.002878` | Reached max patch retries (3) |
+| `ts_03` | `unjs/defu` | `vitest` | [`11ba0221`](https://github.com/unjs/defu/commit/11ba02213d4b1c6b02dd686041f75edc479c98e9) | **`READY_FOR_PR`** | ✓ | 1 | 76.95 | 0 | `scoped_exact:1` | 11.83s | `$0.001205` | `src/defu.ts` · audit `APPROVED · LOW` (`groq`) |
+| `ts_04` | `unjs/ufo` | `vitest` | [`eb299454`](https://github.com/unjs/ufo/commit/eb29945470c8629309764f026a36e7f477a9a1ff) | **`READY_FOR_PR`** | — | 2 | 85.75 | 2 | `scoped_exact:4` | 55.80s | `$0.003097` | `src/utils.ts` · audit `APPROVED · LOW` (`groq`) |
+| `ts_05` | `unjs/defu` | `vitest` | [`3942bfbb`](https://github.com/unjs/defu/commit/3942bfbbcaa72084bd4284846c83bd61ed7c8b29) | `MAX_RETRIES_EXCEEDED` | — | 3 | 92.02 | 0 | `scoped_exact:3` | 18.27s | `$0.002173` | Reached max patch retries (3) |
+| `ts_06` | `ai/nanoid` | `node --test` | [`0b2cec58`](https://github.com/ai/nanoid/commit/0b2cec58ffd5ddc45978bf75a3bab46f53c76128) | **`READY_FOR_PR`** | — | 3 | 62.08 | 1 | `scoped_exact:3` | 70.30s | `$0.003141` | `index.js` · audit skipped (Groq `429` TPD cap) |
+
+**Honest takeaway:** Zero TS/JS engine, stack-frame, truncation, or anchor failures occurred (`17/17` `scoped_exact` hits, `6/6` bugs executed real patches inside zero-network Docker). All 3 misses (`ts_01`, `ts_02`, `ts_05`) were tricky edge-case logic fixes (trailing-dot `extname`, UNC prefix `resolve`, prototype-pollution `__proto__`) running exclusively on the `gemini-3.5-flash-lite` downgrade while both `gemini-3.8-flash` and Groq `openai/gpt-oss-120b` (`200K` TPD) hit free-tier `429` caps.
+
+---
+
 ## \$0 Cloud Deployment (Render Free + Neon + Vercel Hobby + Vercel Sandbox)
 
 1. **Neon Postgres 18:** Create a free project with `pgvector` enabled (`neon init` / `neon deploy` pulls both strings into `.env`). Runtime queries use **pooled `DATABASE_URL`** (`prepare_threshold=None` for PgBouncer transaction pooling), while schema DDL (`ensure_schema()`) uses **direct `DATABASE_URL_UNPOOLED`**.

@@ -1,0 +1,80 @@
+[
+  {
+    "id": "ts_01_pathe_e78663c5",
+    "repo": "unjs/pathe",
+    "language": "node",
+    "pr_or_issue_url": "https://github.com/unjs/pathe/commit/e78663c58ef172169f9c1c4d4dbc64191eee3885",
+    "base_commit": "c284a3dca51e973dc48609cac7761adeea8fc905",
+    "fix_commit": "e78663c58ef172169f9c1c4d4dbc64191eee3885",
+    "source_files": ["src/_path.ts"],
+    "test_files": ["test/index.spec.ts"],
+    "changed_files_count": 1,
+    "test_command": ["npx", "--no-install", "vitest", "run", "test/index.spec.ts"],
+    "summary": "fix(extname): handle inputs ending with dot (#203)"
+  },
+  {
+    "id": "ts_02_pathe_b52fcacc",
+    "repo": "unjs/pathe",
+    "language": "node",
+    "pr_or_issue_url": "https://github.com/unjs/pathe/commit/b52fcacc59717a1e4a8783d4bbfae7fa81b4db07",
+    "base_commit": "55a21be8a14b70ec67098d3f68f54a34f3796fd4",
+    "fix_commit": "b52fcacc59717a1e4a8783d4bbfae7fa81b4db07",
+    "source_files": ["src/_path.ts"],
+    "test_files": ["test/index.spec.ts"],
+    "changed_files_count": 1,
+    "test_command": ["npx", "--no-install", "vitest", "run", "test/index.spec.ts"],
+    "summary": "fix(resolve): preserve UNC prefix (#245) (#246)"
+  },
+  {
+    "id": "ts_03_defu_11ba0221",
+    "repo": "unjs/defu",
+    "language": "node",
+    "pr_or_issue_url": "https://github.com/unjs/defu/commit/11ba02213d4b1c6b02dd686041f75edc479c98e9",
+    "base_commit": "3942bfbbcaa72084bd4284846c83bd61ed7c8b29",
+    "fix_commit": "11ba02213d4b1c6b02dd686041f75edc479c98e9",
+    "source_files": ["src/defu.ts"],
+    "test_files": ["test/defu.test.ts"],
+    "changed_files_count": 1,
+    "test_command": ["npx", "--no-install", "vitest", "run", "test/defu.test.ts"],
+    "summary": "fix: ignore inherited enumerable properties"
+  },
+  {
+    "id": "ts_04_ufo_eb299454",
+    "repo": "unjs/ufo",
+    "language": "node",
+    "pr_or_issue_url": "https://github.com/unjs/ufo/commit/eb29945470c8629309764f026a36e7f477a9a1ff",
+    "base_commit": "5fb179d51384301ffb66b48e213863a27cadd1ff",
+    "fix_commit": "eb29945470c8629309764f026a36e7f477a9a1ff",
+    "source_files": ["src/utils.ts"],
+    "test_files": ["test/base.test.ts"],
+    "changed_files_count": 1,
+    "test_command": ["npx", "--no-install", "vitest", "run", "test/base.test.ts"],
+    "summary": "fix(withBase, withoutBase): prevent false prefix matches (#313)"
+  },
+  {
+    "id": "ts_05_defu_3942bfbb",
+    "repo": "unjs/defu",
+    "language": "node",
+    "pr_or_issue_url": "https://github.com/unjs/defu/commit/3942bfbbcaa72084bd4284846c83bd61ed7c8b29",
+    "base_commit": "d3ef16dabe861713192ba8679c5db8e0ac143f9b",
+    "fix_commit": "3942bfbbcaa72084bd4284846c83bd61ed7c8b29",
+    "source_files": ["src/defu.ts"],
+    "test_files": ["test/defu.test.ts"],
+    "changed_files_count": 1,
+    "test_command": ["npx", "--no-install", "vitest", "run", "test/defu.test.ts"],
+    "summary": "fix: prevent prototype pollution via __proto__ in defaults (#156)"
+  },
+  {
+    "id": "ts_06_nanoid_0b2cec58",
+    "repo": "ai/nanoid",
+    "language": "node",
+    "pr_or_issue_url": "https://github.com/ai/nanoid/commit/0b2cec58ffd5ddc45978bf75a3bab46f53c76128",
+    "base_commit": "ccb0e6ee5582eeb241ed3ea361eb98d5c5c7aea4",
+    "fix_commit": "0b2cec58ffd5ddc45978bf75a3bab46f53c76128",
+    "source_files": ["index.js"],
+    "test_files": ["test/index.test.js"],
+    "changed_files_count": 1,
+    "test_command": ["node", "--test", "--test-name-pattern=node", "test/index.test.js"],
+    "summary": "Fix non-integer size in customRandom() (#616)"
+  }
+]

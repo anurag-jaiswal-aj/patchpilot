@@ -1,0 +1,13 @@
+FROM node:22-slim
+
+RUN mkdir -p /workspace /quarantine /opt/patchpilot-deps /tmp/npm-cache \
+    && chown -R 1000:1000 /workspace /quarantine /opt/patchpilot-deps /tmp/npm-cache
+
+ENV HOME=/tmp \
+    CI=true \
+    NODE_ENV=test \
+    NO_COLOR=1 \
+    NPM_CONFIG_CACHE=/tmp/npm-cache
+
+WORKDIR /workspace
+USER 1000:1000

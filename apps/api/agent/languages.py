@@ -54,19 +54,29 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _NODE_FAIL_FILE_RE = re.compile(r"^\s*FAIL\s+(\S+)", re.MULTILINE)
 _NODE_CROSS_TEST_RE = re.compile(r"^\s*[×✕]\s+(.+?)\s*$", re.MULTILINE)
 _NODE_DOT_TEST_RE = re.compile(r"^\s*●\s+(.+?)\s*$", re.MULTILINE)
+_NODE_TAP_CROSS_RE = re.compile(
+    r"^\s*✖\s+(?!failing tests?:)(.+?)(?:\s+\(\d+(?:\.\d+)?ms\))?\s*$", re.MULTILINE
+)
+_NODE_TAP_NOT_OK_RE = re.compile(r"^\s*not ok\s+\d+\s*-\s*(.+?)\s*$", re.MULTILINE)
 _NODE_V8_FRAME_RE = re.compile(
     r"at\s+(?:.+?\s+\()?([^()\s]+?\.(?:[cm]?[jt]sx?)):(\d+):(\d+)\)?"
 )
 _NODE_ERROR_RE = re.compile(
-    r"\b(AssertionError|JestAssertionError|TypeError|ReferenceError|RangeError|SyntaxError|Error)\b"
+    r"\b(AssertionError|JestAssertionError|ERR_ASSERTION|TypeError|ReferenceError|"
+    r"RangeError|SyntaxError|Error)\b"
 )
+_SHELL_META_CHARS = frozenset({";", "|", "&", "`", "$", "<", ">", "\n", "\r", "\x00"})
+_NODE_TEST_FLAGS_DISALLOWED = frozenset(
+    {"-e", "--eval", "-p", "--print", "-r", "--require", "--loader", "--import"}
+)
+_NODE_BIN_PATHS = frozenset({"./node_modules/.bin/vitest", "./node_modules/.bin/jest"})
 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
-def _parse_package_json_deps(workspace_files: Mapping[str, str]) -> set[str]:
+def _parse_package_json_dict(workspace_files: Mapping[str, str]) -> Mapping[str, object]:
     raw = workspace_files.get("package.json")
     if not raw:
         for key, value in workspace_files.items():
@@ -74,13 +84,16 @@ def _parse_package_json_deps(workspace_files: Mapping[str, str]) -> set[str]:
                 raw = value
                 break
     if not raw:
-        return set()
+        return {}
     try:
         parsed = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
-        return set()
-    if not isinstance(parsed, Mapping):
-        return set()
+        return {}
+    return parsed if isinstance(parsed, Mapping) else {}
+
+
+def _parse_package_json_deps(workspace_files: Mapping[str, str]) -> set[str]:
+    parsed = _parse_package_json_dict(workspace_files)
     deps: set[str] = set()
     for section in ("dependencies", "devDependencies"):
         table = parsed.get(section)
@@ -89,6 +102,54 @@ def _parse_package_json_deps(workspace_files: Mapping[str, str]) -> set[str]:
                 if isinstance(name, str):
                     deps.add(name.strip().lower())
     return deps
+
+
+def _parse_package_test_script(workspace_files: Mapping[str, str]) -> str:
+    parsed = _parse_package_json_dict(workspace_files)
+    scripts = parsed.get("scripts")
+    if isinstance(scripts, Mapping):
+        raw_test = scripts.get("test")
+        if isinstance(raw_test, str):
+            return raw_test.strip().lower()
+    return ""
+
+
+def validate_node_test_command(command: Sequence[str]) -> list[str]:
+    """Validate Node/Vitest/Jest/node --test commands against injection and eval flags."""
+    cmd = list(command)
+    if not cmd:
+        raise ValueError("Node test command must not be empty")
+    for token in cmd:
+        if any(ch in _SHELL_META_CHARS for ch in token):
+            raise ValueError(f"Disallowed shell character in command token: {token!r}")
+    head = cmd[0]
+    if head == "node":
+        if len(cmd) < 2 or "--test" not in cmd[1:]:
+            raise ValueError(
+                "Only 'node --test ...' is permitted for direct node execution "
+                "(node -e/-p/--eval/--require are forbidden)"
+            )
+        for token in cmd[1:]:
+            flag = token.split("=", 1)[0]
+            if flag in _NODE_TEST_FLAGS_DISALLOWED:
+                raise ValueError(f"Disallowed node flag in test command: {token!r}")
+            if ".." in token.split("/") or token.startswith("/"):
+                raise ValueError(f"Unsafe path argument in node --test command: {token!r}")
+        return cmd
+    if head == "npm":
+        if cmd not in (["npm", "test"], ["npm", "run", "test"]):
+            raise ValueError(f"Only 'npm test' is allowed for npm commands, got {cmd!r}")
+        return cmd
+    if head == "npx":
+        idx = 1
+        if idx < len(cmd) and cmd[idx] == "--no-install":
+            idx += 1
+        if idx >= len(cmd) or cmd[idx] not in {"vitest", "jest"}:
+            raise ValueError("Only 'npx [--no-install] vitest|jest ...' commands are allowed")
+        return cmd
+    if head in _NODE_BIN_PATHS:
+        return cmd
+    raise ValueError(f"Unsupported Node command: {head!r}")
 
 
 def _command_language_hint(command: Sequence[str] | None) -> LanguageId | None:
@@ -166,7 +227,8 @@ def detect_language(
         k.endswith(".py") and is_python_test_path(k) for k in workspace_files
     )
     deps = _parse_package_json_deps(workspace_files)
-    if "vitest" in deps or "jest" in deps:
+    test_script = _parse_package_test_script(workspace_files)
+    if "vitest" in deps or "jest" in deps or "node --test" in test_script:
         return "node"
     if not has_pyproject and not has_py_tests:
         return "node"
@@ -284,6 +346,8 @@ class NodeJsTsAdapter(LanguageAdapter):
             return ["npx", "--no-install", "vitest", "run"]
         if "jest" in deps:
             return ["npx", "--no-install", "jest", "--ci"]
+        if "node --test" in _parse_package_test_script(workspace_files):
+            return ["node", "--test"]
         return ["npx", "--no-install", "vitest", "run"]
 
     def build_repro_command(self, report: FailureReport, triage: TriageResult) -> list[str]:
@@ -334,6 +398,14 @@ class NodeJsTsAdapter(LanguageAdapter):
             label = " ".join(match.group(1).split())
             if label:
                 items.add(f"test:{label}")
+        for match in _NODE_TAP_CROSS_RE.finditer(combined):
+            label = " ".join(match.group(1).split())
+            if label:
+                items.add(f"test:{label}")
+        for match in _NODE_TAP_NOT_OK_RE.finditer(combined):
+            label = " ".join(match.group(1).split())
+            if label:
+                items.add(f"test:{label}")
 
         if items:
             return sorted(items)
@@ -364,9 +436,23 @@ class NodeJsTsAdapter(LanguageAdapter):
         matched_exception = bool(expected_exception) and expected_exception.lower() in lower_out
         if (
             not matched_exception
-            and expected_exception.lower() in {"assertionerror", "jestassertionerror", "error"}
-            and ("fail " in lower_out or "× " in cleaned or "✕ " in cleaned or "● " in cleaned)
-            and ("expect(" in lower_out or "expected" in lower_out or "received" in lower_out)
+            and expected_exception.lower()
+            in {"assertionerror", "jestassertionerror", "err_assertion", "error"}
+            and (
+                "fail " in lower_out
+                or "× " in cleaned
+                or "✕ " in cleaned
+                or "● " in cleaned
+                or "✖ " in cleaned
+                or "not ok " in lower_out
+            )
+            and (
+                "expect(" in lower_out
+                or "expected" in lower_out
+                or "received" in lower_out
+                or "actual" in lower_out
+                or "err_assertion" in lower_out
+            )
         ):
             matched_exception = True
 

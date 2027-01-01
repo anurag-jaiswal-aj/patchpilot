@@ -222,3 +222,94 @@ def test_legacy_python_proof_bundle_without_language_still_verifies() -> None:
     bundle = ProofBundle.model_validate(legacy_payload)
     assert bundle.reproduction.language is None
     assert verify_proof_bundle(bundle) is True
+
+
+def test_tsconfig_jsonc_paths_and_baseurl_import_resolution() -> None:
+    from retrieval.import_graph import resolve_local_imports
+
+    ws = {
+        "tsconfig.json": """{
+            // Line comment with URL https://example.com
+            "compilerOptions": {
+                "baseUrl": ".", /* block comment */
+                "paths": {
+                    "@/*": ["src/*"],
+                    "~/lib/*": ["lib/*"],
+                },
+            }
+        }""",
+        "src/app.ts": (
+            'import { fmt } from "@/utils/foo";\n'
+            'import { helper } from "~/lib/bar.js";\n'
+            'import { shared } from "src/shared";\n'
+            'import { ok } from "./local";\n'
+        ),
+        "src/utils/foo.ts": "export const fmt = (s: string) => s;\n",
+        "lib/bar.ts": "export const helper = () => 1;\n",
+        "src/shared/index.ts": "export const shared = true;\n",
+        "src/local.ts": "export const ok = true;\n",
+    }
+    resolved = resolve_local_imports("src/app.ts", ws["src/app.ts"], ws, "node")
+    assert resolved == [
+        "src/utils/foo.ts",
+        "lib/bar.ts",
+        "src/shared/index.ts",
+        "src/local.ts",
+    ]
+
+
+def test_node_builtin_test_runner_detection_validation_and_signatures() -> None:
+    from agent.languages import validate_node_test_command
+
+    pkg = json.dumps({"name": "pure-node", "scripts": {"test": "node --test"}})
+    assert detect_language({"package.json": pkg}) == "node"
+    assert get_language_adapter("node").default_test_command({"package.json": pkg}) == [
+        "node",
+        "--test",
+    ]
+    assert validate_node_test_command(["node", "--test", "tests/calc.test.js"]) == [
+        "node",
+        "--test",
+        "tests/calc.test.js",
+    ]
+    for bad in (
+        ["node", "-e", "process.exit(0)"],
+        ["node", "--eval", "console.log(1)"],
+        ["node", "-p", "1+1"],
+        ["node", "--test", "--require", "evil.js"],
+        ["node", "--test", "../escape.test.js"],
+        ["node", "--test", "a.test.js; rm -rf /"],
+    ):
+        with pytest.raises(ValueError):
+            validate_node_test_command(bad)
+
+    node_out = """
+✖ adds two numbers cleanly (2.4ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  1 !== 2
+    at TestContext.<anonymous> (/workspace/tests/calc.test.js:6:10)
+not ok 1 - adds two numbers cleanly
+"""
+    triage = TriageResult(
+        exception_type="AssertionError",
+        error_message_snippet="1 !== 2",
+        failing_test_id="tests/calc.test.js::adds two numbers cleanly",
+        suspected_files=["src/calc.js"],
+        summary="Off by one",
+    )
+    report = FailureReport(
+        fixture_id="node_tap",
+        raw_trace=node_out,
+        test_command=["node", "--test"],
+    )
+    adapter = get_language_adapter("node")
+    assert adapter.build_repro_command(report, triage) == [
+        "node",
+        "--test",
+        "tests/calc.test.js",
+    ]
+    matched_exc, matched_test, _ = adapter.matches_failure_signature(node_out, triage, report)
+    assert matched_exc is True
+    assert matched_test is True
+    sig = extract_failure_signature(triage, node_out, "", language="node")
+    assert any("adds two numbers cleanly" in item for item in sig)

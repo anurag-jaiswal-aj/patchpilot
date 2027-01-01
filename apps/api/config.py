@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     sandbox_provider: Literal["docker", "e2b", "vercel", "ci_runner"] = "docker"
     sandbox_image: str = "patchpilot-sandbox:py313"
+    docker_node_sandbox_image: str = "patchpilot-sandbox:node22"
     sandbox_mem_limit: str = "256m"
     sandbox_nano_cpus: int = Field(default=500_000_000, gt=0)
     sandbox_pids_limit: int = Field(default=64, gt=0)

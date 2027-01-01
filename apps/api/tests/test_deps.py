@@ -206,3 +206,25 @@ def test_extract_node_dependency_plan_auto_adds_vitest_and_caps_at_25() -> None:
     small_plan = extract_node_dependency_plan({"package.json": json.dumps({"dependencies": {}})})
     assert small_plan.packages == ("vitest",)
 
+    # Pure node --test skips auto-appending vitest so zero-dep repos stay instant.
+    tap_plan = extract_node_dependency_plan(
+        {"package.json": json.dumps({"name": "tap-pkg", "scripts": {"test": "node --test"}})},
+        command=["node", "--test"],
+    )
+    assert tap_plan.packages == ()
+
+
+def test_detect_native_addon_failure_reports_actionable_warning() -> None:
+    from sandbox.deps import detect_native_addon_failure
+
+    err = (
+        "Error: Could not locate the bindings file. Tried: "
+        "/workspace/node_modules/better-sqlite3/build/Release/better_sqlite3.node"
+    )
+    warning = detect_native_addon_failure(err)
+    assert warning is not None
+    assert "better-sqlite3" in warning
+    assert "--ignore-scripts" in warning
+
+    assert detect_native_addon_failure("AssertionError: expected 1 to equal 2") is None
+
