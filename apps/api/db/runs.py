@@ -35,6 +35,7 @@ class RunSummary(BaseModel):
 
 class RunRecord(RunSummary):
     patched_files: dict[str, str] = Field(default_factory=dict)
+    proof_bundle_json: dict[str, Any] | None = None
 
 
 class RunEventRecord(BaseModel):
@@ -77,6 +78,7 @@ class RunRepository(ABC):
         risk_reasons: list[str] | Any = _UNSET,
         final_diff: str | Any = _UNSET,
         patched_files: dict[str, str] | Any = _UNSET,
+        proof_bundle_json: dict[str, Any] | None | Any = _UNSET,
         pr_url: str | None | Any = _UNSET,
         reviewer_note: str | None | Any = _UNSET,
         abort_reason: str | None | Any = _UNSET,
@@ -186,6 +188,7 @@ class InMemoryRunRepository(RunRepository):
         risk_reasons: list[str] | Any = _UNSET,
         final_diff: str | Any = _UNSET,
         patched_files: dict[str, str] | Any = _UNSET,
+        proof_bundle_json: dict[str, Any] | None | Any = _UNSET,
         pr_url: str | None | Any = _UNSET,
         reviewer_note: str | None | Any = _UNSET,
         abort_reason: str | None | Any = _UNSET,
@@ -202,6 +205,7 @@ class InMemoryRunRepository(RunRepository):
                 ("risk_reasons", risk_reasons),
                 ("final_diff", final_diff),
                 ("patched_files", patched_files),
+                ("proof_bundle_json", proof_bundle_json),
                 ("pr_url", pr_url),
                 ("reviewer_note", reviewer_note),
                 ("abort_reason", abort_reason),
@@ -270,7 +274,7 @@ class InMemoryRunRepository(RunRepository):
 _RUN_SELECT_COLUMNS = """
     id, status, fixture_id, repo_url, risk_level, risk_reasons,
     final_diff, pr_url, reviewer_note, abort_reason, usage_json,
-    patched_files, created_at, updated_at
+    patched_files, proof_bundle_json, created_at, updated_at
 """
 
 
@@ -288,8 +292,9 @@ def _row_to_run(row: tuple[Any, ...]) -> RunRecord:
         abort_reason=str(row[9]) if row[9] is not None else None,
         usage_json=list(row[10] or []),
         patched_files=dict(row[11] or {}),
-        created_at=row[12],
-        updated_at=row[13],
+        proof_bundle_json=dict(row[12]) if isinstance(row[12], dict) else None,
+        created_at=row[13],
+        updated_at=row[14],
     )
 
 
@@ -328,10 +333,14 @@ class PostgresRunRepository(RunRepository):
                     abort_reason TEXT,
                     usage_json JSONB NOT NULL DEFAULT '[]'::jsonb,
                     patched_files JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    proof_bundle_json JSONB,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
                 """
+            )
+            cur.execute(
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS proof_bundle_json JSONB"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS runs_created_at_idx ON runs (created_at DESC)"
@@ -423,6 +432,7 @@ class PostgresRunRepository(RunRepository):
         risk_reasons: list[str] | Any = _UNSET,
         final_diff: str | Any = _UNSET,
         patched_files: dict[str, str] | Any = _UNSET,
+        proof_bundle_json: dict[str, Any] | None | Any = _UNSET,
         pr_url: str | None | Any = _UNSET,
         reviewer_note: str | None | Any = _UNSET,
         abort_reason: str | None | Any = _UNSET,
@@ -445,6 +455,12 @@ class PostgresRunRepository(RunRepository):
         if patched_files is not _UNSET:
             assignments.append("patched_files = %s::jsonb")
             params.append(json.dumps(patched_files))
+        if proof_bundle_json is not _UNSET:
+            if proof_bundle_json is None:
+                assignments.append("proof_bundle_json = NULL")
+            else:
+                assignments.append("proof_bundle_json = %s::jsonb")
+                params.append(json.dumps(proof_bundle_json))
         if pr_url is not _UNSET:
             assignments.append("pr_url = %s")
             params.append(pr_url)

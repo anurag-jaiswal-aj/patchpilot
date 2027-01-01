@@ -7,7 +7,7 @@ from typing import Literal
 
 import pytest
 
-from agent.graph import _wrap_untrusted
+from agent.auditor import wrap_untrusted as _wrap_untrusted
 from agent.router import LLMRouter, RouterError
 from agent.schemas import (
     AgentRunResult,

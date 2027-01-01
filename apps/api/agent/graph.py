@@ -3,23 +3,32 @@ from __future__ import annotations
 import difflib
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from agent.auditor import audit_patch, wrap_untrusted
+from agent.policy import (
+    LoadedPolicy,
+    is_policy_file,
+    load_policy_from_workspace,
+    matches_any_glob,
+)
 from agent.risk_gate import assess_patch_risk
 from agent.router import BudgetExceededError, RouterError, StructuredLLMClient
 from agent.schemas import (
     AgentRunResult,
+    AuditVerdict,
     FailureReport,
     FileEdit,
     LLMUsageRecord,
     ModelTask,
     PatchAttemptRecord,
     PatchProposal,
+    ProofBundle,
     ReproductionResult,
     RetrievedFile,
     RiskAssessment,
@@ -29,6 +38,7 @@ from agent.schemas import (
     VerificationResult,
 )
 from config import Settings
+from integrations.proof_bundle import build_proof_bundle
 from observability.langfuse_tracer import NoOpTracer, RunTracer
 from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
 from retrieval.schemas import RetrievalDiagnostics
@@ -55,17 +65,13 @@ _PATCH_SYSTEM = (
 )
 
 
-def _wrap_untrusted(text: str) -> str:
-    sanitized = text.replace("</untrusted_test_output>", "</untrusted_test_output_escaped>")
-    return f"<untrusted_test_output>\n{sanitized.strip()}\n</untrusted_test_output>"
-
-# patch + verify + risk_gate must all fit within remaining step budget.
-_MIN_STEPS_FOR_PATCH_CYCLE = 3
+# patch + verify + audit + risk_gate must all fit within remaining step budget.
+_MIN_STEPS_FOR_PATCH_CYCLE = 4
 
 
 @dataclass(frozen=True)
 class BudgetConfig:
-    max_steps: int = 10
+    max_steps: int = 11
     max_patch_retries: int = 3
     max_wall_clock_seconds: float = 120.0
     sandbox_timeout_seconds: int = 60
@@ -92,11 +98,15 @@ class GraphState(TypedDict, total=False):
     retrieved_files: list[RetrievedFile]
     retrieval_diagnostics: RetrievalDiagnostics | None
     reproduction: ReproductionResult | None
+    repro_command: list[str]
     current_patch: PatchProposal | None
     current_diff: str
     patched_files: dict[str, str]
     verification: VerificationResult | None
+    audit_verdict: AuditVerdict | None
     risk_assessment: RiskAssessment | None
+    proof_bundle: ProofBundle | None
+    loaded_policy: LoadedPolicy
     history: list[PatchAttemptRecord]
     usage: list[LLMUsageRecord]
     abort_reason: str | None
@@ -112,7 +122,10 @@ def is_test_path(rel_path: str) -> bool:
 
 
 def validate_patch_edits(
-    edits: list[FileEdit], workspace_files: Mapping[str, str]
+    edits: list[FileEdit],
+    workspace_files: Mapping[str, str],
+    *,
+    forbidden_paths: Sequence[str] = (),
 ) -> dict[str, str]:
     patched: dict[str, str] = {}
     for edit in edits:
@@ -124,6 +137,14 @@ def validate_patch_edits(
             raise ValueError(f"Edit target does not exist in workspace: {normalized}")
         if is_test_path(normalized):
             raise ValueError(f"Refusing to modify test file: {normalized}")
+        if is_policy_file(normalized):
+            raise ValueError(f"Refusing to modify policy file: {normalized}")
+        if forbidden_paths:
+            matched = matches_any_glob(normalized, forbidden_paths)
+            if matched is not None:
+                raise ValueError(
+                    f"Refusing to modify forbidden path: {normalized} (matched {matched})"
+                )
         if normalized in patched:
             raise ValueError(f"Duplicate edit target in proposal: {normalized}")
         patched[normalized] = edit.updated_content
@@ -187,10 +208,10 @@ def _format_patch_prompt(
         f"Expected exception: {triage.exception_type}",
         "",
         "## Reproduced Sandbox Failure Output",
-        _wrap_untrusted(reproduction.stdout),
+        wrap_untrusted(reproduction.stdout),
     ]
     if reproduction.stderr.strip():
-        sections.extend(["### stderr", _wrap_untrusted(reproduction.stderr)])
+        sections.extend(["### stderr", wrap_untrusted(reproduction.stderr)])
 
     sections.extend(["", "## Relevant Files"])
     for item in retrieved:
@@ -209,9 +230,9 @@ def _format_patch_prompt(
             if record.error:
                 sections.append(f"Validation error: {record.error}")
             if record.verify_stdout.strip():
-                sections.extend(["Verification stdout:", _wrap_untrusted(record.verify_stdout)])
+                sections.extend(["Verification stdout:", wrap_untrusted(record.verify_stdout)])
             if record.verify_stderr.strip():
-                sections.extend(["Verification stderr:", _wrap_untrusted(record.verify_stderr)])
+                sections.extend(["Verification stderr:", wrap_untrusted(record.verify_stderr)])
 
     return "\n".join(sections)
 
@@ -225,10 +246,19 @@ def build_graph(
     clock: Callable[[], float] = time.monotonic,
     on_event: EventCallback | None = None,
     tracer: RunTracer | None = None,
+    flaky_check: bool = False,
+    sandbox_provider: str = "docker",
+    network_disabled: bool = True,
 ) -> Any:
     cfg = budget or BudgetConfig()
     active_retriever: CodeRetriever = retriever or HybridCodeRetriever()
     active_tracer: RunTracer = tracer or NoOpTracer()
+
+    def _effective_max_retries(state: GraphState) -> int:
+        loaded = state.get("loaded_policy")
+        if loaded is None:
+            return cfg.max_patch_retries
+        return min(cfg.max_patch_retries, loaded.policy.max_retries)
 
     def _emit(event_type: str, payload: dict[str, Any]) -> None:
         if on_event is not None:
@@ -263,7 +293,7 @@ def build_graph(
         usage = list(state.get("usage", []))
         prompt = (
             f"Fixture ID: {report.fixture_id}\n"
-            f"Failure traceback:\n{_wrap_untrusted(report.raw_trace)}"
+            f"Failure traceback:\n{wrap_untrusted(report.raw_trace)}"
         )
         try:
             response = router.generate_structured(
@@ -455,6 +485,118 @@ def build_graph(
                 "abort_reason": repro.reason,
             }
 
+        loaded_policy = state["loaded_policy"]
+        required_repro_runs = max(
+            loaded_policy.policy.flaky_check_runs,
+            2 if flaky_check else 1,
+        )
+        flaky_checks_passed = 1
+        if required_repro_runs >= 2:
+            try:
+                timeout_2 = _remaining_sandbox_timeout(
+                    state["deadline"], clock, cfg.sandbox_timeout_seconds
+                )
+            except BudgetExceededError as exc:
+                return {
+                    "steps": steps,
+                    "repro_command": repro_cmd,
+                    "status": RunStatus.BUDGET_EXCEEDED,
+                    "abort_reason": str(exc),
+                }
+            result_2 = sandbox.run(state["workspace_files"], repro_cmd, timeout_seconds=timeout_2)
+            if result_2.timed_out:
+                repro = ReproductionResult(
+                    reproduced=False,
+                    exit_code=result_2.exit_code,
+                    matched_exception=False,
+                    matched_test_id=False,
+                    stdout=result_2.stdout,
+                    stderr=result_2.stderr,
+                    timed_out=True,
+                    reason="Second reproduction check timed out inside sandbox",
+                    flaky_checks_passed=0,
+                )
+                _emit(
+                    "node.completed",
+                    {"node": "reproduce", "step": steps, "reproduced": False, "timed_out": True},
+                )
+                return {
+                    "steps": steps,
+                    "repro_command": repro_cmd,
+                    "reproduction": repro,
+                    "status": RunStatus.REPRODUCTION_FAILED,
+                    "abort_reason": repro.reason,
+                }
+            if result_2.exit_code == 0:
+                repro = ReproductionResult(
+                    reproduced=False,
+                    exit_code=0,
+                    matched_exception=False,
+                    matched_test_id=False,
+                    stdout=result_2.stdout,
+                    stderr=result_2.stderr,
+                    timed_out=False,
+                    reason=(
+                        "Flaky test detected: failed on reproduction run #1 "
+                        "but passed on run #2"
+                    ),
+                    flaky_checks_passed=0,
+                )
+                _emit(
+                    "node.completed",
+                    {
+                        "node": "reproduce",
+                        "step": steps,
+                        "reproduced": False,
+                        "flaky": True,
+                        "exit_code": 0,
+                    },
+                )
+                return {
+                    "steps": steps,
+                    "repro_command": repro_cmd,
+                    "reproduction": repro,
+                    "status": RunStatus.FLAKY_TEST,
+                    "abort_reason": repro.reason,
+                }
+            combined_2 = f"{result_2.stdout}\n{result_2.stderr}"
+            matched_exc_2, _matched_test_2, expected_exc_2 = _signature_matches(
+                combined_2, triage, report
+            )
+            if not matched_exc_2:
+                repro = ReproductionResult(
+                    reproduced=False,
+                    exit_code=result_2.exit_code,
+                    matched_exception=False,
+                    matched_test_id=False,
+                    stdout=result_2.stdout,
+                    stderr=result_2.stderr,
+                    timed_out=False,
+                    reason=(
+                        "Flaky test detected: run #1 matched "
+                        f"{expected_exc_2!r} but run #2 failed with a different error"
+                    ),
+                    flaky_checks_passed=0,
+                )
+                _emit(
+                    "node.completed",
+                    {
+                        "node": "reproduce",
+                        "step": steps,
+                        "reproduced": False,
+                        "flaky": True,
+                        "exit_code": result_2.exit_code,
+                    },
+                )
+                return {
+                    "steps": steps,
+                    "repro_command": repro_cmd,
+                    "reproduction": repro,
+                    "status": RunStatus.FLAKY_TEST,
+                    "abort_reason": repro.reason,
+                }
+            flaky_checks_passed = 2
+
         repro = ReproductionResult(
             reproduced=True,
             exit_code=result.exit_code,
@@ -464,6 +606,7 @@ def build_graph(
             stderr=result.stderr,
             timed_out=False,
             reason="Exact failure reproduced inside isolated sandbox",
+            flaky_checks_passed=flaky_checks_passed,
         )
         _emit(
             "node.completed",
@@ -472,9 +615,10 @@ def build_graph(
                 "step": steps,
                 "reproduced": True,
                 "exit_code": result.exit_code,
+                "flaky_checks_passed": flaky_checks_passed,
             },
         )
-        return {"steps": steps, "reproduction": repro}
+        return {"steps": steps, "repro_command": repro_cmd, "reproduction": repro}
 
     def patch_node(state: GraphState) -> dict[str, Any]:
         reproduction = state.get("reproduction")
@@ -491,10 +635,11 @@ def build_graph(
             return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
 
         attempts = state.get("patch_attempts", 0)
-        if attempts >= cfg.max_patch_retries:
+        eff_max_retries = _effective_max_retries(state)
+        if attempts >= eff_max_retries:
             return {
                 "status": RunStatus.MAX_RETRIES_EXCEEDED,
-                "abort_reason": f"Reached max patch retries ({cfg.max_patch_retries})",
+                "abort_reason": f"Reached max patch retries ({eff_max_retries})",
             }
 
         steps = state.get("steps", 0) + 1
@@ -552,8 +697,13 @@ def build_graph(
 
         usage.append(response.usage)
         proposal = response.parsed
+        loaded_policy = state["loaded_policy"]
         try:
-            patched_files = validate_patch_edits(proposal.edits, state["workspace_files"])
+            patched_files = validate_patch_edits(
+                proposal.edits,
+                state["workspace_files"],
+                forbidden_paths=loaded_policy.policy.forbidden_paths,
+            )
         except ValueError as exc:
             history.append(
                 PatchAttemptRecord(
@@ -670,6 +820,67 @@ def build_graph(
             updates["status"] = RunStatus.VERIFIED
         return updates
 
+    def audit_node(state: GraphState) -> dict[str, Any]:
+        budget_error = _check_entry_budget(state)
+        if budget_error:
+            return {"status": RunStatus.BUDGET_EXCEEDED, "abort_reason": budget_error}
+
+        steps = state.get("steps", 0) + 1
+        _emit("node.started", {"node": "audit", "step": steps})
+        loaded_policy = state["loaded_policy"]
+        usage = list(state.get("usage", []))
+
+        if not loaded_policy.policy.enable_cross_model_audit:
+            verdict = AuditVerdict(
+                approved=True,
+                severity="LOW",
+                findings=[],
+                auditor_provider="none",
+                auditor_model="none",
+                skipped=True,
+                skip_reason="Cross-model audit disabled by policy",
+            )
+            _emit(
+                "node.completed",
+                {
+                    "node": "audit",
+                    "step": steps,
+                    "ok": True,
+                    "skipped": True,
+                    "skip_reason": verdict.skip_reason,
+                },
+            )
+            return {"steps": steps, "audit_verdict": verdict}
+
+        verdict, audit_usage = audit_patch(
+            router=router,
+            report=state["report"],
+            triage=state.get("triage"),
+            reproduction=state.get("reproduction"),
+            unified_diff=state.get("current_diff", ""),
+            usage=usage,
+            deadline=state["deadline"],
+        )
+        if audit_usage is not None:
+            usage.append(audit_usage)
+
+        _emit(
+            "node.completed",
+            {
+                "node": "audit",
+                "step": steps,
+                "ok": not verdict.skipped,
+                "approved": verdict.approved,
+                "severity": verdict.severity,
+                "auditor_provider": verdict.auditor_provider,
+                "auditor_model": verdict.auditor_model,
+                "skipped": verdict.skipped,
+                "skip_reason": verdict.skip_reason,
+                "findings_count": len(verdict.findings),
+            },
+        )
+        return {"steps": steps, "audit_verdict": verdict, "usage": usage}
+
     def risk_gate_node(state: GraphState) -> dict[str, Any]:
         budget_error = _check_entry_budget(state)
         if budget_error:
@@ -678,12 +889,53 @@ def build_graph(
         steps = state.get("steps", 0) + 1
         _emit("node.started", {"node": "risk_gate", "step": steps})
         patched_files = state.get("patched_files", {})
-        assessment = assess_patch_risk(state.get("current_diff", ""), list(patched_files.keys()))
+        loaded_policy = state["loaded_policy"]
+        audit_verdict = state.get("audit_verdict")
+        current_diff = state.get("current_diff", "")
+        assessment = assess_patch_risk(
+            current_diff,
+            list(patched_files.keys()),
+            policy=loaded_policy.policy,
+            policy_warnings=loaded_policy.warnings,
+            audit_verdict=audit_verdict,
+        )
         next_status = (
             RunStatus.AWAITING_APPROVAL
             if assessment.level == RiskLevel.HIGH
             else RunStatus.READY_FOR_PR
         )
+
+        proof_bundle: ProofBundle | None = None
+        reproduction = state.get("reproduction")
+        verification = state.get("verification")
+        if reproduction is not None and verification is not None:
+            effective_verdict = audit_verdict or AuditVerdict(
+                approved=True,
+                severity="LOW",
+                findings=[],
+                auditor_provider="none",
+                auditor_model="none",
+                skipped=True,
+                skip_reason="Audit verdict unavailable",
+            )
+            proof_bundle = build_proof_bundle(
+                repro_command=state.get("repro_command") or state["report"].test_command,
+                verify_command=state["report"].test_command,
+                reproduction=reproduction,
+                verification=verification,
+                unified_diff=current_diff,
+                loaded_policy=loaded_policy,
+                risk_assessment=assessment,
+                audit_verdict=effective_verdict,
+                steps_used=steps,
+                max_steps=cfg.max_steps,
+                patch_attempts=state.get("patch_attempts", 0),
+                elapsed_seconds=max(0.0, clock() - state["started_at"]),
+                usage=state.get("usage", []),
+                sandbox_provider=sandbox_provider,
+                network_disabled=network_disabled,
+            )
+
         _emit(
             "risk_gate.evaluated",
             {
@@ -695,11 +947,15 @@ def build_graph(
                 "files_touched": assessment.files_touched,
                 "lines_added": assessment.lines_added,
                 "lines_deleted": assessment.lines_deleted,
+                "policy_source": loaded_policy.source,
+                "audit_severity": audit_verdict.severity if audit_verdict else None,
+                "proof_bundle_sha256": proof_bundle.bundle_sha256 if proof_bundle else None,
             },
         )
         return {
             "steps": steps,
             "risk_assessment": assessment,
+            "proof_bundle": proof_bundle,
             "status": next_status,
         }
 
@@ -724,13 +980,13 @@ def build_graph(
     def _after_patch(state: GraphState) -> Literal["verify", "__end__"]:
         return "__end__" if state.get("status") != RunStatus.RUNNING else "verify"
 
-    def _after_verify(state: GraphState) -> Literal["risk_gate", "patch", "__end__"]:
+    def _after_verify(state: GraphState) -> Literal["audit", "patch", "__end__"]:
         status = state.get("status")
         if status == RunStatus.VERIFIED:
-            return "risk_gate"
+            return "audit"
         if status != RunStatus.RUNNING:
             return "__end__"
-        if state.get("patch_attempts", 0) >= cfg.max_patch_retries:
+        if state.get("patch_attempts", 0) >= _effective_max_retries(state):
             return "__end__"
         if clock() >= state["deadline"]:
             return "__end__"
@@ -738,12 +994,16 @@ def build_graph(
             return "__end__"
         return "patch"
 
+    def _after_audit(state: GraphState) -> Literal["risk_gate", "__end__"]:
+        return "risk_gate" if state.get("status") == RunStatus.VERIFIED else "__end__"
+
     workflow = StateGraph(GraphState)
     workflow.add_node("ingest", ingest_node)
     workflow.add_node("retrieve", retrieve_node)
     workflow.add_node("reproduce", reproduce_node)
     workflow.add_node("patch", patch_node)
     workflow.add_node("verify", verify_node)
+    workflow.add_node("audit", audit_node)
     workflow.add_node("risk_gate", risk_gate_node)
 
     workflow.add_edge(START, "ingest")
@@ -756,16 +1016,25 @@ def build_graph(
     workflow.add_conditional_edges(
         "verify",
         _after_verify,
-        {"risk_gate": "risk_gate", "patch": "patch", END: END},
+        {"audit": "audit", "patch": "patch", END: END},
+    )
+    workflow.add_conditional_edges(
+        "audit",
+        _after_audit,
+        {"risk_gate": "risk_gate", END: END},
     )
     workflow.add_edge("risk_gate", END)
 
     return workflow.compile()
 
 
-def _finalize_status(final_state: Mapping[str, Any], budget: BudgetConfig, now: float) -> tuple[
-    RunStatus, str | None
-]:
+def _finalize_status(
+    final_state: Mapping[str, Any],
+    budget: BudgetConfig,
+    now: float,
+    *,
+    effective_max_retries: int | None = None,
+) -> tuple[RunStatus, str | None]:
     status: RunStatus = final_state.get("status", RunStatus.RUNNING)
     abort_reason: str | None = final_state.get("abort_reason")
     if status != RunStatus.RUNNING:
@@ -773,10 +1042,13 @@ def _finalize_status(final_state: Mapping[str, Any], budget: BudgetConfig, now: 
     steps = int(final_state.get("steps", 0))
     patch_attempts = int(final_state.get("patch_attempts", 0))
     deadline = float(final_state.get("deadline", now))
-    if patch_attempts >= budget.max_patch_retries:
+    max_retries = (
+        effective_max_retries if effective_max_retries is not None else budget.max_patch_retries
+    )
+    if patch_attempts >= max_retries:
         return (
             RunStatus.MAX_RETRIES_EXCEEDED,
-            f"Reached max patch retries ({budget.max_patch_retries})",
+            f"Reached max patch retries ({max_retries})",
         )
     if now >= deadline:
         return (
@@ -804,8 +1076,13 @@ def run_remediation(
     on_event: EventCallback | None = None,
     tracer: RunTracer | None = None,
     run_id: str | None = None,
+    flaky_check: bool = False,
+    sandbox_provider: str = "docker",
+    network_disabled: bool = True,
 ) -> AgentRunResult:
     cfg = budget or BudgetConfig()
+    loaded_policy = load_policy_from_workspace(workspace_files)
+    effective_max_retries = min(cfg.max_patch_retries, loaded_policy.policy.max_retries)
     active_tracer: RunTracer = tracer or NoOpTracer()
     started_at = clock()
     deadline = started_at + cfg.max_wall_clock_seconds
@@ -817,6 +1094,9 @@ def run_remediation(
         clock=clock,
         on_event=on_event,
         tracer=active_tracer,
+        flaky_check=flaky_check,
+        sandbox_provider=sandbox_provider,
+        network_disabled=network_disabled,
     )
 
     initial_state: GraphState = {
@@ -831,11 +1111,15 @@ def run_remediation(
         "retrieved_files": [],
         "retrieval_diagnostics": None,
         "reproduction": None,
+        "repro_command": list(report.test_command),
         "current_patch": None,
         "current_diff": "",
         "patched_files": {},
         "verification": None,
+        "audit_verdict": None,
         "risk_assessment": None,
+        "proof_bundle": None,
+        "loaded_policy": loaded_policy,
         "history": [],
         "usage": [],
         "abort_reason": None,
@@ -854,7 +1138,9 @@ def run_remediation(
     finally:
         active_tracer.flush()
     now = clock()
-    status, abort_reason = _finalize_status(final_state, cfg, now)
+    status, abort_reason = _finalize_status(
+        final_state, cfg, now, effective_max_retries=effective_max_retries
+    )
 
     return AgentRunResult(
         fixture_id=report.fixture_id,
@@ -867,7 +1153,10 @@ def run_remediation(
         final_diff=str(final_state.get("current_diff", "")),
         patched_files=dict(final_state.get("patched_files", {})),
         verification=final_state.get("verification"),
+        audit_verdict=final_state.get("audit_verdict"),
         risk_assessment=final_state.get("risk_assessment"),
+        proof_bundle=final_state.get("proof_bundle"),
+        policy_source=loaded_policy.source,
         history=list(final_state.get("history", [])),
         usage=list(final_state.get("usage", [])),
         retrieval_diagnostics=final_state.get("retrieval_diagnostics"),

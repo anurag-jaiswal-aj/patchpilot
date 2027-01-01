@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent.policy import PolicySource
 from retrieval.schemas import RetrievalDiagnostics
 
 
 class ModelTask(StrEnum):
     TRIAGE = "triage"
     PATCH = "patch"
+    AUDIT = "audit"
 
 
 class RiskLevel(StrEnum):
@@ -27,6 +30,7 @@ class RunStatus(StrEnum):
     PR_OPENED = "PR_OPENED"
     REJECTED = "REJECTED"
     REPRODUCTION_FAILED = "REPRODUCTION_FAILED"
+    FLAKY_TEST = "FLAKY_TEST"
     PATCH_FAILED = "PATCH_FAILED"
     MAX_RETRIES_EXCEEDED = "MAX_RETRIES_EXCEEDED"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
@@ -40,6 +44,7 @@ TERMINAL_OR_PAUSED_STATUSES = frozenset(
         RunStatus.PR_OPENED,
         RunStatus.REJECTED,
         RunStatus.REPRODUCTION_FAILED,
+        RunStatus.FLAKY_TEST,
         RunStatus.PATCH_FAILED,
         RunStatus.MAX_RETRIES_EXCEEDED,
         RunStatus.BUDGET_EXCEEDED,
@@ -94,6 +99,7 @@ class ReproductionResult(BaseModel):
     stderr: str
     timed_out: bool
     reason: str
+    flaky_checks_passed: int = 0
 
 
 class FileEdit(BaseModel):
@@ -170,6 +176,88 @@ class LLMUsageRecord(BaseModel):
     latency_seconds: float = 0.0
 
 
+class AuditLLMOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    approved: bool = Field(
+        description="True only if the diff is minimal, safe, and free of regressions."
+    )
+    severity: Literal["LOW", "MEDIUM", "HIGH"] = Field(
+        description="Overall risk severity identified during independent diff review."
+    )
+    findings: list[str] = Field(
+        default_factory=list,
+        description="Specific scope-creep, regression, edge-case, or security findings.",
+    )
+
+
+class AuditVerdict(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    approved: bool
+    severity: Literal["LOW", "MEDIUM", "HIGH"]
+    findings: list[str] = Field(default_factory=list)
+    auditor_provider: str
+    auditor_model: str
+    skipped: bool = False
+    skip_reason: str | None = None
+
+
+class ProofReproduction(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    command: list[str]
+    exit_code: int
+    matched_exception: bool
+    sandbox_provider: str
+    network_disabled: bool = True
+    flaky_checks_passed: int
+
+
+class ProofVerification(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    command: list[str]
+    exit_code: int
+    diff_sha256: str
+    files_touched: list[str]
+    lines_added: int
+    lines_deleted: int
+
+
+class ProofPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    source: PolicySource
+    policy_sha256: str
+    risk_level: RiskLevel
+    risk_reasons: list[str] = Field(default_factory=list)
+
+
+class ProofBudget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    steps_used: int
+    max_steps: int
+    patch_attempts: int
+    elapsed_seconds: float
+    total_input_tokens: int
+    total_output_tokens: int
+    estimated_cost_usd: float
+
+
+class ProofBundle(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    bundle_version: str = "1.0"
+    bundle_sha256: str
+    reproduction: ProofReproduction
+    verification: ProofVerification
+    policy: ProofPolicy
+    audit: AuditVerdict
+    budget: ProofBudget
+
+
 class AgentRunResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -183,7 +271,10 @@ class AgentRunResult(BaseModel):
     final_diff: str = ""
     patched_files: dict[str, str] = Field(default_factory=dict)
     verification: VerificationResult | None = None
+    audit_verdict: AuditVerdict | None = None
     risk_assessment: RiskAssessment | None = None
+    proof_bundle: ProofBundle | None = None
+    policy_source: PolicySource = "defaults"
     history: list[PatchAttemptRecord] = Field(default_factory=list)
     usage: list[LLMUsageRecord] = Field(default_factory=list)
     retrieval_diagnostics: RetrievalDiagnostics | None = None

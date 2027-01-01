@@ -280,8 +280,9 @@ class LLMRouter:
         prompt: str,
         schema: type[TModel],
         deadline: float | None,
+        model_override: str | None = None,
     ) -> LLMResponse[TModel]:
-        groq_model = self._settings.groq_fallback_model
+        groq_model = model_override or self._settings.groq_fallback_model
         groq_system = _build_groq_system_prompt(system_instruction, schema)
 
         def _invoke(timeout_seconds: float) -> tuple[str, int, int]:
@@ -310,6 +311,100 @@ class LLMRouter:
             schema=schema,
             deadline=deadline,
         )
+
+    def available_providers(self) -> set[Literal["gemini", "groq"]]:
+        available: set[Literal["gemini", "groq"]] = set()
+        if self._gemini_client is not None or (
+            self._settings.gemini_api_key is not None
+            and bool(self._settings.gemini_api_key.get_secret_value())
+        ):
+            available.add("gemini")
+        if self._groq_client is not None or (
+            self._settings.groq_api_key is not None
+            and bool(self._settings.groq_api_key.get_secret_value())
+        ):
+            available.add("groq")
+        return available
+
+    def select_audit_target(
+        self,
+        *,
+        patch_provider: str | None,
+        patch_model: str | None,
+    ) -> tuple[Literal["gemini", "groq"], str] | None:
+        available = self.available_providers()
+        if patch_provider == "gemini":
+            if "groq" in available:
+                return ("groq", self._settings.groq_fallback_model)
+            if "gemini" in available:
+                if (
+                    patch_model == self._settings.gemini_patch_model
+                    and self._settings.gemini_triage_model != patch_model
+                ):
+                    return ("gemini", self._settings.gemini_triage_model)
+                if patch_model != self._settings.gemini_patch_model:
+                    return ("gemini", self._settings.gemini_patch_model)
+            return None
+
+        if patch_provider == "groq":
+            if "gemini" in available:
+                return ("gemini", self._settings.gemini_patch_model)
+            return None
+
+        if "groq" in available:
+            return ("groq", self._settings.groq_fallback_model)
+        if "gemini" in available:
+            return ("gemini", self._settings.gemini_triage_model)
+        return None
+
+    def generate_audit(
+        self,
+        *,
+        provider: Literal["gemini", "groq"],
+        model: str,
+        system_instruction: str,
+        prompt: str,
+        schema: type[TModel],
+        deadline: float | None = None,
+    ) -> LLMResponse[TModel]:
+        if provider == "groq":
+            groq_client = self._get_groq_client()
+            if groq_client is None:
+                raise RouterError("Groq auditor selected but GROQ_API_KEY is not configured")
+            try:
+                return self._call_groq(
+                    client=groq_client,
+                    task=ModelTask.AUDIT,
+                    system_instruction=system_instruction,
+                    prompt=prompt,
+                    schema=schema,
+                    deadline=deadline,
+                    model_override=model,
+                )
+            except BudgetExceededError:
+                raise
+            except Exception as exc:
+                raise RouterError(f"Groq audit failed ({model}): {exc}") from exc
+
+        gemini_client = self._get_gemini_client()
+        if gemini_client is None:
+            raise RouterError("Gemini auditor selected but GEMINI_API_KEY is not configured")
+        thinking_level = "low" if model == self._settings.gemini_triage_model else "medium"
+        try:
+            return self._call_gemini(
+                client=gemini_client,
+                model=model,
+                thinking_level=thinking_level,
+                task=ModelTask.AUDIT,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                schema=schema,
+                deadline=deadline,
+            )
+        except BudgetExceededError:
+            raise
+        except Exception as exc:
+            raise RouterError(f"Gemini audit failed ({model}): {exc}") from exc
 
     def generate_structured(
         self,

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMRouter, StructuredLLMClient
-from agent.schemas import TERMINAL_OR_PAUSED_STATUSES, PRResult, RunStatus
+from agent.schemas import TERMINAL_OR_PAUSED_STATUSES, ProofBundle, PRResult, RunStatus
 from cli import load_fixture
 from config import REPO_ROOT, Settings
 from db.runs import (
@@ -50,6 +50,7 @@ class CreateRunRequest(BaseModel):
     fixture: str = Field(min_length=1, description="Fixture name inside evals/dataset/.")
     repo_url: str | None = None
     hybrid: bool = False
+    flaky_check: bool = False
 
 
 class RunDetailResponse(BaseModel):
@@ -57,6 +58,7 @@ class RunDetailResponse(BaseModel):
 
     run: RunRecord
     events: list[RunEventRecord]
+    proof_bundle: ProofBundle | None = None
 
 
 class DecisionRequest(BaseModel):
@@ -276,6 +278,7 @@ def create_app(
         fixture_dir: Path,
         *,
         hybrid: bool,
+        flaky_check: bool = False,
     ) -> None:
         loop = asyncio.get_running_loop()
         repo.update_run(run_id, status=RunStatus.RUNNING)
@@ -303,11 +306,19 @@ def create_app(
                 on_event=_on_graph_event,
                 tracer=active_tracer,
                 run_id=run_id,
+                flaky_check=flaky_check,
+                sandbox_provider=cfg.sandbox_provider,
+                network_disabled=True,
             )
 
             risk_level = result.risk_assessment.level if result.risk_assessment else None
             risk_reasons = result.risk_assessment.reasons if result.risk_assessment else []
             usage_json = [u.model_dump(mode="json") for u in result.usage]
+            proof_bundle_json = (
+                result.proof_bundle.model_dump(mode="json")
+                if result.proof_bundle is not None
+                else None
+            )
 
             updated = repo.update_run(
                 run_id,
@@ -316,6 +327,7 @@ def create_app(
                 risk_reasons=risk_reasons,
                 final_diff=result.final_diff,
                 patched_files=result.patched_files,
+                proof_bundle_json=proof_bundle_json,
                 abort_reason=result.abort_reason,
                 usage_json=usage_json,
             )
@@ -372,6 +384,12 @@ def create_app(
                     "patch_attempts": result.patch_attempts,
                     "elapsed_seconds": round(result.elapsed_seconds, 3),
                     "risk_level": risk_level.value if risk_level else None,
+                    "audit_severity": (
+                        result.audit_verdict.severity if result.audit_verdict else None
+                    ),
+                    "proof_bundle_sha256": (
+                        result.proof_bundle.bundle_sha256 if result.proof_bundle else None
+                    ),
                     "pr_url": pr_url,
                     "abort_reason": result.abort_reason,
                 },
@@ -418,7 +436,14 @@ def create_app(
             status=RunStatus.QUEUED,
             repo_url=body.repo_url,
         )
-        task = asyncio.create_task(_execute_run(run_id, fixture_dir, hybrid=body.hybrid))
+        task = asyncio.create_task(
+            _execute_run(
+                run_id,
+                fixture_dir,
+                hybrid=body.hybrid,
+                flaky_check=body.flaky_check,
+            )
+        )
         tasks.add(task)
         task.add_done_callback(tasks.discard)
         return record
@@ -433,7 +458,12 @@ def create_app(
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         events = repo.list_events(run_id)
-        return RunDetailResponse(run=run, events=events)
+        proof_bundle = (
+            ProofBundle.model_validate(run.proof_bundle_json)
+            if run.proof_bundle_json is not None
+            else None
+        )
+        return RunDetailResponse(run=run, events=events, proof_bundle=proof_bundle)
 
     @app.get("/api/runs/{run_id}/stream")
     async def stream_run(

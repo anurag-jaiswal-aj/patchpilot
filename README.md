@@ -20,10 +20,12 @@ flowchart LR
     B --> C[Hybrid Retrieve<br/>AST + pgvector + FTS + RRF]
     C --> D[Reproduce<br/>Docker / E2B Firecracker]
     D -- "mismatch / pass / timeout" --> X[Abort: REPRODUCTION_FAILED]
+    D -- "flaky 2nd run passes" --> FX[Abort: FLAKY_TEST]
     D -- "exact error reproduced" --> E[Patch<br/>gemini-3.8-flash / Groq]
     E --> F[Verify<br/>Fresh Isolated Sandbox]
-    F -- "failed & retries < 3 & steps_rem >= 3" --> E
-    F -- "passed" --> G[Risk Gate<br/>Deterministic Diff Rules]
+    F -- "failed & retries < eff_max & steps_rem >= 4" --> E
+    F -- "passed" --> AU[Cross-Model Audit<br/>No Self-Grading]
+    AU --> G[Risk Gate + ProofBundle<br/>.patchpilot.yml + SHA-256]
     G -- "LOW" --> H[READY_FOR_PR -> Draft PR]
     G -- "HIGH" --> I[AWAITING_APPROVAL -> HITL]
     I -- "Approve (atomic)" --> H
@@ -36,7 +38,8 @@ flowchart LR
 
 - **Reproduce-Before-Fix:** Patch generation is structurally blocked unless a failing test reproduces the expected exception inside an isolated sandbox. Unreproducible/flaky incidents abort cleanly with `0` patch calls.
 - **Sandbox Isolation:** Untrusted code never executes on the host API process. Local dev uses Docker (`network_disabled=True`, `256m` RAM/no swap, `0.5` CPU, `pids_limit=64`, `cap_drop=["ALL"]`, `no-new-privileges`, non-root user, 60s timeout, `kill()` before `logs()`, `remove(force=True)` in `finally`). Cloud deployments use E2B Firecracker microVMs (`allow_internet_access=False`, `sandbox.kill()` in `finally`).
-- **Hard Budgets:** Max `10` graph steps (`1` node = `1` step; `patch` pre-checks `>= 3` remaining steps for `patch + verify + risk_gate`), max `3` patch retries, and `120s` total wall-clock cap.
+- **Hard Budgets:** Max `11` graph steps (`1` node = `1` step; `patch` pre-checks `>= 4` remaining steps for `patch + verify + audit + risk_gate`), max `3` patch retries (or lower via `.patchpilot.yml`), and `120s` total wall-clock cap.
+- **Policy-as-Code, Flaky Guard, Auditor & Proof Bundles:** Optional `.patchpilot.yml` / `.patchpilot.yaml` enforces custom churn thresholds, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, and `strict_audit` (invalid policy files fall back to defaults and fail closed to `HIGH` risk). Verified patches undergo independent cross-model diff auditing (no self-grading) and emit tamper-evident canonical SHA-256 `ProofBundle` cards persisted to Postgres `JSONB` and rendered inside Draft PR bodies.
 - **Two-Layer Prompt-Injection Defense:** Untrusted traces, stdout, and stderr are escaped and delimited in `<untrusted_test_output>...</untrusted_test_output>` tags with explicit data-only system instructions, backed by deterministic `validate_patch_edits` checks refusing test-file edits and path traversal.
 - **Atomic HITL & Replayable SSE:** Conditional `UPDATE ... WHERE status = ANY(...)` prevents duplicate PRs under concurrent `approve`/`reject` requests. Every graph event is persisted synchronously with gap-free monotonic `seq` via `pg_advisory_xact_lock` before broadcast to live SSE queues.
 - **\$0 Free-Tier Resilience:** In-process token-bucket rate limiters, per-call HTTP timeouts clamped to remaining deadline, hidden SDK retries disabled (`attempts=1`, `max_retries=0`), capped exponential backoff + jitter on `429`/`5xx`/timeouts, Groq fallback, and single-key Gemini downgrade fallback.

@@ -91,6 +91,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enable pgvector + FTS hybrid retrieval with RRF fusion (degrades to BM25 on error).",
     )
+    parser.add_argument(
+        "--flaky-check",
+        action="store_true",
+        help="Re-run reproduction once more inside the sandbox to abort flaky tests.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit full AgentRunResult as JSON.")
     return parser.parse_args(argv)
 
@@ -151,6 +156,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         retriever=retriever,
         budget=budget,
         tracer=tracer,
+        flaky_check=bool(args.flaky_check),
+        sandbox_provider=settings.sandbox_provider,
+        network_disabled=True,
     )
 
     if args.json:
@@ -158,9 +166,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(f"Fixture:  {result.fixture_id}")
         print(f"Status:   {result.status.value}")
+        print(f"Policy:   {result.policy_source}")
         print(f"Steps:    {result.steps}/{budget.max_steps}")
         print(f"Retries:  {result.patch_attempts}/{budget.max_patch_retries}")
         print(f"Elapsed:  {result.elapsed_seconds:.2f}s")
+        if result.reproduction is not None:
+            print(f"FlakyChk: {result.reproduction.flaky_checks_passed} confirming run(s)")
         if result.abort_reason:
             print(f"Reason:   {result.abort_reason}")
         if result.retrieval_diagnostics:
@@ -177,10 +188,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  - {item.task.value}: {item.provider}/{item.model} "
                     f"(attempts={item.attempts}, in={item.input_tokens}, out={item.output_tokens})"
                 )
+        if result.audit_verdict:
+            verdict = result.audit_verdict
+            if verdict.skipped:
+                print(f"Audit:    SKIPPED ({verdict.skip_reason or 'unavailable'})")
+            else:
+                state_label = "APPROVED" if verdict.approved else "FLAGGED"
+                print(
+                    f"Audit:    {state_label} [{verdict.severity}] "
+                    f"by {verdict.auditor_provider}/{verdict.auditor_model} "
+                    f"({len(verdict.findings)} finding(s))"
+                )
         if result.risk_assessment:
             risk = result.risk_assessment
             reasons_text = f" ({'; '.join(risk.reasons)})" if risk.reasons else ""
             print(f"Risk:     {risk.level.value}{reasons_text}")
+        if result.proof_bundle:
+            print(f"ProofSHA: {result.proof_bundle.bundle_sha256}")
         if result.final_diff:
             print("\nUnified Diff:")
             print(result.final_diff.rstrip())
@@ -192,6 +216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if result.status == RunStatus.AWAITING_APPROVAL:
         return 3
+    if result.status == RunStatus.FLAKY_TEST:
+        return 4
     return 1
 
 

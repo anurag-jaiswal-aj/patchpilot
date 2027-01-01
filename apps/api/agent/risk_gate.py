@@ -4,7 +4,8 @@ import re
 from collections.abc import Sequence
 from pathlib import PurePosixPath
 
-from agent.schemas import RiskAssessment, RiskLevel
+from agent.policy import RepoPolicy, matches_any_glob, normalize_policy_path
+from agent.schemas import AuditVerdict, RiskAssessment, RiskLevel
 
 _AUTH_SECURITY_KEYWORDS = frozenset(
     {
@@ -92,39 +93,76 @@ def _count_diff_lines(unified_diff: str) -> tuple[int, int]:
     return added, deleted
 
 
-def _normalize_path(raw: str) -> str:
-    cleaned = raw.replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned
-
-
-def assess_patch_risk(unified_diff: str, file_paths: Sequence[str]) -> RiskAssessment:
-    unique_files = sorted({_normalize_path(p) for p in file_paths if p})
+def assess_patch_risk(
+    unified_diff: str,
+    file_paths: Sequence[str],
+    *,
+    policy: RepoPolicy | None = None,
+    policy_warnings: Sequence[str] = (),
+    audit_verdict: AuditVerdict | None = None,
+) -> RiskAssessment:
+    active_policy = policy or RepoPolicy()
+    unique_files = sorted({normalize_policy_path(p) for p in file_paths if p})
     lines_added, lines_deleted = _count_diff_lines(unified_diff)
     total_changed = lines_added + lines_deleted
     reasons: list[str] = []
 
-    auth_files = [p for p in unique_files if _is_auth_or_security(PurePosixPath(p))]
-    if auth_files:
-        reasons.append(f"Touches auth/security file(s): {', '.join(auth_files)}")
+    if policy_warnings:
+        reasons.extend(policy_warnings)
 
-    migration_files = [p for p in unique_files if _is_migration(PurePosixPath(p))]
-    if migration_files:
-        reasons.append(f"Touches database migration/SQL file(s): {', '.join(migration_files)}")
+    if active_policy.use_default_risk_rules:
+        auth_files = [p for p in unique_files if _is_auth_or_security(PurePosixPath(p))]
+        if auth_files:
+            reasons.append(f"Touches auth/security file(s): {', '.join(auth_files)}")
 
-    config_files = [p for p in unique_files if _is_env_config_or_ci(PurePosixPath(p))]
-    if config_files:
-        reasons.append(f"Touches env/config/CI file(s): {', '.join(config_files)}")
+        migration_files = [p for p in unique_files if _is_migration(PurePosixPath(p))]
+        if migration_files:
+            reasons.append(
+                f"Touches database migration/SQL file(s): {', '.join(migration_files)}"
+            )
 
-    if lines_deleted > 40:
-        reasons.append(f"Deletes {lines_deleted} lines (> 40 threshold)")
+        config_files = [p for p in unique_files if _is_env_config_or_ci(PurePosixPath(p))]
+        if config_files:
+            reasons.append(f"Touches env/config/CI file(s): {', '.join(config_files)}")
 
-    if total_changed > 120:
-        reasons.append(f"Changes {total_changed} total lines (> 120 threshold)")
+    if active_policy.require_approval_paths:
+        for file_path in unique_files:
+            matched_pattern = matches_any_glob(file_path, active_policy.require_approval_paths)
+            if matched_pattern is not None:
+                reasons.append(
+                    f"Touches policy-protected path {file_path} (matched {matched_pattern})"
+                )
 
-    if len(unique_files) > 3:
-        reasons.append(f"Touches {len(unique_files)} files (> 3 threshold)")
+    if lines_deleted > active_policy.max_lines_deleted:
+        reasons.append(
+            f"Deletes {lines_deleted} lines (> {active_policy.max_lines_deleted} threshold)"
+        )
+
+    if total_changed > active_policy.max_lines_changed:
+        reasons.append(
+            f"Changes {total_changed} total lines (> {active_policy.max_lines_changed} threshold)"
+        )
+
+    if len(unique_files) > active_policy.max_files_touched:
+        reasons.append(
+            f"Touches {len(unique_files)} files (> {active_policy.max_files_touched} threshold)"
+        )
+
+    if audit_verdict is not None:
+        if audit_verdict.skipped:
+            if active_policy.strict_audit:
+                skip_detail = audit_verdict.skip_reason or "unavailable"
+                reasons.append(f"Strict audit policy: audit skipped ({skip_detail})")
+        elif not audit_verdict.approved or audit_verdict.severity == "HIGH":
+            reviewer = f"{audit_verdict.auditor_provider}/{audit_verdict.auditor_model}"
+            if audit_verdict.findings:
+                for finding in audit_verdict.findings:
+                    reasons.append(f"Cross-model auditor ({reviewer}): {finding}")
+            else:
+                reasons.append(
+                    f"Cross-model auditor ({reviewer}) flagged severity={audit_verdict.severity} "
+                    f"(approved={audit_verdict.approved})"
+                )
 
     level = RiskLevel.HIGH if reasons else RiskLevel.LOW
     return RiskAssessment(

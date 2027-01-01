@@ -8,8 +8,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from agent.schemas import PRResult
+from agent.schemas import ProofBundle, PRResult
 from db.runs import RunRecord
+from integrations.proof_bundle import render_proof_card_markdown
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -37,16 +38,28 @@ def parse_github_repo(repo_url: str) -> tuple[str, str]:
 
 
 def _build_pr_body(run: RunRecord) -> str:
+    header = (
+        f"## PatchPilot Automated Remediation (`{run.id[:8]}`)\n\n"
+        f"- **Fixture / Target:** `{run.fixture_id}`\n"
+        f"- **Risk Level:** `{run.risk_level.value if run.risk_level else 'UNKNOWN'}`\n"
+    )
+    if run.proof_bundle_json:
+        bundle = ProofBundle.model_validate(run.proof_bundle_json)
+        proof_card = render_proof_card_markdown(bundle)
+        return (
+            f"{header}\n"
+            f"{proof_card}\n\n"
+            f"### Verified Diff\n```diff\n{run.final_diff.strip()}\n```\n"
+        )
+
     reasons = (
         "\n".join(f"- {reason}" for reason in run.risk_reasons)
         if run.risk_reasons
         else "- No high-risk rules triggered."
     )
     return (
-        f"## PatchPilot Automated Remediation (`{run.id[:8]}`)\n\n"
-        f"- **Fixture / Target:** `{run.fixture_id}`\n"
-        f"- **Risk Level:** `{run.risk_level.value if run.risk_level else 'UNKNOWN'}`\n"
-        f"- **Reproduction:** Verified exact failing test inside isolated Docker sandbox.\n\n"
+        f"{header}"
+        f"- **Reproduction:** Verified exact failing test inside isolated sandbox.\n\n"
         f"### Risk Gate Assessment\n{reasons}\n\n"
         f"### Verified Diff\n```diff\n{run.final_diff.strip()}\n```\n"
     )

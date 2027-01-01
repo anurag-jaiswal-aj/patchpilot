@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from agent.router import LLMResponse
 from agent.schemas import (
+    AuditLLMOutput,
     FileEdit,
     LLMUsageRecord,
     ModelTask,
@@ -46,7 +47,12 @@ class FakeRouter:
         deadline: float | None = None,
     ) -> LLMResponse[TModel]:
         del system_instruction, prompt, deadline
-        payload: BaseModel = self._triage if task == ModelTask.TRIAGE else self._patch
+        if task == ModelTask.TRIAGE:
+            payload: BaseModel = self._triage
+        elif task == ModelTask.AUDIT:
+            payload = AuditLLMOutput(approved=True, severity="LOW", findings=[])
+        else:
+            payload = self._patch
         return LLMResponse(
             parsed=schema.model_validate(payload.model_dump()),
             usage=LLMUsageRecord(task=task, provider="mock", model="mock-model", attempts=1),
@@ -205,6 +211,10 @@ async def test_health_and_low_risk_run_with_sse_replay_and_lean_list(tmp_path: P
         detail = await _wait_for_status(client, run_id, {RunStatus.READY_FOR_PR.value})
         assert detail["run"]["risk_level"] == "LOW"  # type: ignore[index]
         assert "src/calc.py" in detail["run"]["patched_files"]  # type: ignore[index]
+        assert detail["proof_bundle"] is not None
+        assert detail["proof_bundle"]["bundle_sha256"] == (  # type: ignore[index]
+            detail["run"]["proof_bundle_json"]["bundle_sha256"]  # type: ignore[index]
+        )
         events = detail["events"]
         seqs = [e["seq"] for e in events]  # type: ignore[attr-defined]
         assert seqs == list(range(1, len(seqs) + 1))
@@ -215,6 +225,7 @@ async def test_health_and_low_risk_run_with_sse_replay_and_lean_list(tmp_path: P
         listed = await client.get("/api/runs")
         assert listed.status_code == 200
         assert "patched_files" not in listed.json()[0]
+        assert "proof_bundle_json" not in listed.json()[0]
 
         async with client.stream("GET", f"/api/runs/{run_id}/stream") as sse:
             assert sse.status_code == 200
@@ -399,3 +410,41 @@ async def test_list_fixtures_endpoint(tmp_path: Path) -> None:
         assert data[0]["expected_exception"] is None
         assert data[1]["expected_exception"] == "AssertionError"
         assert data[1]["failing_test"] == "tests/test_mod.py::test_ok"
+
+
+@pytest.mark.anyio
+async def test_api_flaky_check_aborts_run_as_flaky_test(tmp_path: Path) -> None:
+    _make_fixture(tmp_path, "flaky_bug", "src/calc.py")
+    repo = InMemoryRunRepository()
+    triage = TriageResult(
+        exception_type="AssertionError",
+        error_message_snippet="assert 1 == 2",
+        failing_test_id="tests/test_mod.py::test_ok",
+        suspected_files=["src/calc.py"],
+        summary="Flaky assertion",
+    )
+    patch = PatchProposal(
+        rationale="Should never be applied",
+        edits=[
+            FileEdit(
+                path="src/calc.py",
+                updated_content="def compute() -> int:\n    return 2\n",
+            )
+        ],
+    )
+    app = create_app(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        repository=repo,
+        pr_publisher=DryRunPRPublisher(),
+        router=FakeRouter(triage=triage, patch=patch),
+        sandbox=FakeSandbox(_repro_and_pass()),
+        datasets_root=tmp_path,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        created = await client.post("/api/runs", json={"fixture": "flaky_bug", "flaky_check": True})
+        assert created.status_code == 202
+        run_id = created.json()["id"]
+        detail = await _wait_for_status(client, run_id, {RunStatus.FLAKY_TEST.value})
+        assert detail["proof_bundle"] is None

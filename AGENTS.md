@@ -12,7 +12,7 @@ Core pipeline: Ingest failure -> Hybrid Retrieve -> Reproduce failing test in is
 ## Non-Negotiable Architecture Constraints
 1. **Reproduce-Before-Fix:** The state machine must NEVER generate a patch until a failing test reproduces the exact error inside the sandbox. If reproduction fails, abort cleanly.
 2. **Sandbox Isolation:** All untrusted code execution goes through a `SandboxProvider` abstract interface (`docker_impl.py` for local dev, `e2b_impl.py` for cloud). Local Docker containers must run with `network_disabled=True`, memory/CPU limits, a 60s command timeout, and guaranteed cleanup in `finally` blocks.
-3. **Hard Budgets:** Every agent run enforces strict caps: max 10 graph steps (1 node execution = 1 step; patch requires >= 2 steps remaining), max 3 patch retries, and max 120s total wall-clock time.
+3. **Hard Budgets:** Every agent run enforces strict caps: max 11 graph steps (1 node execution = 1 step; patch requires >= 4 steps remaining), max 3 patch retries, and max 120s total wall-clock time.
 4. **$0 Free-Tier Safety:**
    - Primary LLM router uses Google AI Studio (`gemini-3.5-flash-lite` for triage/parsing, `gemini-3.8-flash` for patching) with Groq fallback/comparison (`openai/gpt-oss-120b` or `qwen/qwen3.8-27b`).
    - All LLM calls must handle HTTP `429` with exponential backoff + jitter and an in-process token-bucket rate limiter.

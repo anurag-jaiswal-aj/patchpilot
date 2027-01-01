@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMResponse
 from agent.schemas import (
+    AuditLLMOutput,
     FailureReport,
     FileEdit,
     LLMUsageRecord,
@@ -16,6 +17,7 @@ from agent.schemas import (
     RunStatus,
     TriageResult,
 )
+from integrations.proof_bundle import verify_proof_bundle
 from sandbox.base import ExecutionResult, SandboxProvider
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -38,11 +40,14 @@ class FakeRouter:
         *,
         triage: TriageResult,
         patches: list[PatchProposal],
+        audit: AuditLLMOutput | None = None,
     ) -> None:
         self._triage = triage
         self._patches = list(patches)
+        self._audit = audit or AuditLLMOutput(approved=True, severity="LOW", findings=[])
         self.triage_calls = 0
         self.patch_calls = 0
+        self.audit_calls = 0
         self.patch_prompts: list[str] = []
 
     def generate_structured(
@@ -58,6 +63,9 @@ class FakeRouter:
         if task == ModelTask.TRIAGE:
             self.triage_calls += 1
             parsed: BaseModel = self._triage
+        elif task == ModelTask.AUDIT:
+            self.audit_calls += 1
+            parsed = self._audit
         else:
             self.patch_calls += 1
             self.patch_prompts.append(prompt)
@@ -177,16 +185,22 @@ def test_happy_path_reproduces_patches_and_verifies() -> None:
         workspace_files=files,
         router=router,
         sandbox=sandbox,
-        budget=BudgetConfig(max_steps=10, max_patch_retries=3, max_wall_clock_seconds=120.0),
+        budget=BudgetConfig(max_steps=11, max_patch_retries=3, max_wall_clock_seconds=120.0),
     )
 
     assert result.status == RunStatus.READY_FOR_PR
-    assert result.steps == 6
+    assert result.steps == 7
     assert result.patch_attempts == 1
     assert result.risk_assessment is not None
     assert result.risk_assessment.level.value == "LOW"
+    assert result.audit_verdict is not None
+    assert result.audit_verdict.approved is True
+    assert result.proof_bundle is not None
+    assert verify_proof_bundle(result.proof_bundle) is True
+    assert result.proof_bundle.budget.steps_used == 7
     assert router.triage_calls == 1
     assert router.patch_calls == 1
+    assert router.audit_calls == 1
     assert "-    return x" in result.final_diff
     assert "+    return x + 1" in result.final_diff
     assert files["src/billing.py"] == original_billing
@@ -230,7 +244,7 @@ def test_retry_passes_previous_failure_feedback_to_second_patch() -> None:
     )
 
     assert result.status == RunStatus.READY_FOR_PR
-    assert result.steps == 8
+    assert result.steps == 9
     assert result.patch_attempts == 2
     assert len(result.history) == 2
     assert "assert 3 == 2" in router.patch_prompts[1]
@@ -301,7 +315,7 @@ def test_reproduce_before_fix_aborts_on_timeout() -> None:
     assert router.patch_calls == 0
 
 
-def test_default_max_steps_10_allows_all_3_patch_verify_cycles() -> None:
+def test_default_max_steps_11_allows_all_3_patch_verify_audit_cycles() -> None:
     router = FakeRouter(triage=_sample_triage(), patches=[])
     sandbox = FakeSandbox(
         [_repro_failure(), _verify_fail(), _verify_fail(), _verify_fail()]
@@ -312,7 +326,7 @@ def test_default_max_steps_10_allows_all_3_patch_verify_cycles() -> None:
         workspace_files=_sample_files(),
         router=router,
         sandbox=sandbox,
-        budget=BudgetConfig(max_steps=10, max_patch_retries=3, max_wall_clock_seconds=120.0),
+        budget=BudgetConfig(max_steps=11, max_patch_retries=3, max_wall_clock_seconds=120.0),
     )
 
     assert result.status == RunStatus.MAX_RETRIES_EXCEEDED
@@ -321,7 +335,7 @@ def test_default_max_steps_10_allows_all_3_patch_verify_cycles() -> None:
     assert router.patch_calls == 3
 
 
-def test_patch_precheck_aborts_without_wasting_call_when_fewer_than_3_steps_remain() -> None:
+def test_patch_precheck_aborts_without_wasting_call_when_fewer_than_4_steps_remain() -> None:
     router = FakeRouter(triage=_sample_triage(), patches=[])
     sandbox = FakeSandbox([_repro_failure(), _verify_fail(), _verify_fail()])
 
@@ -330,7 +344,7 @@ def test_patch_precheck_aborts_without_wasting_call_when_fewer_than_3_steps_rema
         workspace_files=_sample_files(),
         router=router,
         sandbox=sandbox,
-        budget=BudgetConfig(max_steps=9, max_patch_retries=3, max_wall_clock_seconds=120.0),
+        budget=BudgetConfig(max_steps=10, max_patch_retries=3, max_wall_clock_seconds=120.0),
     )
 
     assert result.status == RunStatus.BUDGET_EXCEEDED
@@ -394,7 +408,7 @@ def test_high_risk_verified_patch_pauses_at_awaiting_approval() -> None:
     )
 
     assert result.status == RunStatus.AWAITING_APPROVAL
-    assert result.steps == 6
+    assert result.steps == 7
     assert result.risk_assessment is not None
     assert result.risk_assessment.level.value == "HIGH"
     assert "risk_gate.evaluated" in events
@@ -410,7 +424,7 @@ def test_wall_clock_budget_aborts_cleanly() -> None:
         workspace_files=_sample_files(),
         router=router,
         sandbox=sandbox,
-        budget=BudgetConfig(max_steps=10, max_patch_retries=3, max_wall_clock_seconds=120.0),
+        budget=BudgetConfig(max_steps=11, max_patch_retries=3, max_wall_clock_seconds=120.0),
         clock=clock,
     )
 
@@ -447,3 +461,101 @@ def test_rejects_edits_to_test_files() -> None:
     assert result.abort_reason is not None
     assert "Refusing to modify test file" in result.abort_reason
     assert len(sandbox.calls) == 1
+
+
+def test_flaky_test_guard_aborts_with_zero_patch_calls() -> None:
+    router = FakeRouter(triage=_sample_triage(), patches=[])
+    sandbox = FakeSandbox([_repro_failure(), _verify_pass()])
+
+    result = run_remediation(
+        report=_sample_report(),
+        workspace_files=_sample_files(),
+        router=router,
+        sandbox=sandbox,
+        flaky_check=True,
+    )
+
+    assert result.status == RunStatus.FLAKY_TEST
+    assert router.patch_calls == 0
+    assert result.steps == 3
+    assert result.reproduction is not None
+    assert result.reproduction.flaky_checks_passed == 0
+    assert len(sandbox.calls) == 2
+
+
+def test_flaky_test_guard_aborts_on_different_second_exception() -> None:
+    router = FakeRouter(triage=_sample_triage(), patches=[])
+    different_err = ExecutionResult(
+        command=["pytest", "-q", "tests/test_billing.py::test_total"],
+        exit_code=1,
+        stdout="FAILED tests/test_billing.py::test_total - RuntimeError: transient\n",
+        stderr="",
+        timed_out=False,
+        duration_seconds=0.2,
+    )
+    files = _sample_files()
+    files[".patchpilot.yml"] = "flaky_check_runs: 2\n"
+    sandbox = FakeSandbox([_repro_failure(), different_err])
+
+    result = run_remediation(
+        report=_sample_report(),
+        workspace_files=files,
+        router=router,
+        sandbox=sandbox,
+    )
+
+    assert result.status == RunStatus.FLAKY_TEST
+    assert router.patch_calls == 0
+    assert result.abort_reason is not None
+    assert "different error" in result.abort_reason
+
+
+def test_policy_max_retries_and_invalid_policy_fail_closed_to_approval() -> None:
+    # max_retries=1 stops after 1 failed attempt with MAX_RETRIES_EXCEEDED.
+    files_retries = _sample_files()
+    files_retries[".patchpilot.yml"] = "max_retries: 1\n"
+    router_retries = FakeRouter(triage=_sample_triage(), patches=[])
+    sandbox_retries = FakeSandbox([_repro_failure(), _verify_fail()])
+
+    res_retries = run_remediation(
+        report=_sample_report(),
+        workspace_files=files_retries,
+        router=router_retries,
+        sandbox=sandbox_retries,
+    )
+    assert res_retries.status == RunStatus.MAX_RETRIES_EXCEEDED
+    assert res_retries.patch_attempts == 1
+    assert router_retries.patch_calls == 1
+
+    # Invalid .patchpilot.yml still produces a verified fix, but escalates to AWAITING_APPROVAL.
+    files_bad = _sample_files()
+    files_bad[".patchpilot.yml"] = "unknown_key: 123\n"
+    router_bad = FakeRouter(
+        triage=_sample_triage(),
+        patches=[
+            PatchProposal(
+                rationale="Fix total",
+                edits=[
+                    FileEdit(
+                        path="src/billing.py",
+                        updated_content="def total(x: int) -> int:\n    return x + 1\n",
+                    )
+                ],
+            )
+        ],
+    )
+    sandbox_bad = FakeSandbox([_repro_failure(), _verify_pass()])
+
+    res_bad = run_remediation(
+        report=_sample_report(),
+        workspace_files=files_bad,
+        router=router_bad,
+        sandbox=sandbox_bad,
+    )
+    assert res_bad.status == RunStatus.AWAITING_APPROVAL
+    assert res_bad.policy_source == "defaults"
+    assert res_bad.risk_assessment is not None
+    assert res_bad.risk_assessment.level.value == "HIGH"
+    assert any("unknown_key" in r for r in res_bad.risk_assessment.reasons)
+    assert res_bad.proof_bundle is not None
+    assert verify_proof_bundle(res_bad.proof_bundle) is True
