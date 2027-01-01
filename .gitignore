@@ -29,3 +29,4 @@ evals/traces/*.json
 .vscode/
 .idea/
 .neon
+evals/.oss_cache/

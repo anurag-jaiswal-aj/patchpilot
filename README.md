@@ -183,6 +183,32 @@ Raw per-fixture JSONL traces are checked into `evals/results/` (`baseline_flash_
 
 ---
 
+## Real Open-Source Benchmark (10 Upstream Bugs)
+
+Beyond the 20 curated fixtures above, `evals/oss_manifest.json` pins **10 real historical bug-fix commits** across 5 widely used pure-Python open-source repositories (`pallets/click`, `pypa/packaging`, `more-itertools/more-itertools`, `hukkin/tomli`, `mahmoud/boltons`). Every entry passed a mandatory Docker pre-validation gate (`evals/oss_benchmark.py --validate`): overlaying only the upstream regression test onto `base_commit` **fails** (`exit 1`) inside `patchpilot-sandbox:py313` (`network_disabled=True`) and **passes** (`exit 0`) when the upstream `fix_commit` source diff is applied.
+
+PatchPilot ran with its real free-tier stack (`gemini-3.8-flash` primary hitting `429` rate limits -> Groq `openai/gpt-oss-120b` fallback -> `gemini-3.5-flash-lite` downgrade), traceback-pinned + 1-hop import-graph retrieval, windowed context slicing, anchored search/replace patching, cross-model audit, and Ed25519-signed `ProofBundle`s.
+
+- **Pre-fix baseline (`oss_benchmark_v1_baseline_fullfile.json`, full-file promotion):** `0/10` solved (`9/10` reproduced) — exposed `73,281`-token single-file blowups on large modules (`more_itertools/more.py`, `src/click/core.py`), causing Groq HTTP `413` errors (`TPM limit 8000`) on 6/10 bugs.
+- **After windowed context slicing + Groq→`flash-lite` fallback + retryable path hint (`oss_benchmark_v1.json`):** **`2/10` solved (`20.0%` pass@1)**, **`10/10` (`100.0%`) reproduction rate**, `0` multi-file fixes (all 10 upstream diffs in this manifest are 1-file), **`82.27s` median latency**, **`17,377` avg tokens/bug**, **`$0.003308` avg est. ref. API cost**.
+
+| ID | Repo | Upstream Commit | Status | pass@1 | Time | Cost (ref.) | Files / Failure Reason |
+| --- | --- | --- | --- | :---: | ---: | ---: | --- |
+| `oss_01` | `pallets/click` | [`74f01919`](https://github.com/pallets/click/commit/74f019190968ade4214d5ecff0c6053367d964b4) | `MAX_RETRIES_EXCEEDED` | — | 109.96s | `$0.002966` | Reached max patch retries (3) |
+| `oss_02` | `pallets/click` | [`7e2545f4`](https://github.com/pallets/click/commit/7e2545f4d99bf0233020e6e1c04d2f4e2f46b259) | `PATCH_FAILED` | — | 82.53s | `$0.004907` | Search anchor not found in `src/click/core.py` |
+| `oss_03` | `pypa/packaging` | [`4f45b64f`](https://github.com/pypa/packaging/commit/4f45b64f88e81c2fff0826c237ac86035602c5ca) | `PATCH_FAILED` | — | 82.54s | `$0.005192` | Search anchor not found in `src/packaging/markers.py` |
+| `oss_04` | `pypa/packaging` | [`a39ad64d`](https://github.com/pypa/packaging/commit/a39ad64d6a1d830bbb38026bce5b580bcb12160f) | `PATCH_FAILED` | — | 82.01s | `$0.002838` | Guessed `src/pip/_internal/models/dependency_groups.py` (not in workspace) |
+| `oss_05` | `more-itertools` | [`9cb9bf10`](https://github.com/more-itertools/more-itertools/commit/9cb9bf106364ece6ec66890398dc82a723c850de) | `PATCH_FAILED` | — | 69.39s | `$0.003521` | Search anchor not found in `more_itertools/more.py` |
+| `oss_06` | `more-itertools` | [`1f0053e0`](https://github.com/more-itertools/more-itertools/commit/1f0053e0d9663cb5a30061e4cbe9d4bade5b40e2) | `PATCH_FAILED` | — | 85.13s | `$0.004245` | Search anchor not found in `more_itertools/recipes.py` |
+| `oss_07` | `hukkin/tomli` | [`4e245a4b`](https://github.com/hukkin/tomli/commit/4e245a4bbbefed99e550e196095ea65c851cf31d) | **`READY_FOR_PR`** | ✓ | 34.96s | `$0.001316` | `src/tomli/_parser.py` · audit `APPROVED · LOW` |
+| `oss_08` | `mahmoud/boltons` | [`2ecf547b`](https://github.com/mahmoud/boltons/commit/2ecf547be07e4458fa6b22129d208402392317c9) | **`READY_FOR_PR`** | ✓ | 21.74s | `$0.001140` | `boltons/excutils.py` · audit `APPROVED · LOW` |
+| `oss_09` | `mahmoud/boltons` | [`2873144d`](https://github.com/mahmoud/boltons/commit/2873144dc5646331e9466893424fd7b42334d25e) | `PATCH_FAILED` | — | 65.47s | `$0.004179` | Search anchor not found in `boltons/statsutils.py` |
+| `oss_10` | `pallets/click` | [`c53d3732`](https://github.com/pallets/click/commit/c53d3732b98c764932e146c007146ad402acb229) | `PATCH_FAILED` | — | 86.70s | `$0.002777` | Search anchor not found in `src/click/core.py` |
+
+**Honest takeaway:** On real multi-thousand-line Python repositories under \$0 free-tier models, **exact-match anchored string replacement (`6/10` misses)** — not bug reproduction (`10/10`) — is the dominant bottleneck. Whitespace normalization / fuzzy line-range patching and AST-level symbol windowing are the highest-leverage next step beyond v1.3.
+
+---
+
 ## \$0 Cloud Deployment (Render Free + Neon + Vercel Hobby + Vercel Sandbox)
 
 1. **Neon Postgres 18:** Create a free project with `pgvector` enabled (`neon init` / `neon deploy` pulls both strings into `.env`). Runtime queries use **pooled `DATABASE_URL`** (`prepare_threshold=None` for PgBouncer transaction pooling), while schema DDL (`ensure_schema()`) uses **direct `DATABASE_URL_UNPOOLED`**.

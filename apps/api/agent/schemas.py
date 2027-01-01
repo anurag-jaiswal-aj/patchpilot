@@ -114,7 +114,23 @@ class FileEdit(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     path: str = Field(description="Relative POSIX path of an existing non-test source file.")
-    updated_content: str = Field(description="Complete updated file content.")
+    search: str | None = Field(
+        default=None,
+        description=(
+            "Exact snippet (include 2-4 surrounding context lines) matching exactly once "
+            "in the target file. Prefer search/replace over updated_content."
+        ),
+    )
+    replace: str | None = Field(
+        default=None,
+        description="Replacement snippet for the matched search block.",
+    )
+    updated_content: str | None = Field(
+        default=None,
+        description=(
+            "Legacy fallback: complete updated file content when search/replace is omitted."
+        ),
+    )
 
 
 class PatchProposal(BaseModel):
@@ -170,6 +186,7 @@ class PRResult(BaseModel):
     body: str
     dry_run: bool
     reason: str | None = None
+    bot_commit_sha: str | None = None
 
 
 class LLMUsageRecord(BaseModel):

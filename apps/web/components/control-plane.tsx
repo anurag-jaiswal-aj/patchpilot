@@ -5,16 +5,20 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   approveRun,
   fetchHealth,
+  fetchOutcomeMetrics,
   fetchRunDetail,
   fetchRuns,
   rejectRun,
   subscribeRunEvents,
+  syncRunPr,
 } from "@/lib/api";
 import { createDemoRuns } from "@/lib/demo-runs";
 import {
   TERMINAL_OR_PAUSED_STATUSES,
   type DemoRunSnapshot,
   type Mode,
+  type OutcomeMetrics,
+  type PROutcomeRecord,
   type RunEventRecord,
   type RunRecord,
   type RunSummary,
@@ -27,6 +31,7 @@ import { ProofCard } from "./proof-card";
 import { RiskHitlPanel } from "./risk-hitl-panel";
 import { Sidebar } from "./sidebar";
 import { RiskBadge, StatusBadge } from "./status-badge";
+import { TelemetryStrip } from "./telemetry-strip";
 
 function mergeEvents(existing: RunEventRecord[], incoming: RunEventRecord): RunEventRecord[] {
   if (existing.some((item) => item.seq === incoming.seq)) {
@@ -84,6 +89,9 @@ export function ControlPlane() {
   const [decisionInFlight, setDecisionInFlight] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [resetCount, setResetCount] = useState(0);
+  const [metrics, setMetrics] = useState<OutcomeMetrics | null>(null);
+  const [syncedPr, setSyncedPr] = useState<PROutcomeRecord | null>(null);
+  const [syncingPr, setSyncingPr] = useState(false);
 
   const activeDemoSnapshots = useMemo<DemoRunSnapshot[]>(
     () => baseDemoRuns.map((snapshot) => demoOverrides[snapshot.run.id] ?? snapshot),
@@ -97,6 +105,9 @@ export function ControlPlane() {
         setApiOnline(true);
         const runs = await fetchRuns();
         setLiveRuns(runs);
+        fetchOutcomeMetrics()
+          .then(setMetrics)
+          .catch(() => setMetrics(null));
         if (allowAutoSwitch) {
           if (runs.length > 0) {
             setMode("live");
@@ -445,6 +456,8 @@ export function ControlPlane() {
           </div>
         ) : null}
 
+        {apiOnline && metrics ? <TelemetryStrip metrics={metrics} /> : null}
+
         {!activeRun ? (
           <div className="flex flex-1 items-center justify-center p-12 font-mono text-xs text-neutral-500">
             Select a run from the sidebar or switch to Replay Mode.
@@ -470,6 +483,31 @@ export function ControlPlane() {
                 <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-neutral-500">
                   <span>run_id: {activeRun.id}</span>
                   {activeRun.repo_url ? <span>repo: {activeRun.repo_url}</span> : null}
+                  {activeRun.pr_url && apiOnline && mode === "live" ? (
+                    <button
+                      type="button"
+                      disabled={syncingPr}
+                      onClick={() => {
+                        setSyncingPr(true);
+                        syncRunPr(activeRun.id)
+                          .then((res) => {
+                            setSyncedPr(res);
+                            return fetchOutcomeMetrics().then(setMetrics);
+                          })
+                          .catch(() => setSyncedPr(null))
+                          .finally(() => setSyncingPr(false));
+                      }}
+                      className="border border-neutral-700 bg-black px-1.5 py-0 text-[10px] text-neutral-300 hover:border-neutral-400 hover:text-neutral-100 disabled:opacity-50"
+                    >
+                      {syncingPr ? "Syncing PR..." : "Sync PR Status"}
+                    </button>
+                  ) : null}
+                  {syncedPr && syncedPr.run_id === activeRun.id ? (
+                    <span className="border border-emerald-500/40 px-1.5 py-0 text-[10px] text-emerald-300 uppercase">
+                      PR {syncedPr.pr_state}
+                      {syncedPr.human_edited ? " · human-edited" : ""}
+                    </span>
+                  ) : null}
                 </div>
                 {activeRun.abort_reason ? (
                   <div

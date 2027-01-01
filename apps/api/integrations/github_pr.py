@@ -13,6 +13,14 @@ from db.runs import RunRecord
 from integrations.proof_bundle import render_proof_card_markdown
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_PR_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)$")
+
+
+def parse_github_pr_url(pr_url: str) -> tuple[str, str, int]:
+    match = _PR_URL_RE.match(pr_url.strip().rstrip("/"))
+    if not match:
+        raise ValueError(f"Invalid GitHub pull request URL: {pr_url!r}")
+    return match.group(1), match.group(2), int(match.group(3))
 
 
 def parse_github_repo(repo_url: str) -> tuple[str, str]:
@@ -156,6 +164,7 @@ class GitHubPRPublisher(PRPublisher):
             )
             branch_resp.raise_for_status()
 
+            last_commit_sha: str | None = None
             for rel_path, content in sorted(patched_files.items()):
                 file_resp = await client.get(
                     f"/repos/{owner}/{repo}/contents/{rel_path}",
@@ -175,6 +184,9 @@ class GitHubPRPublisher(PRPublisher):
                     },
                 )
                 commit_resp.raise_for_status()
+                commit_obj = commit_resp.json().get("commit")
+                if isinstance(commit_obj, Mapping) and commit_obj.get("sha"):
+                    last_commit_sha = str(commit_obj["sha"])
 
             pr_resp = await client.post(
                 f"/repos/{owner}/{repo}/pulls",
@@ -195,4 +207,5 @@ class GitHubPRPublisher(PRPublisher):
             title=title,
             body=body,
             dry_run=False,
+            bot_commit_sha=last_commit_sha,
         )

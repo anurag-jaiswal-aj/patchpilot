@@ -18,9 +18,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "build_search_text": ("retrieval.bm25", "build_search_text"),
     "chunk_file": ("retrieval.chunker", "chunk_file"),
     "chunk_workspace": ("retrieval.chunker", "chunk_workspace"),
+    "extract_traceback_locations": ("retrieval.import_graph", "extract_traceback_locations"),
     "l2_normalize": ("retrieval.embeddings", "l2_normalize"),
     "promote_chunks_to_files": ("retrieval.hybrid", "promote_chunks_to_files"),
     "reciprocal_rank_fusion": ("retrieval.hybrid", "reciprocal_rank_fusion"),
+    "resolve_local_imports": ("retrieval.import_graph", "resolve_local_imports"),
     "tokenize_code": ("retrieval.bm25", "tokenize_code"),
     "validate_embedding_dim": ("retrieval.schemas", "validate_embedding_dim"),
 }

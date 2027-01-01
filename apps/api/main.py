@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -36,14 +37,21 @@ from config import REPO_ROOT, Settings
 from db.runs import (
     FingerprintCheckResult,
     InMemoryRunRepository,
+    OutcomeMetrics,
     PostgresRunRepository,
+    PROutcomeRecord,
     RepositoryRateLimiter,
     RunEventRecord,
     RunRecord,
     RunRepository,
     RunSummary,
 )
-from integrations.github_pr import DryRunPRPublisher, GitHubPRPublisher, PRPublisher
+from integrations.github_pr import (
+    DryRunPRPublisher,
+    GitHubPRPublisher,
+    PRPublisher,
+    parse_github_pr_url,
+)
 from integrations.github_repo import (
     RepoFetchError,
     fetch_public_github_repo,
@@ -443,6 +451,7 @@ def create_app(
     tracer: RunTracer | None = None,
     repo_fetcher: RepoFetcher | None = None,
     public_rate_limiter: SlidingWindowRateLimiter | RepositoryRateLimiter | None = None,
+    github_transport: httpx.AsyncBaseTransport | None = None,
     datasets_root: Path = _DATASETS_ROOT,
 ) -> FastAPI:
     cfg = settings or Settings()
@@ -720,6 +729,22 @@ def create_app(
                             run_id=run_id,
                             pr_url=pr_url,
                         )
+                        if pr_url:
+                            try:
+                                pr_owner, pr_repo, pr_num = parse_github_pr_url(pr_url)
+                                repo.upsert_pr_outcome(
+                                    run_id=run_id,
+                                    repo=f"{pr_owner}/{pr_repo}",
+                                    pr_number=pr_num,
+                                    pr_url=pr_url,
+                                    pr_state="OPEN",
+                                    is_draft=True,
+                                    merged=False,
+                                    bot_commit_sha=pr_result.bot_commit_sha,
+                                    head_commit_sha=pr_result.bot_commit_sha,
+                                )
+                            except ValueError:
+                                pass
                         repo.transition_status(
                             run_id,
                             expected_statuses=[RunStatus.READY_FOR_PR],
@@ -802,6 +827,79 @@ def create_app(
             return {"configured": False}
         info = derive_public_key_info(secret.get_secret_value())
         return {"configured": True, **info}
+
+    @app.get("/api/metrics/outcomes", response_model=OutcomeMetrics)
+    async def get_outcome_metrics() -> OutcomeMetrics:
+        metrics = repo.get_outcome_metrics()
+        secret = cfg.patchpilot_signing_private_key
+        key_id: str | None = None
+        if secret is not None and secret.get_secret_value().strip():
+            key_id = derive_public_key_info(secret.get_secret_value())["key_id"]
+        return metrics.model_copy(update={"signing_key_id": key_id})
+
+    @app.post("/api/runs/{run_id}/sync-pr", response_model=PROutcomeRecord)
+    async def sync_run_pr(run_id: str) -> PROutcomeRecord:
+        run = repo.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if not run.pr_url:
+            raise HTTPException(status_code=400, detail="Run has no GitHub PR URL to sync")
+        try:
+            owner, pr_repo, pr_number = parse_github_pr_url(run.pr_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "PatchPilot/1.3",
+        }
+        if cfg.github_token and cfg.github_token.get_secret_value():
+            headers["Authorization"] = f"Bearer {cfg.github_token.get_secret_value()}"
+
+        try:
+            async with httpx.AsyncClient(
+                base_url="https://api.github.com",
+                headers=headers,
+                transport=github_transport,
+                timeout=10.0,
+            ) as client:
+                resp = await client.get(f"/repos/{owner}/{pr_repo}/pulls/{pr_number}")
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"GitHub PR sync failed: {exc}",
+            ) from exc
+
+        merged = bool(data.get("merged", False))
+        raw_state = str(data.get("state", "open")).upper()
+        pr_state = "MERGED" if merged else raw_state
+        is_draft = bool(data.get("draft", False))
+        head_obj = data.get("head")
+        head_sha = (
+            str(head_obj["sha"])
+            if isinstance(head_obj, dict) and head_obj.get("sha")
+            else None
+        )
+        existing = repo.get_pr_outcome(run_id)
+        bot_sha = existing.bot_commit_sha if existing else None
+        human_edited = bool(bot_sha and head_sha and head_sha != bot_sha)
+
+        record = repo.upsert_pr_outcome(
+            run_id=run_id,
+            repo=f"{owner}/{pr_repo}",
+            pr_number=pr_number,
+            pr_url=run.pr_url,
+            pr_state=pr_state,
+            is_draft=is_draft,
+            merged=merged,
+            human_edited=human_edited,
+            bot_commit_sha=bot_sha,
+            head_commit_sha=head_sha,
+        )
+        return record
 
     @app.get("/api/fixtures", response_model=list[FixtureInfo])
     async def list_fixtures() -> list[FixtureInfo]:
@@ -1045,6 +1143,22 @@ def create_app(
         if not pr_result.dry_run:
             repo_key = normalize_repo_key(updated.repo_url or updated.fixture_id)
             repo.record_pr_opened(repo_key, run_id=run_id, pr_url=pr_result.pr_url)
+            if pr_result.pr_url:
+                try:
+                    pr_owner, pr_repo, pr_num = parse_github_pr_url(pr_result.pr_url)
+                    repo.upsert_pr_outcome(
+                        run_id=run_id,
+                        repo=f"{pr_owner}/{pr_repo}",
+                        pr_number=pr_num,
+                        pr_url=pr_result.pr_url,
+                        pr_state="OPEN",
+                        is_draft=True,
+                        merged=False,
+                        bot_commit_sha=pr_result.bot_commit_sha,
+                        head_commit_sha=pr_result.bot_commit_sha,
+                    )
+                except ValueError:
+                    pass
 
         loop = asyncio.get_running_loop()
         pr_event = "pr.dry_run" if pr_result.dry_run else "pr.opened"

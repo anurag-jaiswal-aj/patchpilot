@@ -160,6 +160,36 @@ export interface ApproveResponse {
   pr: PRResult;
 }
 
+export interface PROutcomeRecord {
+  run_id: string;
+  repo: string;
+  pr_number: number;
+  pr_url: string;
+  pr_state: string;
+  is_draft: boolean;
+  merged: boolean;
+  human_edited: boolean;
+  bot_commit_sha: string | null;
+  head_commit_sha: string | null;
+  synced_at: string;
+  created_at: string;
+}
+
+export interface OutcomeMetrics {
+  total_runs: number;
+  verified_runs: number;
+  deduplicated_runs: number;
+  by_language: Record<string, number>;
+  avg_estimated_cost_usd: number;
+  tracked_prs: number;
+  merged_prs: number;
+  closed_prs: number;
+  open_prs: number;
+  human_edited_prs: number;
+  merge_acceptance_rate: number | null;
+  signing_key_id: string | null;
+}
+
 export interface DemoRunSnapshot {
   run: RunRecord;
   events: RunEventRecord[];

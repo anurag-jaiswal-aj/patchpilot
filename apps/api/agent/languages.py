@@ -209,11 +209,14 @@ class PythonPytestAdapter(LanguageAdapter):
         return ["pytest", "-q"]
 
     def build_repro_command(self, report: FailureReport, triage: TriageResult) -> list[str]:
+        base = list(report.test_command) if report.test_command else ["pytest", "-q"]
         target = (report.failing_test_hint or triage.failing_test_id).strip()
         if target and "::" in target:
-            base = list(report.test_command) if report.test_command else ["pytest", "-q"]
+            target_file = target.split("::", 1)[0].strip()
+            if target_file in base:
+                return base
             return [*base, target]
-        return list(report.test_command) if report.test_command else ["pytest", "-q"]
+        return base
 
     def is_test_file(self, rel_path: str) -> bool:
         return is_python_test_path(rel_path)

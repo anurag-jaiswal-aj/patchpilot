@@ -39,6 +39,8 @@ class RankedChunk(BaseModel):
     vector_rank: int | None = None
     lexical_rank: int | None = None
     path_boost: float = 0.0
+    traceback_pinned: bool = False
+    import_hop: bool = False
 
 
 class RetrievalDiagnostics(BaseModel):

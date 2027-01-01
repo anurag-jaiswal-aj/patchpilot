@@ -57,6 +57,40 @@ class FingerprintCheckResult(BaseModel):
     expires_at: datetime
 
 
+class PROutcomeRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str
+    repo: str
+    pr_number: int = Field(ge=1)
+    pr_url: str
+    pr_state: str
+    is_draft: bool = True
+    merged: bool = False
+    human_edited: bool = False
+    bot_commit_sha: str | None = None
+    head_commit_sha: str | None = None
+    synced_at: datetime
+    created_at: datetime
+
+
+class OutcomeMetrics(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    total_runs: int = 0
+    verified_runs: int = 0
+    deduplicated_runs: int = 0
+    by_language: dict[str, int] = Field(default_factory=dict)
+    avg_estimated_cost_usd: float = 0.0
+    tracked_prs: int = 0
+    merged_prs: int = 0
+    closed_prs: int = 0
+    open_prs: int = 0
+    human_edited_prs: int = 0
+    merge_acceptance_rate: float | None = None
+    signing_key_id: str | None = None
+
+
 class RunRepository(ABC):
     @abstractmethod
     def ensure_schema(self) -> None: ...
@@ -163,6 +197,29 @@ class RunRepository(ABC):
         now: datetime | None = None,
     ) -> None: ...
 
+    @abstractmethod
+    def upsert_pr_outcome(
+        self,
+        *,
+        run_id: str,
+        repo: str,
+        pr_number: int,
+        pr_url: str,
+        pr_state: str = "OPEN",
+        is_draft: bool = True,
+        merged: bool = False,
+        human_edited: bool = False,
+        bot_commit_sha: str | None = None,
+        head_commit_sha: str | None = None,
+        now: datetime | None = None,
+    ) -> PROutcomeRecord: ...
+
+    @abstractmethod
+    def get_pr_outcome(self, run_id: str) -> PROutcomeRecord | None: ...
+
+    @abstractmethod
+    def get_outcome_metrics(self) -> OutcomeMetrics: ...
+
 
 class RepositoryRateLimiter:
     """Rate limiter backed by RunRepository (Postgres in prod, in-memory in tests)."""
@@ -224,6 +281,7 @@ class InMemoryRunRepository(RunRepository):
         self._rate_limits: dict[tuple[str, datetime], int] = {}
         self._fingerprints: dict[str, tuple[str, str, str, str, int, datetime, datetime]] = {}
         self._pr_events: list[tuple[str, str, str | None, datetime]] = []
+        self._pr_outcomes: dict[str, PROutcomeRecord] = {}
 
     def ensure_schema(self) -> None:
         return None
@@ -460,6 +518,57 @@ class InMemoryRunRepository(RunRepository):
         with self._lock:
             self._pr_events.append((repo_key, run_id, pr_url, current))
 
+    def upsert_pr_outcome(
+        self,
+        *,
+        run_id: str,
+        repo: str,
+        pr_number: int,
+        pr_url: str,
+        pr_state: str = "OPEN",
+        is_draft: bool = True,
+        merged: bool = False,
+        human_edited: bool = False,
+        bot_commit_sha: str | None = None,
+        head_commit_sha: str | None = None,
+        now: datetime | None = None,
+    ) -> PROutcomeRecord:
+        current = now or _utc_now()
+        with self._lock:
+            existing = self._pr_outcomes.get(run_id)
+            effective_bot_sha = bot_commit_sha or (existing.bot_commit_sha if existing else None)
+            effective_human_edited = human_edited or (
+                effective_bot_sha is not None
+                and head_commit_sha is not None
+                and head_commit_sha != effective_bot_sha
+            )
+            record = PROutcomeRecord(
+                run_id=run_id,
+                repo=repo,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                pr_state=pr_state,
+                is_draft=is_draft,
+                merged=merged,
+                human_edited=effective_human_edited,
+                bot_commit_sha=effective_bot_sha,
+                head_commit_sha=head_commit_sha,
+                synced_at=current,
+                created_at=existing.created_at if existing else current,
+            )
+            self._pr_outcomes[run_id] = record
+            return record
+
+    def get_pr_outcome(self, run_id: str) -> PROutcomeRecord | None:
+        with self._lock:
+            return self._pr_outcomes.get(run_id)
+
+    def get_outcome_metrics(self) -> OutcomeMetrics:
+        with self._lock:
+            runs = list(self._runs.values())
+            outcomes = list(self._pr_outcomes.values())
+        return _compute_outcome_metrics(runs, outcomes)
+
 
 _RUN_SELECT_COLUMNS = """
     id, status, fixture_id, repo_url, risk_level, risk_reasons,
@@ -589,6 +698,24 @@ class PostgresRunRepository(RunRepository):
                 """
                 CREATE INDEX IF NOT EXISTS pr_cb_repo_created_idx
                 ON pr_circuit_breaker_events (repo_key, created_at DESC)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pr_outcomes (
+                    run_id TEXT PRIMARY KEY,
+                    repo TEXT NOT NULL,
+                    pr_number INT NOT NULL,
+                    pr_url TEXT NOT NULL,
+                    pr_state TEXT NOT NULL,
+                    is_draft BOOLEAN NOT NULL DEFAULT TRUE,
+                    merged BOOLEAN NOT NULL DEFAULT FALSE,
+                    human_edited BOOLEAN NOT NULL DEFAULT FALSE,
+                    bot_commit_sha TEXT,
+                    head_commit_sha TEXT,
+                    synced_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL
+                )
                 """
             )
             conn.commit()
@@ -962,3 +1089,186 @@ class PostgresRunRepository(RunRepository):
                 (repo_key, run_id, pr_url, current),
             )
             conn.commit()
+
+    def upsert_pr_outcome(
+        self,
+        *,
+        run_id: str,
+        repo: str,
+        pr_number: int,
+        pr_url: str,
+        pr_state: str = "OPEN",
+        is_draft: bool = True,
+        merged: bool = False,
+        human_edited: bool = False,
+        bot_commit_sha: str | None = None,
+        head_commit_sha: str | None = None,
+        now: datetime | None = None,
+    ) -> PROutcomeRecord:
+        current = now or _utc_now()
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO pr_outcomes (
+                    run_id, repo, pr_number, pr_url, pr_state, is_draft, merged,
+                    human_edited, bot_commit_sha, head_commit_sha, synced_at, created_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (run_id) DO UPDATE SET
+                    repo = EXCLUDED.repo,
+                    pr_number = EXCLUDED.pr_number,
+                    pr_url = EXCLUDED.pr_url,
+                    pr_state = EXCLUDED.pr_state,
+                    is_draft = EXCLUDED.is_draft,
+                    merged = EXCLUDED.merged,
+                    bot_commit_sha = COALESCE(EXCLUDED.bot_commit_sha, pr_outcomes.bot_commit_sha),
+                    head_commit_sha = COALESCE(
+                        EXCLUDED.head_commit_sha, pr_outcomes.head_commit_sha
+                    ),
+                    human_edited = (
+                        EXCLUDED.human_edited
+                        OR (
+                            COALESCE(EXCLUDED.bot_commit_sha, pr_outcomes.bot_commit_sha)
+                            IS NOT NULL
+                            AND EXCLUDED.head_commit_sha IS NOT NULL
+                            AND EXCLUDED.head_commit_sha
+                                <> COALESCE(EXCLUDED.bot_commit_sha, pr_outcomes.bot_commit_sha)
+                        )
+                    ),
+                    synced_at = EXCLUDED.synced_at
+                RETURNING run_id, repo, pr_number, pr_url, pr_state, is_draft, merged,
+                          human_edited, bot_commit_sha, head_commit_sha, synced_at, created_at
+                """,
+                (
+                    run_id,
+                    repo,
+                    pr_number,
+                    pr_url,
+                    pr_state,
+                    is_draft,
+                    merged,
+                    human_edited,
+                    bot_commit_sha,
+                    head_commit_sha,
+                    current,
+                    current,
+                ),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        assert row is not None
+        return _row_to_pr_outcome(row)
+
+    def get_pr_outcome(self, run_id: str) -> PROutcomeRecord | None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT run_id, repo, pr_number, pr_url, pr_state, is_draft, merged,
+                       human_edited, bot_commit_sha, head_commit_sha, synced_at, created_at
+                FROM pr_outcomes
+                WHERE run_id = %s
+                """,
+                (run_id,),
+            )
+            row = cur.fetchone()
+        return _row_to_pr_outcome(row) if row is not None else None
+
+    def get_outcome_metrics(self) -> OutcomeMetrics:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_RUN_SELECT_COLUMNS} FROM runs"
+            )
+            run_rows = cur.fetchall()
+            cur.execute(
+                """
+                SELECT run_id, repo, pr_number, pr_url, pr_state, is_draft, merged,
+                       human_edited, bot_commit_sha, head_commit_sha, synced_at, created_at
+                FROM pr_outcomes
+                """
+            )
+            outcome_rows = cur.fetchall()
+        runs = [_row_to_run(r) for r in run_rows]
+        outcomes = [_row_to_pr_outcome(r) for r in outcome_rows]
+        return _compute_outcome_metrics(runs, outcomes)
+
+
+def _row_to_pr_outcome(row: tuple[Any, ...]) -> PROutcomeRecord:
+    return PROutcomeRecord(
+        run_id=str(row[0]),
+        repo=str(row[1]),
+        pr_number=int(row[2]),
+        pr_url=str(row[3]),
+        pr_state=str(row[4]),
+        is_draft=bool(row[5]),
+        merged=bool(row[6]),
+        human_edited=bool(row[7]),
+        bot_commit_sha=str(row[8]) if row[8] is not None else None,
+        head_commit_sha=str(row[9]) if row[9] is not None else None,
+        synced_at=row[10],
+        created_at=row[11],
+    )
+
+
+_VERIFIED_STATUSES = frozenset(
+    {
+        RunStatus.VERIFIED,
+        RunStatus.READY_FOR_PR,
+        RunStatus.AWAITING_APPROVAL,
+        RunStatus.APPROVING,
+        RunStatus.PR_OPENED,
+        RunStatus.REJECTED,
+    }
+)
+
+
+def _compute_outcome_metrics(
+    runs: Sequence[RunRecord],
+    outcomes: Sequence[PROutcomeRecord],
+) -> OutcomeMetrics:
+    total_runs = len(runs)
+    verified_runs = sum(1 for r in runs if r.status in _VERIFIED_STATUSES)
+    dedup_runs = sum(1 for r in runs if r.status == RunStatus.DEDUPLICATED)
+    by_language: dict[str, int] = {"python": 0, "node": 0}
+    costs: list[float] = []
+    for run in runs:
+        bundle = run.proof_bundle_json
+        if isinstance(bundle, dict):
+            repro = bundle.get("reproduction")
+            if isinstance(repro, dict):
+                lang = repro.get("language")
+                if lang == "node":
+                    by_language["node"] += 1
+                else:
+                    by_language["python"] += 1
+            budget = bundle.get("budget")
+            if isinstance(budget, dict):
+                cost = budget.get("estimated_cost_usd")
+                if isinstance(cost, (int, float)):
+                    costs.append(float(cost))
+        elif run.fixture_id.startswith("ts_"):
+            by_language["node"] += 1
+        elif run.status in _VERIFIED_STATUSES:
+            by_language["python"] += 1
+
+    avg_cost = round(sum(costs) / len(costs), 6) if costs else 0.0
+    tracked_prs = len(outcomes)
+    merged_prs = sum(1 for o in outcomes if o.merged or o.pr_state.upper() == "MERGED")
+    closed_prs = sum(1 for o in outcomes if (not o.merged) and o.pr_state.upper() == "CLOSED")
+    open_prs = sum(1 for o in outcomes if (not o.merged) and o.pr_state.upper() == "OPEN")
+    human_edited_prs = sum(1 for o in outcomes if o.human_edited)
+    decided = merged_prs + closed_prs
+    merge_rate = round(merged_prs / decided, 4) if decided > 0 else None
+
+    return OutcomeMetrics(
+        total_runs=total_runs,
+        verified_runs=verified_runs,
+        deduplicated_runs=dedup_runs,
+        by_language=by_language,
+        avg_estimated_cost_usd=avg_cost,
+        tracked_prs=tracked_prs,
+        merged_prs=merged_prs,
+        closed_prs=closed_prs,
+        open_prs=open_prs,
+        human_edited_prs=human_edited_prs,
+        merge_acceptance_rate=merge_rate,
+    )

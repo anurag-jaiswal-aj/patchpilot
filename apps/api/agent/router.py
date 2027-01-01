@@ -516,6 +516,36 @@ class LLMRouter:
             except BudgetExceededError:
                 raise
             except Exception as exc:
+                if (
+                    gemini_client is not None
+                    and task == ModelTask.PATCH
+                    and self._settings.gemini_triage_model != self._gemini_model_for(task)
+                ):
+                    downgrade_model = self._settings.gemini_triage_model
+                    logger.warning(
+                        "Groq fallback failed (%s: %s); downgrading PATCH to Gemini %s",
+                        self._settings.groq_fallback_model,
+                        type(exc).__name__,
+                        downgrade_model,
+                    )
+                    try:
+                        return self._call_gemini(
+                            client=gemini_client,
+                            model=downgrade_model,
+                            thinking_level="low",
+                            task=task,
+                            system_instruction=system_instruction,
+                            prompt=prompt,
+                            schema=schema,
+                            deadline=deadline,
+                        )
+                    except BudgetExceededError:
+                        raise
+                    except Exception as downgrade_exc:
+                        raise RouterError(
+                            f"Groq fallback ({exc}) and Gemini downgrade "
+                            f"({downgrade_model}: {downgrade_exc}) both failed"
+                        ) from downgrade_exc
                 raise RouterError(
                     f"Groq fallback failed ({self._settings.groq_fallback_model}): {exc}"
                 ) from (last_transient_error or exc)

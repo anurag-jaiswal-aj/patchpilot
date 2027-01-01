@@ -4,6 +4,8 @@ import {
   type ApproveResponse,
   type FixtureInfo,
   type HealthResponse,
+  type OutcomeMetrics,
+  type PROutcomeRecord,
   type RunDetailResponse,
   type RunEventRecord,
   type RunRecord,
@@ -183,6 +185,17 @@ export function rejectRun(runId: string, note: string, token?: string): Promise<
     headers: buildHeaders(true, token),
     body: JSON.stringify({ note }),
     timeoutMs: 10000,
+  });
+}
+
+export function fetchOutcomeMetrics(): Promise<OutcomeMetrics> {
+  return requestJson<OutcomeMetrics>("/api/metrics/outcomes", { timeoutMs: 5000 });
+}
+
+export function syncRunPr(runId: string): Promise<PROutcomeRecord> {
+  return requestJson<PROutcomeRecord>(`/api/runs/${encodeURIComponent(runId)}/sync-pr`, {
+    method: "POST",
+    timeoutMs: 12000,
   });
 }
 
