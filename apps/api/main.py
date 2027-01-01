@@ -224,6 +224,8 @@ def create_app(
     datasets_root: Path = _DATASETS_ROOT,
 ) -> FastAPI:
     cfg = settings or Settings()
+    if cfg.sandbox_provider == "ci_runner":
+        raise RuntimeError("SANDBOX_PROVIDER='ci_runner' is forbidden in the FastAPI server.")
     if repository is not None:
         repo = repository
         storage_backend = "postgres" if isinstance(repo, PostgresRunRepository) else "memory"

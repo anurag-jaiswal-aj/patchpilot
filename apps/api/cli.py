@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMRouter
 from agent.schemas import FailureReport, RunStatus
+from agent.workspace import capture_failure_trace, load_workspace
 from config import Settings
 from observability.langfuse_tracer import build_tracer
 from retrieval.embeddings import GeminiEmbeddingProvider
@@ -68,13 +70,55 @@ def load_fixture(fixture_dir: Path) -> tuple[FailureReport, dict[str, str]]:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="patchpilot",
-        description="Run PatchPilot Milestone 1 local remediation loop inside Docker.",
+        description="Run PatchPilot autonomous remediation loop in an isolated sandbox.",
     )
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument(
         "--fixture",
         type=Path,
-        required=True,
+        default=None,
         help="Path to a bug fixture directory containing failure.txt and test files.",
+    )
+    target.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Path to a real Python repository directory (no metadata.json required).",
+    )
+    parser.add_argument(
+        "--failure-log",
+        type=Path,
+        default=None,
+        help="Path to a failing test log file (used with --repo; runs test command if omitted).",
+    )
+    parser.add_argument(
+        "--test-command",
+        type=str,
+        default=None,
+        help="Custom test command (e.g. 'pytest -q -m \"not slow\"').",
+    )
+    parser.add_argument(
+        "--write-patch",
+        type=Path,
+        default=None,
+        help="Write the verified unified diff to a .patch file.",
+    )
+    parser.add_argument(
+        "--sandbox",
+        choices=("docker", "e2b", "ci_runner"),
+        default=None,
+        help="Override SANDBOX_PROVIDER for this run.",
+    )
+    parser.add_argument(
+        "--allow-host-exec",
+        action="store_true",
+        help="Explicit opt-in for ci_runner outside GitHub Actions (testing only).",
+    )
+    parser.add_argument(
+        "--python-bin",
+        type=str,
+        default=None,
+        help="Optional Python interpreter path for ci_runner sandbox.",
     )
     parser.add_argument("--max-steps", type=int, default=None, help="Override AGENT_MAX_STEPS.")
     parser.add_argument(
@@ -122,6 +166,8 @@ def _build_retriever(settings: Settings, *, hybrid: bool) -> HybridCodeRetriever
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     settings = Settings()
+    if args.sandbox is not None:
+        settings = settings.model_copy(update={"sandbox_provider": args.sandbox})
     budget = BudgetConfig(
         max_steps=args.max_steps if args.max_steps is not None else settings.agent_max_steps,
         max_patch_retries=(
@@ -136,7 +182,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         sandbox_timeout_seconds=settings.sandbox_timeout_seconds,
     )
-    sandbox = build_sandbox_provider(settings)
+    sandbox = build_sandbox_provider(
+        settings,
+        allow_host_exec=bool(args.allow_host_exec),
+        python_bin=args.python_bin,
+    )
     if not sandbox.is_available():
         print(
             f"Error: Sandbox provider '{settings.sandbox_provider}' is not reachable/configured.",
@@ -144,7 +194,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    report, workspace_files = load_fixture(args.fixture)
+    parsed_test_cmd = shlex.split(args.test_command) if args.test_command else None
+    if args.test_command is not None and not parsed_test_cmd:
+        print("Error: --test-command must not be empty.", file=sys.stderr)
+        return 2
+
+    verify_command: list[str] | None = parsed_test_cmd
+    if args.fixture is not None:
+        report, workspace_files = load_fixture(args.fixture)
+        if parsed_test_cmd is not None:
+            report = report.model_copy(update={"test_command": parsed_test_cmd})
+    else:
+        loaded = load_workspace(args.repo)
+        workspace_files = loaded.files
+        effective_cmd = parsed_test_cmd or ["pytest", "-q"]
+        verify_command = effective_cmd
+        if args.failure_log is not None:
+            raw_trace = args.failure_log.read_text(encoding="utf-8")
+        else:
+            captured, _capture_result = capture_failure_trace(
+                workspace_files,
+                effective_cmd,
+                sandbox,
+                timeout_seconds=settings.sandbox_timeout_seconds,
+            )
+            if captured is None:
+                if args.json:
+                    print(
+                        json.dumps(
+                            {"fixture_id": loaded.repo_id, "status": "NO_FAILURE"},
+                            indent=2,
+                        )
+                    )
+                else:
+                    print("No failing tests detected; exiting without calling LLMs.")
+                return 0
+            raw_trace = captured
+        report = FailureReport(
+            fixture_id=loaded.repo_id,
+            raw_trace=raw_trace,
+            test_command=effective_cmd,
+        )
+
     router = LLMRouter(settings=settings)
     retriever = _build_retriever(settings, hybrid=bool(args.hybrid))
     tracer = build_tracer(settings)
@@ -158,8 +249,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         tracer=tracer,
         flaky_check=bool(args.flaky_check),
         sandbox_provider=settings.sandbox_provider,
-        network_disabled=True,
+        network_disabled=(settings.sandbox_provider != "ci_runner"),
+        verify_command=verify_command,
     )
+
+    if args.write_patch is not None and result.final_diff:
+        patch_path = args.write_patch.resolve()
+        patch_path.parent.mkdir(parents=True, exist_ok=True)
+        patch_path.write_text(result.final_diff, encoding="utf-8")
 
     if args.json:
         print(result.model_dump_json(indent=2))

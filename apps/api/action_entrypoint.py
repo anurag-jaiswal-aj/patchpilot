@@ -1,0 +1,428 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import shlex
+import sys
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+import httpx
+from pydantic import BaseModel, ConfigDict, SecretStr
+
+from agent.graph import BudgetConfig, run_remediation
+from agent.router import LLMRouter, StructuredLLMClient
+from agent.schemas import AgentRunResult, FailureReport, ProofBundle, RunStatus
+from agent.workspace import capture_failure_trace, load_workspace
+from config import Settings
+from db.runs import RunRecord
+from integrations.github_pr import GitHubPRPublisher, PRPublisher
+from integrations.proof_bundle import render_proof_card_markdown
+from observability.langfuse_tracer import build_tracer
+from sandbox.base import SandboxProvider
+from sandbox.ci_runner_impl import TARGET_PYTHON_ENV
+from sandbox.factory import build_sandbox_provider
+
+_DIFF_PREVIEW_MAX_CHARS = 16_000
+_DEFAULT_PATCH_REL_PATH = ".patchpilot/remediation.patch"
+_ZERO_EXIT_STATUSES = frozenset(
+    {
+        "NO_FAILURE",
+        RunStatus.READY_FOR_PR.value,
+        RunStatus.PR_OPENED.value,
+        RunStatus.AWAITING_APPROVAL.value,
+        RunStatus.FLAKY_TEST.value,
+    }
+)
+
+
+class ActionInputs(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    gemini_api_key: SecretStr | None = None
+    groq_api_key: SecretStr | None = None
+    github_token: SecretStr | None = None
+    test_command: str = "pytest -q"
+    failure_log: str = ""
+    base_branch: str = "main"
+    flaky_check: bool = True
+    open_pr: bool = True
+    sandbox: Literal["docker", "e2b", "ci_runner"] = "ci_runner"
+    working_directory: str = "."
+    python_bin: str = ""
+    github_repository: str = ""
+    github_workspace: Path = Path(".")
+    github_output: Path | None = None
+    github_step_summary: Path | None = None
+
+
+def _parse_bool(raw: str | None, *, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def resolve_base_branch(env: Mapping[str, str]) -> str:
+    explicit = env.get("INPUT_BASE_BRANCH", "").strip()
+    if explicit:
+        return explicit
+    base_ref = env.get("GITHUB_BASE_REF", "").strip()
+    if base_ref:
+        return base_ref
+    ref_type = env.get("GITHUB_REF_TYPE", "").strip().lower()
+    ref_name = env.get("GITHUB_REF_NAME", "").strip()
+    if ref_name and ref_type in {"", "branch"}:
+        return ref_name
+    return "main"
+
+
+def _resolve_working_dir(workspace_root: Path, rel_input: str) -> Path:
+    root = workspace_root.resolve()
+    cleaned = rel_input.strip() or "."
+    candidate = (root / cleaned).resolve()
+    if candidate != root and not candidate.is_relative_to(root):
+        raise ValueError(f"working-directory escapes GITHUB_WORKSPACE: {rel_input!r}")
+    if not candidate.is_dir():
+        raise FileNotFoundError(f"working-directory does not exist: {candidate}")
+    return candidate
+
+
+def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
+    source = os.environ if env is None else env
+    raw_sandbox = (source.get("INPUT_SANDBOX") or "ci_runner").strip().lower()
+    if raw_sandbox not in {"docker", "e2b", "ci_runner"}:
+        raise ValueError(f"Unsupported sandbox input: {raw_sandbox!r}")
+    sandbox_literal: Literal["docker", "e2b", "ci_runner"] = (
+        "docker" if raw_sandbox == "docker" else ("e2b" if raw_sandbox == "e2b" else "ci_runner")
+    )
+
+    gemini_key = source.get("INPUT_GEMINI_API_KEY") or source.get("GEMINI_API_KEY") or ""
+    groq_key = source.get("INPUT_GROQ_API_KEY") or source.get("GROQ_API_KEY") or ""
+    gh_token = source.get("INPUT_GITHUB_TOKEN") or source.get("GITHUB_TOKEN") or ""
+    python_bin = (
+        source.get("INPUT_PYTHON_BIN") or source.get(TARGET_PYTHON_ENV) or ""
+    ).strip()
+
+    gh_output = source.get("GITHUB_OUTPUT", "").strip()
+    gh_summary = source.get("GITHUB_STEP_SUMMARY", "").strip()
+    gh_workspace = source.get("GITHUB_WORKSPACE", ".").strip() or "."
+
+    return ActionInputs(
+        gemini_api_key=SecretStr(gemini_key) if gemini_key else None,
+        groq_api_key=SecretStr(groq_key) if groq_key else None,
+        github_token=SecretStr(gh_token) if gh_token else None,
+        test_command=(source.get("INPUT_TEST_COMMAND") or "pytest -q").strip() or "pytest -q",
+        failure_log=(source.get("INPUT_FAILURE_LOG") or "").strip(),
+        base_branch=resolve_base_branch(source),
+        flaky_check=_parse_bool(source.get("INPUT_FLAKY_CHECK"), default=True),
+        open_pr=_parse_bool(source.get("INPUT_OPEN_PR"), default=True),
+        sandbox=sandbox_literal,
+        working_directory=(source.get("INPUT_WORKING_DIRECTORY") or ".").strip() or ".",
+        python_bin=python_bin,
+        github_repository=(source.get("GITHUB_REPOSITORY") or "").strip(),
+        github_workspace=Path(gh_workspace),
+        github_output=Path(gh_output) if gh_output else None,
+        github_step_summary=Path(gh_summary) if gh_summary else None,
+    )
+
+
+def _write_github_outputs(path: Path | None, outputs: Mapping[str, str]) -> None:
+    if path is None:
+        return
+    lines: list[str] = []
+    for key, raw_value in outputs.items():
+        value = raw_value.replace("\r", " ").replace("\n", " ").strip()
+        lines.append(f"{key}={value}\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.writelines(lines)
+
+
+def _write_step_summary(path: Path | None, markdown: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(markdown.rstrip() + "\n")
+
+
+def _clip_diff(diff: str, limit: int = _DIFF_PREVIEW_MAX_CHARS) -> str:
+    stripped = diff.strip()
+    if len(stripped) <= limit:
+        return stripped
+    return f"{stripped[:limit]}\n... [diff truncated for summary preview]"
+
+
+def _write_patch_artifact(working_dir: Path, diff: str) -> str:
+    target = (working_dir / _DEFAULT_PATCH_REL_PATH).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(diff, encoding="utf-8")
+    return str(target)
+
+
+def _build_run_record(
+    *,
+    run_id: str,
+    repo_id: str,
+    repo_url: str,
+    status: RunStatus,
+    result: AgentRunResult,
+) -> RunRecord:
+    now = datetime.now(UTC)
+    return RunRecord(
+        id=run_id,
+        status=status,
+        fixture_id=repo_id,
+        repo_url=repo_url or None,
+        risk_level=result.risk_assessment.level if result.risk_assessment else None,
+        risk_reasons=list(result.risk_assessment.reasons) if result.risk_assessment else [],
+        final_diff=result.final_diff,
+        patched_files=dict(result.patched_files),
+        proof_bundle_json=(
+            result.proof_bundle.model_dump(mode="json") if result.proof_bundle else None
+        ),
+        abort_reason=result.abort_reason,
+        usage_json=[item.model_dump(mode="json") for item in result.usage],
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _render_job_summary(
+    *,
+    status: str,
+    repo_id: str,
+    risk_level: str,
+    pr_url: str,
+    patch_path: str,
+    abort_reason: str | None,
+    proof_bundle: ProofBundle | None,
+    final_diff: str,
+    pr_error: str | None = None,
+) -> str:
+    lines = [
+        f"## PatchPilot Remediation Summary — `{status}`",
+        "",
+        f"- **Repository:** `{repo_id}`",
+        f"- **Risk Level:** `{risk_level or 'N/A'}`",
+    ]
+    if pr_url:
+        lines.append(f"- **Draft PR:** {pr_url}")
+    if patch_path:
+        lines.append(f"- **Patch Artifact:** `{patch_path}`")
+    if abort_reason:
+        lines.append(f"- **Reason:** {abort_reason}")
+    if pr_error:
+        lines.append(f"- **Draft PR Warning:** {pr_error}")
+    if proof_bundle is not None:
+        lines.extend(["", render_proof_card_markdown(proof_bundle)])
+    if status == RunStatus.AWAITING_APPROVAL.value and final_diff.strip():
+        lines.extend(
+            [
+                "",
+                "### Manual Review Required (`HIGH` Risk)",
+                "",
+                "No PR was opened automatically. Review the verified diff below "
+                "or apply the saved `.patch` artifact.",
+                "",
+                "```diff",
+                _clip_diff(final_diff),
+                "```",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def run_action(
+    *,
+    env: Mapping[str, str] | None = None,
+    router: StructuredLLMClient | None = None,
+    sandbox: SandboxProvider | None = None,
+    pr_publisher: PRPublisher | None = None,
+) -> int:
+    source = os.environ if env is None else env
+    inputs = parse_action_inputs(source)
+    working_dir = _resolve_working_dir(inputs.github_workspace, inputs.working_directory)
+    test_command = shlex.split(inputs.test_command)
+    if not test_command:
+        raise ValueError("test-command must not be empty")
+
+    settings_overrides: dict[str, object] = {
+        "sandbox_provider": inputs.sandbox,
+        "github_base_branch": inputs.base_branch,
+    }
+    if inputs.gemini_api_key is not None:
+        settings_overrides["gemini_api_key"] = inputs.gemini_api_key
+    if inputs.groq_api_key is not None:
+        settings_overrides["groq_api_key"] = inputs.groq_api_key
+    if inputs.github_token is not None:
+        settings_overrides["github_token"] = inputs.github_token
+
+    settings = Settings(_env_file=None, **settings_overrides)  # type: ignore[call-arg,arg-type]
+    active_sandbox = sandbox or build_sandbox_provider(
+        settings,
+        allow_host_exec=False,
+        python_bin=inputs.python_bin or None,
+        base_env=source,
+    )
+    if not active_sandbox.is_available():
+        raise RuntimeError(
+            f"Sandbox provider '{inputs.sandbox}' is unavailable in this environment."
+        )
+
+    workspace = load_workspace(working_dir, repo_id=inputs.github_repository or working_dir.name)
+
+    if inputs.failure_log:
+        log_path = Path(inputs.failure_log)
+        if not log_path.is_absolute():
+            log_path = (inputs.github_workspace.resolve() / log_path).resolve()
+        raw_trace = log_path.read_text(encoding="utf-8")
+    else:
+        captured, _capture_result = capture_failure_trace(
+            workspace.files,
+            test_command,
+            active_sandbox,
+            timeout_seconds=settings.sandbox_timeout_seconds,
+        )
+        if captured is None:
+            outputs = {
+                "status": "NO_FAILURE",
+                "risk_level": "",
+                "pr_url": "",
+                "proof_bundle_sha256": "",
+                "patch_path": "",
+            }
+            _write_github_outputs(inputs.github_output, outputs)
+            _write_step_summary(
+                inputs.github_step_summary,
+                _render_job_summary(
+                    status="NO_FAILURE",
+                    repo_id=workspace.repo_id,
+                    risk_level="",
+                    pr_url="",
+                    patch_path="",
+                    abort_reason="Test command passed; no failure to remediate.",
+                    proof_bundle=None,
+                    final_diff="",
+                ),
+            )
+            return 0
+        raw_trace = captured
+
+    active_router = router or LLMRouter(settings=settings)
+    tracer = build_tracer(settings)
+    budget = BudgetConfig.from_settings(settings)
+    run_id = uuid4().hex
+
+    report = FailureReport(
+        fixture_id=workspace.repo_id,
+        raw_trace=raw_trace,
+        test_command=test_command,
+    )
+    result = run_remediation(
+        report=report,
+        workspace_files=workspace.files,
+        router=active_router,
+        sandbox=active_sandbox,
+        budget=budget,
+        tracer=tracer,
+        run_id=run_id,
+        flaky_check=inputs.flaky_check,
+        sandbox_provider=inputs.sandbox,
+        network_disabled=(inputs.sandbox != "ci_runner"),
+        verify_command=test_command,
+    )
+
+    effective_status = result.status.value
+    risk_level = result.risk_assessment.level.value if result.risk_assessment else ""
+    proof_sha = result.proof_bundle.bundle_sha256 if result.proof_bundle else ""
+    pr_url = ""
+    patch_path = ""
+    pr_error: str | None = None
+
+    if result.status == RunStatus.READY_FOR_PR:
+        can_open_pr = (
+            inputs.open_pr
+            and inputs.github_token is not None
+            and bool(inputs.github_repository)
+            and bool(result.patched_files)
+        )
+        if can_open_pr:
+            token_val = inputs.github_token.get_secret_value() if inputs.github_token else ""
+            publisher = pr_publisher or GitHubPRPublisher(token_val)
+            record = _build_run_record(
+                run_id=run_id,
+                repo_id=workspace.repo_id,
+                repo_url=inputs.github_repository,
+                status=result.status,
+                result=result,
+            )
+            try:
+                pr_result = asyncio.run(
+                    publisher.open_draft_pr(
+                        record,
+                        patched_files=result.patched_files,
+                        base_branch=inputs.base_branch,
+                    )
+                )
+                if not pr_result.dry_run and pr_result.pr_url:
+                    effective_status = RunStatus.PR_OPENED.value
+                    pr_url = pr_result.pr_url
+                elif result.final_diff:
+                    patch_path = _write_patch_artifact(working_dir, result.final_diff)
+            except (httpx.HTTPError, ValueError) as exc:
+                pr_error = f"Failed to open Draft PR ({type(exc).__name__}: {exc})"
+                print(f"Warning: {pr_error}", file=sys.stderr)
+                if result.final_diff:
+                    patch_path = _write_patch_artifact(working_dir, result.final_diff)
+        elif result.final_diff:
+            patch_path = _write_patch_artifact(working_dir, result.final_diff)
+    elif result.status == RunStatus.AWAITING_APPROVAL and result.final_diff:
+        # Strict HITL safety: never auto-open PRs for HIGH-risk patches.
+        patch_path = _write_patch_artifact(working_dir, result.final_diff)
+
+    _write_github_outputs(
+        inputs.github_output,
+        {
+            "status": effective_status,
+            "risk_level": risk_level,
+            "pr_url": pr_url,
+            "proof_bundle_sha256": proof_sha,
+            "patch_path": patch_path,
+        },
+    )
+    _write_step_summary(
+        inputs.github_step_summary,
+        _render_job_summary(
+            status=effective_status,
+            repo_id=workspace.repo_id,
+            risk_level=risk_level,
+            pr_url=pr_url,
+            patch_path=patch_path,
+            abort_reason=result.abort_reason,
+            proof_bundle=result.proof_bundle,
+            final_diff=result.final_diff,
+            pr_error=pr_error,
+        ),
+    )
+
+    print(
+        f"PatchPilot finished: status={effective_status} risk={risk_level or 'N/A'} "
+        f"steps={result.steps}/{budget.max_steps} proof={proof_sha[:12] or 'none'}"
+    )
+    return 0 if effective_status in _ZERO_EXIT_STATUSES else 1
+
+
+def main() -> int:
+    try:
+        return run_action()
+    except Exception as exc:
+        print(f"PatchPilot action error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

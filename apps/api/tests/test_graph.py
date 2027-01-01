@@ -559,3 +559,34 @@ def test_policy_max_retries_and_invalid_policy_fail_closed_to_approval() -> None
     assert any("unknown_key" in r for r in res_bad.risk_assessment.reasons)
     assert res_bad.proof_bundle is not None
     assert verify_proof_bundle(res_bad.proof_bundle) is True
+
+
+def test_custom_verify_command_overrides_default_in_verify_and_proof() -> None:
+    custom_cmd = ["pytest", "-q", "-m", "not slow"]
+    router = FakeRouter(
+        triage=_sample_triage(),
+        patches=[
+            PatchProposal(
+                rationale="Fix total",
+                edits=[
+                    FileEdit(
+                        path="src/billing.py",
+                        updated_content="def total(x: int) -> int:\n    return x + 1\n",
+                    )
+                ],
+            )
+        ],
+    )
+    sandbox = FakeSandbox([_repro_failure(), _verify_pass()])
+
+    result = run_remediation(
+        report=_sample_report(),
+        workspace_files=_sample_files(),
+        router=router,
+        sandbox=sandbox,
+        verify_command=custom_cmd,
+    )
+    assert result.status == RunStatus.READY_FOR_PR
+    assert sandbox.calls[-1][1] == custom_cmd
+    assert result.proof_bundle is not None
+    assert result.proof_bundle.verification.command == custom_cmd

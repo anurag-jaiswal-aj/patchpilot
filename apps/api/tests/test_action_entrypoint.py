@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, TypeVar
+
+import yaml
+from pydantic import BaseModel
+
+from action_entrypoint import resolve_base_branch, run_action
+from agent.router import LLMResponse
+from agent.schemas import (
+    AuditLLMOutput,
+    FileEdit,
+    LLMUsageRecord,
+    ModelTask,
+    PatchProposal,
+    PRResult,
+    TriageResult,
+)
+from db.runs import RunRecord
+from integrations.github_pr import PRPublisher
+from sandbox.base import ExecutionResult, SandboxProvider
+
+TModel = TypeVar("TModel", bound=BaseModel)
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+class _FakeRouter:
+    def __init__(self, *, triage: TriageResult, patch: PatchProposal) -> None:
+        self._triage = triage
+        self._patch = patch
+        self.calls = 0
+
+    def generate_structured(
+        self,
+        task: ModelTask,
+        *,
+        system_instruction: str,
+        prompt: str,
+        schema: type[TModel],
+        deadline: float | None = None,
+    ) -> LLMResponse[TModel]:
+        del system_instruction, prompt, deadline
+        self.calls += 1
+        if task == ModelTask.TRIAGE:
+            payload: BaseModel = self._triage
+        elif task == ModelTask.AUDIT:
+            payload = AuditLLMOutput(approved=True, severity="LOW", findings=[])
+        else:
+            payload = self._patch
+        return LLMResponse(
+            parsed=schema.model_validate(payload.model_dump()),
+            usage=LLMUsageRecord(task=task, provider="mock", model="mock-model", attempts=1),
+        )
+
+
+class _FakeSandbox(SandboxProvider):
+    def __init__(self, results: list[ExecutionResult]) -> None:
+        self._results = list(results)
+        self.commands: list[list[str]] = []
+
+    def is_available(self) -> bool:
+        return True
+
+    def run(
+        self,
+        files: Mapping[str, str],
+        command: Sequence[str],
+        *,
+        timeout_seconds: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> ExecutionResult:
+        del files, timeout_seconds, env
+        self.commands.append(list(command))
+        return self._results.pop(0)
+
+
+class _SpyPRPublisher(PRPublisher):
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def open_draft_pr(
+        self,
+        run: RunRecord,
+        *,
+        patched_files: Mapping[str, str],
+        base_branch: str = "main",
+    ) -> PRResult:
+        del patched_files
+        assert run.repo_url is not None
+        self.calls.append((run.repo_url, base_branch))
+        return PRResult(
+            pr_url="https://github.com/acme/repo/pull/77",
+            branch=f"patchpilot/{run.id[:8]}",
+            title=f"fix({run.fixture_id})",
+            body="proof card",
+            dry_run=False,
+        )
+
+
+def _parse_outputs(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            result[k] = v
+    return result
+
+
+def _setup_repo(tmp_path: Path, src_rel: str) -> Path:
+    repo = tmp_path / "repo"
+    src_file = repo / src_rel
+    src_file.parent.mkdir(parents=True, exist_ok=True)
+    src_file.write_text("def calc() -> int:\n    return 1\n", encoding="utf-8")
+    tests_dir = repo / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    (tests_dir / "test_calc.py").write_text("def test_calc() -> None:\n    assert True\n")
+    return repo
+
+
+def _fail_result(cmd: list[str] | None = None) -> ExecutionResult:
+    return ExecutionResult(
+        command=cmd or ["pytest", "-q"],
+        exit_code=1,
+        stdout="FAILED tests/test_calc.py::test_calc - AssertionError: assert 1 == 2\n",
+        stderr="",
+        timed_out=False,
+        duration_seconds=0.1,
+    )
+
+
+def _pass_result(cmd: list[str] | None = None) -> ExecutionResult:
+    return ExecutionResult(
+        command=cmd or ["pytest", "-q"],
+        exit_code=0,
+        stdout="1 passed in 0.01s\n",
+        stderr="",
+        timed_out=False,
+        duration_seconds=0.1,
+    )
+
+
+def test_resolve_base_branch_guards_tag_refs() -> None:
+    assert resolve_base_branch({"INPUT_BASE_BRANCH": "develop", "GITHUB_BASE_REF": "main"}) == (
+        "develop"
+    )
+    assert resolve_base_branch({"GITHUB_BASE_REF": "release"}) == "release"
+    assert resolve_base_branch({"GITHUB_REF_NAME": "feature-x", "GITHUB_REF_TYPE": "branch"}) == (
+        "feature-x"
+    )
+    assert resolve_base_branch({"GITHUB_REF_NAME": "feature-y"}) == "feature-y"
+    assert resolve_base_branch({"GITHUB_REF_NAME": "v1.2.3", "GITHUB_REF_TYPE": "tag"}) == "main"
+    assert resolve_base_branch({}) == "main"
+
+
+def test_action_low_risk_opens_draft_pr_and_writes_outputs_without_secrets(
+    tmp_path: Path, capsys: Any
+) -> None:
+    repo = _setup_repo(tmp_path, "src/calc.py")
+    log_file = tmp_path / "fail.log"
+    log_file.write_text("FAILED tests/test_calc.py::test_calc - AssertionError\n")
+    gh_out = tmp_path / "github_output.txt"
+    gh_sum = tmp_path / "step_summary.md"
+
+    router = _FakeRouter(
+        triage=TriageResult(
+            exception_type="AssertionError",
+            error_message_snippet="assert 1 == 2",
+            failing_test_id="tests/test_calc.py::test_calc",
+            suspected_files=["src/calc.py"],
+            summary="Wrong return value",
+        ),
+        patch=PatchProposal(
+            rationale="Return 2",
+            edits=[
+                FileEdit(
+                    path="src/calc.py",
+                    updated_content="def calc() -> int:\n    return 2\n",
+                )
+            ],
+        ),
+    )
+    sandbox = _FakeSandbox([_fail_result(), _fail_result(), _pass_result()])
+    publisher = _SpyPRPublisher()
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_REPOSITORY": "acme/repo",
+        "GITHUB_REF_NAME": "main",
+        "GITHUB_REF_TYPE": "branch",
+        "GITHUB_OUTPUT": str(gh_out),
+        "GITHUB_STEP_SUMMARY": str(gh_sum),
+        "INPUT_GEMINI_API_KEY": "SUPER_SECRET_GEMINI_KEY",
+        "INPUT_GITHUB_TOKEN": "SUPER_SECRET_GH_TOKEN",
+        "INPUT_WORKING_DIRECTORY": "repo",
+        "INPUT_FAILURE_LOG": str(log_file),
+        "INPUT_TEST_COMMAND": "pytest -q -m 'not slow'",
+        "INPUT_FLAKY_CHECK": "true",
+        "INPUT_OPEN_PR": "true",
+        "INPUT_SANDBOX": "ci_runner",
+    }
+    code = run_action(env=env, router=router, sandbox=sandbox, pr_publisher=publisher)
+    assert code == 0
+    assert publisher.calls == [("acme/repo", "main")]
+    assert sandbox.commands[-1] == ["pytest", "-q", "-m", "not slow"]
+
+    outputs = _parse_outputs(gh_out)
+    assert outputs["status"] == "PR_OPENED"
+    assert outputs["risk_level"] == "LOW"
+    assert outputs["pr_url"] == "https://github.com/acme/repo/pull/77"
+    assert len(outputs["proof_bundle_sha256"]) == 64
+
+    summary = gh_sum.read_text(encoding="utf-8")
+    assert "### Proof-Carrying PR Card" in summary
+    assert "network=on" in summary  # Honest proof for ci_runner.
+    assert "flaky_checks=2" in summary
+
+    stdout = capsys.readouterr().out
+    for blob in (stdout, gh_out.read_text(encoding="utf-8"), summary):
+        assert "SUPER_SECRET_GEMINI_KEY" not in blob
+        assert "SUPER_SECRET_GH_TOKEN" not in blob
+
+    assert repo.exists()
+
+
+def test_action_high_risk_never_opens_pr_and_saves_patch_artifact(tmp_path: Path) -> None:
+    repo = _setup_repo(tmp_path, "src/auth/tokens.py")
+    log_file = tmp_path / "fail.log"
+    log_file.write_text("FAILED tests/test_calc.py::test_calc - AssertionError\n")
+    gh_out = tmp_path / "github_output.txt"
+    gh_sum = tmp_path / "step_summary.md"
+
+    router = _FakeRouter(
+        triage=TriageResult(
+            exception_type="AssertionError",
+            error_message_snippet="assert 1 == 2",
+            failing_test_id="tests/test_calc.py::test_calc",
+            suspected_files=["src/auth/tokens.py"],
+            summary="Auth token bug",
+        ),
+        patch=PatchProposal(
+            rationale="Fix token calc",
+            edits=[
+                FileEdit(
+                    path="src/auth/tokens.py",
+                    updated_content="def calc() -> int:\n    return 2\n",
+                )
+            ],
+        ),
+    )
+    sandbox = _FakeSandbox([_fail_result(), _pass_result()])
+    publisher = _SpyPRPublisher()
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_WORKSPACE": str(repo),
+        "GITHUB_REPOSITORY": "acme/repo",
+        "GITHUB_OUTPUT": str(gh_out),
+        "GITHUB_STEP_SUMMARY": str(gh_sum),
+        "INPUT_GEMINI_API_KEY": "gk",
+        "INPUT_GITHUB_TOKEN": "ghp",
+        "INPUT_FAILURE_LOG": str(log_file),
+        "INPUT_FLAKY_CHECK": "false",
+        "INPUT_OPEN_PR": "true",
+        "INPUT_SANDBOX": "ci_runner",
+    }
+    code = run_action(env=env, router=router, sandbox=sandbox, pr_publisher=publisher)
+    assert code == 0
+    assert publisher.calls == []
+
+    outputs = _parse_outputs(gh_out)
+    assert outputs["status"] == "AWAITING_APPROVAL"
+    assert outputs["risk_level"] == "HIGH"
+    assert outputs["pr_url"] == ""
+    assert outputs["patch_path"].endswith("remediation.patch")
+    patch_text = Path(outputs["patch_path"]).read_text(encoding="utf-8")
+    assert "+    return 2" in patch_text
+
+    summary = gh_sum.read_text(encoding="utf-8")
+    assert "Manual Review Required" in summary
+    assert "### Proof-Carrying PR Card" in summary
+    assert "src/auth/tokens.py" in summary
+
+
+def test_action_flaky_test_and_no_failure_exit_zero_with_no_pr(tmp_path: Path) -> None:
+    repo = _setup_repo(tmp_path, "src/calc.py")
+    log_file = tmp_path / "fail.log"
+    log_file.write_text("FAILED tests/test_calc.py::test_calc - AssertionError\n")
+    gh_out = tmp_path / "flaky_out.txt"
+    gh_sum = tmp_path / "flaky_sum.md"
+    publisher = _SpyPRPublisher()
+    router = _FakeRouter(
+        triage=TriageResult(
+            exception_type="AssertionError",
+            error_message_snippet="assert 1 == 2",
+            failing_test_id="tests/test_calc.py::test_calc",
+            suspected_files=["src/calc.py"],
+            summary="Flaky test",
+        ),
+        patch=PatchProposal(
+            rationale="Unused",
+            edits=[
+                FileEdit(
+                    path="src/calc.py",
+                    updated_content="def calc() -> int:\n    return 2\n",
+                )
+            ],
+        ),
+    )
+
+    flaky_code = run_action(
+        env={
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_WORKSPACE": str(repo),
+            "GITHUB_REPOSITORY": "acme/repo",
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_STEP_SUMMARY": str(gh_sum),
+            "INPUT_FAILURE_LOG": str(log_file),
+            "INPUT_FLAKY_CHECK": "true",
+            "INPUT_OPEN_PR": "true",
+            "INPUT_SANDBOX": "ci_runner",
+        },
+        router=router,
+        sandbox=_FakeSandbox([_fail_result(), _pass_result()]),
+        pr_publisher=publisher,
+    )
+    assert flaky_code == 0
+    assert publisher.calls == []
+    assert _parse_outputs(gh_out)["status"] == "FLAKY_TEST"
+
+    # No failure-log + passing tests -> NO_FAILURE with 0 LLM calls.
+    ok_out = tmp_path / "ok_out.txt"
+    ok_sum = tmp_path / "ok_sum.md"
+    router_unused = _FakeRouter(
+        triage=TriageResult(
+            exception_type="AssertionError",
+            error_message_snippet="",
+            failing_test_id="",
+            suspected_files=[],
+            summary="",
+        ),
+        patch=PatchProposal(
+            rationale="Unused",
+            edits=[FileEdit(path="src/calc.py", updated_content="pass\n")],
+        ),
+    )
+    ok_code = run_action(
+        env={
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_WORKSPACE": str(repo),
+            "GITHUB_REPOSITORY": "acme/repo",
+            "GITHUB_OUTPUT": str(ok_out),
+            "GITHUB_STEP_SUMMARY": str(ok_sum),
+            "INPUT_OPEN_PR": "true",
+            "INPUT_SANDBOX": "ci_runner",
+        },
+        router=router_unused,
+        sandbox=_FakeSandbox([_pass_result()]),
+        pr_publisher=publisher,
+    )
+    assert ok_code == 0
+    assert router_unused.calls == 0
+    assert _parse_outputs(ok_out)["status"] == "NO_FAILURE"
+
+
+def test_action_and_example_workflow_yaml_are_valid_and_injection_safe() -> None:
+    action_path = REPO_ROOT / "action.yml"
+    workflow_path = REPO_ROOT / "docs" / "examples" / "patchpilot-workflow.yml"
+
+    action_doc = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    workflow_doc = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+
+    assert action_doc["runs"]["using"] == "composite"
+    steps = action_doc["runs"]["steps"]
+    assert isinstance(steps, list) and len(steps) == 3
+    for step in steps:
+        run_script = step.get("run", "")
+        assert "${{ inputs." not in run_script
+        assert "GITHUB_ENV" not in run_script
+
+    assert "permissions" in workflow_doc
+    assert workflow_doc["permissions"]["pull-requests"] == "write"
+    assert "jobs" in workflow_doc

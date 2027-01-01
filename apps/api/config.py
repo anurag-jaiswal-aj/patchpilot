@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     agent_max_patch_retries: int = Field(default=3, ge=1)
     agent_max_wall_clock_seconds: float = Field(default=120.0, gt=0)
 
-    sandbox_provider: Literal["docker", "e2b"] = "docker"
+    sandbox_provider: Literal["docker", "e2b", "ci_runner"] = "docker"
     sandbox_image: str = "patchpilot-sandbox:py313"
     sandbox_mem_limit: str = "256m"
     sandbox_nano_cpus: int = Field(default=500_000_000, gt=0)

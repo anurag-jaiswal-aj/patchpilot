@@ -99,6 +99,7 @@ class GraphState(TypedDict, total=False):
     retrieval_diagnostics: RetrievalDiagnostics | None
     reproduction: ReproductionResult | None
     repro_command: list[str]
+    verify_command: list[str]
     current_patch: PatchProposal | None
     current_diff: str
     patched_files: dict[str, str]
@@ -780,7 +781,7 @@ def build_graph(
                 "abort_reason": str(exc),
             }
 
-        result = sandbox.run(merged_files, state["report"].test_command, timeout_seconds=timeout)
+        result = sandbox.run(merged_files, state["verify_command"], timeout_seconds=timeout)
         passed = result.exit_code == 0 and not result.timed_out
         verification = VerificationResult(
             passed=passed,
@@ -920,7 +921,7 @@ def build_graph(
             )
             proof_bundle = build_proof_bundle(
                 repro_command=state.get("repro_command") or state["report"].test_command,
-                verify_command=state["report"].test_command,
+                verify_command=state["verify_command"],
                 reproduction=reproduction,
                 verification=verification,
                 unified_diff=current_diff,
@@ -1079,8 +1080,12 @@ def run_remediation(
     flaky_check: bool = False,
     sandbox_provider: str = "docker",
     network_disabled: bool = True,
+    verify_command: Sequence[str] | None = None,
 ) -> AgentRunResult:
     cfg = budget or BudgetConfig()
+    effective_verify_command = (
+        list(verify_command) if verify_command else list(report.test_command)
+    )
     loaded_policy = load_policy_from_workspace(workspace_files)
     effective_max_retries = min(cfg.max_patch_retries, loaded_policy.policy.max_retries)
     active_tracer: RunTracer = tracer or NoOpTracer()
@@ -1112,6 +1117,7 @@ def run_remediation(
         "retrieval_diagnostics": None,
         "reproduction": None,
         "repro_command": list(report.test_command),
+        "verify_command": effective_verify_command,
         "current_patch": None,
         "current_diff": "",
         "patched_files": {},

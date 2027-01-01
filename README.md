@@ -61,6 +61,33 @@ flowchart LR
 
 ---
 
+## Install as a 10-Line GitHub Action
+
+Drop PatchPilot onto any failing Python CI workflow (see [docs/examples/patchpilot-workflow.yml](docs/examples/patchpilot-workflow.yml)):
+
+```yaml
+permissions:
+  contents: write
+  pull-requests: write
+
+# Add after your pytest step:
+- if: failure()
+  uses: anurag-jaiswal-aj/patchpilot@v1
+  with:
+    gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+    groq-api-key: ${{ secrets.GROQ_API_KEY }} # optional fallback & cross-model auditor
+    github-token: ${{ github.token }}
+    test-command: "pytest -q"
+```
+
+- **Target Python isolation:** PatchPilot captures your runner's `python3`, `PATH`, and `VIRTUAL_ENV` via step outputs (without mutating `$GITHUB_ENV`) before launching its own `uv` environment, then executes tests inside a temp copy with secret env vars scrubbed (`GEMINI_API_KEY`, `GROQ_API_KEY`, `GITHUB_TOKEN`, etc.).
+- **Honest isolation proofs:** Because GitHub Actions runner VMs allow outbound networking, `ci_runner` records `network_disabled: false` inside the `ProofBundle` (whereas local Docker and E2B record `network_disabled: true`).
+- **Strict HITL safety:** `LOW`-risk verified patches open a Draft PR automatically with a Proof-Carrying PR Card. `HIGH`-risk patches **never** auto-open a PR — PatchPilot saves `.patchpilot/remediation.patch` and renders the full Proof Card + diff preview inside `$GITHUB_STEP_SUMMARY`.
+- **Policy-as-Code:** Add an optional `.patchpilot.yml` (or `.patchpilot.yaml`) at your repo root to customize `max_files_touched`, `max_lines_changed`, `max_lines_deleted`, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, and `strict_audit`.
+- **Release tag:** Cut the `v1` tag on the target commit before referencing `@v1` externally.
+
+---
+
 ## Local Quickstart
 
 ### 1. Configure `.env`

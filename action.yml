@@ -1,0 +1,119 @@
+name: "PatchPilot"
+description: "Autonomous CI failure remediation with reproduce-before-fix, flaky guard, cross-model audit, policy-as-code, and proof-carrying Draft PRs."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  gemini-api-key:
+    description: "Google AI Studio API key (free tier)."
+    required: true
+  groq-api-key:
+    description: "Optional Groq API key for fallback and cross-model auditing."
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token with contents:write and pull-requests:write to open Draft PRs."
+    required: false
+    default: ""
+  test-command:
+    description: "Test command executed to capture, reproduce, and verify failures."
+    required: false
+    default: "pytest -q"
+  failure-log:
+    description: "Optional path to a saved pytest failure log. If omitted, test-command is run once inside the sandbox."
+    required: false
+    default: ""
+  base-branch:
+    description: "Target base branch for Draft PRs (defaults to GITHUB_BASE_REF, branch GITHUB_REF_NAME, or main)."
+    required: false
+    default: ""
+  flaky-check:
+    description: "Re-run reproduction once more to abort flaky tests before patching."
+    required: false
+    default: "true"
+  open-pr:
+    description: "Open a Draft PR automatically when risk level is LOW."
+    required: false
+    default: "true"
+  sandbox:
+    description: "Sandbox provider (ci_runner, docker, or e2b)."
+    required: false
+    default: "ci_runner"
+  working-directory:
+    description: "Repository subdirectory relative to GITHUB_WORKSPACE."
+    required: false
+    default: "."
+  python-bin:
+    description: "Optional path to the consumer repository Python interpreter."
+    required: false
+    default: ""
+
+outputs:
+  status:
+    description: "Final PatchPilot status (NO_FAILURE, PR_OPENED, READY_FOR_PR, AWAITING_APPROVAL, FLAKY_TEST, or abort status)."
+    value: ${{ steps.run_patchpilot.outputs.status }}
+  risk_level:
+    description: "Evaluated risk level (LOW or HIGH)."
+    value: ${{ steps.run_patchpilot.outputs.risk_level }}
+  pr_url:
+    description: "URL of the opened Draft PR, if any."
+    value: ${{ steps.run_patchpilot.outputs.pr_url }}
+  proof_bundle_sha256:
+    description: "Canonical SHA-256 hash of the generated ProofBundle."
+    value: ${{ steps.run_patchpilot.outputs.proof_bundle_sha256 }}
+  patch_path:
+    description: "Path to the saved .patch artifact when manual review is required or PR publishing is disabled."
+    value: ${{ steps.run_patchpilot.outputs.patch_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Capture target Python environment
+      id: capture_target_env
+      shell: bash
+      env:
+        INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
+      run: |
+        set -euo pipefail
+        TARGET_PYTHON="${INPUT_PYTHON_BIN}"
+        if [[ -z "${TARGET_PYTHON}" ]]; then
+          if command -v python3 >/dev/null 2>&1; then
+            TARGET_PYTHON="$(command -v python3)"
+          elif command -v python >/dev/null 2>&1; then
+            TARGET_PYTHON="$(command -v python)"
+          fi
+        fi
+        {
+          echo "python=${TARGET_PYTHON}"
+          echo "path=${PATH}"
+          echo "virtual_env=${VIRTUAL_ENV:-}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: false
+
+    - name: Run PatchPilot remediation
+      id: run_patchpilot
+      shell: bash
+      env:
+        INPUT_GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
+        INPUT_GROQ_API_KEY: ${{ inputs.groq-api-key }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_TEST_COMMAND: ${{ inputs.test-command }}
+        INPUT_FAILURE_LOG: ${{ inputs.failure-log }}
+        INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
+        INPUT_FLAKY_CHECK: ${{ inputs.flaky-check }}
+        INPUT_OPEN_PR: ${{ inputs.open-pr }}
+        INPUT_SANDBOX: ${{ inputs.sandbox }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_PYTHON_BIN: ${{ inputs.python-bin }}
+        PATCHPILOT_TARGET_PYTHON: ${{ steps.capture_target_env.outputs.python }}
+        PATCHPILOT_TARGET_PATH: ${{ steps.capture_target_env.outputs.path }}
+        PATCHPILOT_TARGET_VIRTUAL_ENV: ${{ steps.capture_target_env.outputs.virtual_env }}
+      run: |
+        set -euo pipefail
+        uv run --project "${GITHUB_ACTION_PATH}/apps/api" --frozen --no-dev \
+          python "${GITHUB_ACTION_PATH}/apps/api/action_entrypoint.py"
