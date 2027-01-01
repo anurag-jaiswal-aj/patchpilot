@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AllowedEmbeddingDim = Literal[768, 1536, 3072]
@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     embedding_dimensions: AllowedEmbeddingDim = 768
     embedding_batch_size: int = Field(default=32, ge=1, le=100)
     embedding_rpm: float = Field(default=20.0, gt=0)
+
+    @field_validator("embedding_dimensions", mode="before")
+    @classmethod
+    def _coerce_embedding_dimensions(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return value
 
     retrieval_top_k_chunks: int = Field(default=12, ge=1, le=100)
     retrieval_top_k_files: int = Field(default=5, ge=1, le=20)

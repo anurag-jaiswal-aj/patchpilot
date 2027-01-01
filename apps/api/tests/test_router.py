@@ -105,6 +105,10 @@ def test_settings_defaults_do_not_hardcode_secrets(monkeypatch: pytest.MonkeyPat
     assert settings.agent_max_wall_clock_seconds == 120.0
     assert settings.llm_per_call_timeout_seconds == 30.0
 
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "768")
+    parsed_env = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert parsed_env.embedding_dimensions == 768
+
 
 def test_token_bucket_burst_wait_and_deadline() -> None:
     clock = FakeClock()
