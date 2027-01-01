@@ -101,6 +101,7 @@ class LLMRouter:
         gemini_limiter: TokenBucketRateLimiter | None = None,
         groq_limiter: TokenBucketRateLimiter | None = None,
         patch_provider: Literal["gemini", "groq"] = "gemini",
+        model_cooldown_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
@@ -109,6 +110,12 @@ class LLMRouter:
         self._gemini_client = gemini_client
         self._groq_client = groq_client
         self._patch_provider = patch_provider
+        self._model_cooldown_seconds = (
+            self._settings.llm_model_cooldown_seconds
+            if model_cooldown_seconds is None
+            else model_cooldown_seconds
+        )
+        self._model_cooldowns: dict[tuple[str, str], float] = {}
         self._clock = clock
         self._sleep = sleep
         self._rng = rng or random.Random()
@@ -170,6 +177,28 @@ class LLMRouter:
         jitter_cap = min(base_backoff, max(0.0, max_backoff - capped))
         return capped + self._rng.uniform(0.0, jitter_cap)
 
+    def _cooldown_remaining(self, provider: str, model: str) -> float:
+        key = (provider, model)
+        expires = self._model_cooldowns.get(key)
+        if expires is None:
+            return 0.0
+        remaining = expires - self._clock()
+        if remaining <= 0:
+            self._model_cooldowns.pop(key, None)
+            return 0.0
+        return remaining
+
+    def _mark_rate_limit_cooldown(self, provider: str, model: str, exc: BaseException) -> None:
+        if self._model_cooldown_seconds <= 0 or not is_rate_limit_error(exc):
+            return
+        self._model_cooldowns[(provider, model)] = self._clock() + self._model_cooldown_seconds
+        logger.warning(
+            "Entering %.0fs 429 cooldown for %s:%s",
+            self._model_cooldown_seconds,
+            provider,
+            model,
+        )
+
     def _call_with_backoff(
         self,
         *,
@@ -205,6 +234,7 @@ class LLMRouter:
                 if not is_transient_error(exc):
                     raise
                 if attempt >= max_retries:
+                    self._mark_rate_limit_cooldown(provider, model, exc)
                     raise
                 delay = self._compute_backoff(attempt, exc)
                 if deadline is not None and self._clock() + delay > deadline:
@@ -447,63 +477,110 @@ class LLMRouter:
         if gemini_client is not None:
             primary_model = self._gemini_model_for(task)
             primary_thinking = "low" if task == ModelTask.TRIAGE else "medium"
-            try:
-                return self._call_gemini(
-                    client=gemini_client,
-                    model=primary_model,
-                    thinking_level=primary_thinking,
-                    task=task,
-                    system_instruction=system_instruction,
-                    prompt=prompt,
-                    schema=schema,
-                    deadline=deadline,
-                )
-            except BudgetExceededError:
-                raise
-            except Exception as exc:
-                if not is_transient_error(exc):
-                    raise RouterError(f"Gemini call failed ({primary_model}): {exc}") from exc
-                last_transient_error = exc
-                if groq_client is not None:
-                    logger.warning(
-                        "Gemini %s exhausted transient retries; falling back to Groq %s",
-                        primary_model,
-                        self._settings.groq_fallback_model,
-                    )
-                elif (
+            cool = self._cooldown_remaining("gemini", primary_model)
+            if cool > 0 and (
+                groq_client is not None
+                or (
                     task == ModelTask.PATCH
                     and self._settings.gemini_triage_model != primary_model
-                ):
-                    downgrade_model = self._settings.gemini_triage_model
-                    logger.warning(
-                        "Gemini %s exhausted transient retries with no Groq key; "
-                        "downgrading PATCH to %s",
-                        primary_model,
-                        downgrade_model,
+                )
+            ):
+                logger.warning(
+                    "Skipping Gemini %s (429 cooldown active: %.1fs remaining)",
+                    primary_model,
+                    cool,
+                )
+            else:
+                try:
+                    return self._call_gemini(
+                        client=gemini_client,
+                        model=primary_model,
+                        thinking_level=primary_thinking,
+                        task=task,
+                        system_instruction=system_instruction,
+                        prompt=prompt,
+                        schema=schema,
+                        deadline=deadline,
                     )
-                    try:
-                        return self._call_gemini(
-                            client=gemini_client,
-                            model=downgrade_model,
-                            thinking_level="low",
-                            task=task,
-                            system_instruction=system_instruction,
-                            prompt=prompt,
-                            schema=schema,
-                            deadline=deadline,
+                except BudgetExceededError:
+                    raise
+                except Exception as exc:
+                    if not is_transient_error(exc):
+                        raise RouterError(f"Gemini call failed ({primary_model}): {exc}") from exc
+                    last_transient_error = exc
+                    if groq_client is not None:
+                        logger.warning(
+                            "Gemini %s exhausted transient retries; falling back to Groq %s",
+                            primary_model,
+                            self._settings.groq_fallback_model,
                         )
-                    except BudgetExceededError:
-                        raise
-                    except Exception as downgrade_exc:
+                    elif (
+                        task == ModelTask.PATCH
+                        and self._settings.gemini_triage_model != primary_model
+                    ):
+                        downgrade_model = self._settings.gemini_triage_model
+                        logger.warning(
+                            "Gemini %s exhausted transient retries with no Groq key; "
+                            "downgrading PATCH to %s",
+                            primary_model,
+                            downgrade_model,
+                        )
+                        try:
+                            return self._call_gemini(
+                                client=gemini_client,
+                                model=downgrade_model,
+                                thinking_level="low",
+                                task=task,
+                                system_instruction=system_instruction,
+                                prompt=prompt,
+                                schema=schema,
+                                deadline=deadline,
+                            )
+                        except BudgetExceededError:
+                            raise
+                        except Exception as downgrade_exc:
+                            raise RouterError(
+                                f"Gemini downgrade call failed ({downgrade_model}): {downgrade_exc}"
+                            ) from downgrade_exc
+                    else:
                         raise RouterError(
-                            f"Gemini downgrade call failed ({downgrade_model}): {downgrade_exc}"
-                        ) from downgrade_exc
-                else:
-                    raise RouterError(
-                        f"Gemini call failed ({primary_model}): {exc}"
-                    ) from exc
+                            f"Gemini call failed ({primary_model}): {exc}"
+                        ) from exc
 
         if groq_client is not None:
+            groq_model = self._settings.groq_fallback_model
+            groq_cool = self._cooldown_remaining("groq", groq_model)
+            can_downgrade = (
+                gemini_client is not None
+                and task == ModelTask.PATCH
+                and self._settings.gemini_triage_model != self._gemini_model_for(task)
+            )
+            if groq_cool > 0 and can_downgrade:
+                downgrade_model = self._settings.gemini_triage_model
+                logger.warning(
+                    "Skipping Groq %s (429 cooldown active: %.1fs remaining); "
+                    "downgrading PATCH to Gemini %s",
+                    groq_model,
+                    groq_cool,
+                    downgrade_model,
+                )
+                try:
+                    return self._call_gemini(
+                        client=gemini_client,
+                        model=downgrade_model,
+                        thinking_level="low",
+                        task=task,
+                        system_instruction=system_instruction,
+                        prompt=prompt,
+                        schema=schema,
+                        deadline=deadline,
+                    )
+                except BudgetExceededError:
+                    raise
+                except Exception as downgrade_exc:
+                    raise RouterError(
+                        f"Gemini downgrade call failed ({downgrade_model}): {downgrade_exc}"
+                    ) from downgrade_exc
             try:
                 return self._call_groq(
                     client=groq_client,
@@ -516,15 +593,11 @@ class LLMRouter:
             except BudgetExceededError:
                 raise
             except Exception as exc:
-                if (
-                    gemini_client is not None
-                    and task == ModelTask.PATCH
-                    and self._settings.gemini_triage_model != self._gemini_model_for(task)
-                ):
+                if can_downgrade:
                     downgrade_model = self._settings.gemini_triage_model
                     logger.warning(
                         "Groq fallback failed (%s: %s); downgrading PATCH to Gemini %s",
-                        self._settings.groq_fallback_model,
+                        groq_model,
                         type(exc).__name__,
                         downgrade_model,
                     )
@@ -547,7 +620,31 @@ class LLMRouter:
                             f"({downgrade_model}: {downgrade_exc}) both failed"
                         ) from downgrade_exc
                 raise RouterError(
-                    f"Groq fallback failed ({self._settings.groq_fallback_model}): {exc}"
+                    f"Groq fallback failed ({groq_model}): {exc}"
                 ) from (last_transient_error or exc)
+
+        if (
+            gemini_client is not None
+            and task == ModelTask.PATCH
+            and self._settings.gemini_triage_model != self._gemini_model_for(task)
+        ):
+            downgrade_model = self._settings.gemini_triage_model
+            try:
+                return self._call_gemini(
+                    client=gemini_client,
+                    model=downgrade_model,
+                    thinking_level="low",
+                    task=task,
+                    system_instruction=system_instruction,
+                    prompt=prompt,
+                    schema=schema,
+                    deadline=deadline,
+                )
+            except BudgetExceededError:
+                raise
+            except Exception as downgrade_exc:
+                raise RouterError(
+                    f"Gemini downgrade call failed ({downgrade_model}): {downgrade_exc}"
+                ) from downgrade_exc
 
         raise RouterError("No LLM provider succeeded")

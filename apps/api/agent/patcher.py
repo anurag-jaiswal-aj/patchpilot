@@ -4,6 +4,7 @@ import difflib
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -15,7 +16,15 @@ from agent.schemas import FileEdit
 from sandbox.base import SandboxPathError
 from sandbox.docker_impl import validate_relative_path
 
-AnchorTier = Literal["exact", "rstrip_newline", "dedent_indent"]
+AnchorTier = Literal[
+    "exact",
+    "rstrip_newline",
+    "dedent_indent",
+    "scoped_exact",
+    "scoped_rstrip_newline",
+    "scoped_dedent_indent",
+]
+_SCOPED_MARGIN_LINES = 20
 
 _LINE_PREFIX_RE = re.compile(r"^\s*(?:L?(\d+)\s*\||L(\d+):) ?")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -29,6 +38,16 @@ class AnchoredFileEdit(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     path: str = Field(description="Relative POSIX path of an existing non-test source file.")
+    start_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-indexed start line hint matching the FILE: line numbers.",
+    )
+    end_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-indexed end line hint matching the FILE: line numbers.",
+    )
     search: str = Field(
         description=(
             "Compact existing snippet (3-8 distinctive lines, no line-number prefixes) "
@@ -310,29 +329,150 @@ def _has_uniform_replace_prefixes(text: str) -> bool:
     return len(nums) >= 2 and all(b == a + 1 for a, b in zip(nums, nums[1:], strict=False))
 
 
+def suggest_workspace_paths(
+    requested: str,
+    workspace_files: Mapping[str, str],
+    adapter: LanguageAdapter,
+    policy: RepoPolicy,
+    *,
+    limit: int = _MAX_PATH_SUGGESTIONS,
+) -> list[str]:
+    return _suggest_workspace_paths(
+        requested, workspace_files, adapter, policy, limit=limit
+    )
+
+
+@dataclass(frozen=True)
+class _MatchResult:
+    status: Literal["matched", "ambiguous", "none"]
+    updated: str = ""
+    tier: AnchorTier | None = None
+    ambiguous_lines: list[int] = field(default_factory=list)
+
+
+def _match_and_apply_in_lines(
+    *,
+    normalized: str,
+    target_lines: Sequence[str],
+    default_nl: str,
+    search_clean: str,
+    replace_clean: str,
+    line_offset: int,
+    scoped: bool,
+) -> _MatchResult:
+    target_text = "".join(target_lines)
+    tier_prefix = "scoped_" if scoped else ""
+
+    # Tier 1: Exact substring match within slice.
+    count = target_text.count(search_clean)
+    if count == 1:
+        updated = target_text.replace(search_clean, replace_clean, 1)
+        tier: AnchorTier = "scoped_exact" if scoped else "exact"
+        return _MatchResult(status="matched", updated=updated, tier=tier)
+    if count > 1:
+        rel_lines = _substring_match_lines(target_text, search_clean)
+        return _MatchResult(
+            status="ambiguous",
+            ambiguous_lines=[ln + line_offset for ln in rel_lines],
+        )
+
+    search_lines = search_clean.splitlines()
+    replace_lines = replace_clean.splitlines()
+    win_len = len(search_lines)
+    if win_len == 0 or win_len > len(target_lines):
+        return _MatchResult(status="none")
+
+    target_raw = [line.rstrip("\r\n") for line in target_lines]
+    target_norm = [line.rstrip(" \t\r\n") for line in target_lines]
+
+    # Tier 2: Trailing-whitespace and CRLF/LF normalized line-exact match.
+    search_norm = [line.rstrip(" \t") for line in search_lines]
+    tier2_matches = [
+        idx
+        for idx in range(len(target_norm) - win_len + 1)
+        if target_norm[idx : idx + win_len] == search_norm
+    ]
+    if len(tier2_matches) == 1:
+        start = tier2_matches[0]
+        matched_slice = target_lines[start : start + win_len]
+        repl_formatted = _format_replacement_lines(replace_lines, matched_slice, default_nl)
+        updated = "".join(
+            list(target_lines[:start]) + repl_formatted + list(target_lines[start + win_len :])
+        )
+        t2_tier: AnchorTier = "scoped_rstrip_newline" if tier_prefix else "rstrip_newline"
+        return _MatchResult(status="matched", updated=updated, tier=t2_tier)
+    if len(tier2_matches) > 1:
+        return _MatchResult(
+            status="ambiguous",
+            ambiguous_lines=[idx + 1 + line_offset for idx in tier2_matches],
+        )
+
+    # Tier 3: Indentation-tolerant structural match (exact relative indentation).
+    if any(line.strip() for line in search_lines):
+        dedented_search = [
+            line.rstrip(" \t") if line.strip() else ""
+            for line in textwrap.dedent("\n".join(search_lines)).splitlines()
+        ]
+        first_idx = next(idx for idx, line in enumerate(dedented_search) if line)
+        first_stripped = dedented_search[first_idx]
+        target_stripped = [line.strip() for line in target_raw]
+
+        tier3_matches: list[tuple[int, str]] = []
+        for start in range(len(target_raw) - win_len + 1):
+            if target_stripped[start + first_idx] != first_stripped:
+                continue
+            window = target_raw[start : start + win_len]
+            base_indent = _common_leading_indent(window)
+            norm_window = [
+                line[len(base_indent) :].rstrip(" \t") if line.strip() else ""
+                for line in window
+            ]
+            if norm_window == dedented_search:
+                tier3_matches.append((start, base_indent))
+
+        if len(tier3_matches) == 1:
+            start, base_indent = tier3_matches[0]
+            dedented_replace = textwrap.dedent("\n".join(replace_lines)).splitlines()
+            reindented = [
+                (base_indent + line) if line.strip() else "" for line in dedented_replace
+            ]
+            matched_slice = target_lines[start : start + win_len]
+            repl_formatted = _format_replacement_lines(reindented, matched_slice, default_nl)
+            updated = "".join(
+                list(target_lines[:start]) + repl_formatted + list(target_lines[start + win_len :])
+            )
+            t3_tier: AnchorTier = "scoped_dedent_indent" if tier_prefix else "dedent_indent"
+            return _MatchResult(status="matched", updated=updated, tier=t3_tier)
+        if len(tier3_matches) > 1:
+            return _MatchResult(
+                status="ambiguous",
+                ambiguous_lines=[idx + 1 + line_offset for idx, _indent in tier3_matches],
+            )
+
+    del normalized
+    return _MatchResult(status="none")
+
+
 def _apply_single_anchored_edit(
     normalized: str,
     current: str,
     raw_search: str,
     raw_replace: str,
+    *,
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> tuple[str, AnchorTier]:
-    # Tier 1a: Exact raw substring match (preserves literal code untouched).
-    raw_count = current.count(raw_search)
-    if raw_count == 1:
+    target_lines = current.splitlines(keepends=True)
+    target_raw = [line.rstrip("\r\n") for line in target_lines]
+    default_nl = _detect_newline(current)
+
+    # Check raw exact substring inside scoped window (when hinted) or full file first.
+    if start_line is None and current.count(raw_search) == 1:
         repl = raw_replace
         if _has_uniform_replace_prefixes(raw_replace):
             repl, _ = _strip_line_number_prefixes(raw_replace)
         return current.replace(raw_search, repl, 1), "exact"
-    if raw_count > 1:
-        lines = _substring_match_lines(current, raw_search)
-        raise PatchApplyError(
-            f"Search anchor matched {raw_count} locations in {normalized} "
-            f"({_format_line_list(lines)}; must match exactly 1). "
-            "Include 2-3 additional surrounding context lines.",
-            retryable=True,
-        )
 
-    # Defensive line-number prefix stripping (only when all non-empty lines match).
     search_clean, search_stripped = _strip_line_number_prefixes(raw_search)
     replace_clean, _replace_stripped = _strip_line_number_prefixes(raw_replace)
     if not search_stripped:
@@ -340,111 +480,119 @@ def _apply_single_anchored_edit(
         if not _has_uniform_replace_prefixes(raw_replace):
             replace_clean = raw_replace
 
-    if search_stripped:
-        if not search_clean.strip():
-            raise PatchApplyError(
-                f"Empty search anchor for {normalized} after stripping line-number prefixes; "
-                "include 3-8 distinctive lines without prefixes.",
-                retryable=True,
-            )
-        clean_count = current.count(search_clean)
-        if clean_count == 1:
-            return current.replace(search_clean, replace_clean, 1), "exact"
-        if clean_count > 1:
-            lines = _substring_match_lines(current, search_clean)
-            raise PatchApplyError(
-                f"Search anchor matched {clean_count} locations in {normalized} "
-                f"({_format_line_list(lines)}; must match exactly 1). "
-                "Include 2-3 additional surrounding context lines.",
-                retryable=True,
-            )
+    if search_stripped and not search_clean.strip():
+        raise PatchApplyError(
+            f"Empty search anchor for {normalized} after stripping line-number prefixes; "
+            "include 3-8 distinctive lines without prefixes.",
+            retryable=True,
+        )
 
-    target_lines = current.splitlines(keepends=True)
-    target_raw = [line.rstrip("\r\n") for line in target_lines]
-    target_norm = [line.rstrip(" \t\r\n") for line in target_lines]
-    default_nl = _detect_newline(current)
     search_lines = search_clean.splitlines()
-    replace_lines = replace_clean.splitlines()
-    win_len = len(search_lines)
 
-    if win_len > 0 and win_len <= len(target_lines):
-        # Tier 2: Trailing-whitespace and CRLF/LF normalized line-exact match.
-        search_norm = [line.rstrip(" \t") for line in search_lines]
-        tier2_matches = [
-            idx
-            for idx in range(len(target_norm) - win_len + 1)
-            if target_norm[idx : idx + win_len] == search_norm
-        ]
-        if len(tier2_matches) == 1:
-            start = tier2_matches[0]
-            matched_slice = target_lines[start : start + win_len]
-            repl_formatted = _format_replacement_lines(
-                replace_lines, matched_slice, default_nl
+    # Scoped 3-tier matching first when start_line is provided.
+    if start_line is not None and target_lines:
+        clamped_start = max(1, min(start_line, len(target_lines)))
+        eff_end = (
+            end_line
+            if end_line is not None and end_line >= clamped_start
+            else clamped_start + max(len(search_lines), 1) - 1
+        )
+        scoped_lo = max(0, clamped_start - 1 - _SCOPED_MARGIN_LINES)
+        scoped_hi = min(len(target_lines), eff_end + _SCOPED_MARGIN_LINES)
+        scoped_slice = target_lines[scoped_lo:scoped_hi]
+
+        raw_scoped_res = _match_and_apply_in_lines(
+            normalized=normalized,
+            target_lines=scoped_slice,
+            default_nl=default_nl,
+            search_clean=raw_search if search_stripped else search_clean,
+            replace_clean=(
+                raw_replace
+                if search_stripped and not _has_uniform_replace_prefixes(raw_replace)
+                else replace_clean
+            ),
+            line_offset=scoped_lo,
+            scoped=True,
+        )
+        if raw_scoped_res.status == "matched" and raw_scoped_res.tier is not None:
+            return (
+                "".join(target_lines[:scoped_lo])
+                + raw_scoped_res.updated
+                + "".join(target_lines[scoped_hi:]),
+                raw_scoped_res.tier,
             )
-            updated = "".join(
-                target_lines[:start] + repl_formatted + target_lines[start + win_len :]
+        if search_stripped:
+            scoped_res = _match_and_apply_in_lines(
+                normalized=normalized,
+                target_lines=scoped_slice,
+                default_nl=default_nl,
+                search_clean=search_clean,
+                replace_clean=replace_clean,
+                line_offset=scoped_lo,
+                scoped=True,
             )
-            return updated, "rstrip_newline"
-        if len(tier2_matches) > 1:
-            line_nums = [idx + 1 for idx in tier2_matches]
-            raise PatchApplyError(
-                f"Search anchor matched {len(tier2_matches)} locations in {normalized} "
-                f"({_format_line_list(line_nums)}; must match exactly 1). "
-                "Include 2-3 additional surrounding context lines.",
-                retryable=True,
-            )
-
-        # Tier 3: Indentation-tolerant structural match (exact relative indentation).
-        if any(line.strip() for line in search_lines):
-            dedented_search = [
-                line.rstrip(" \t") if line.strip() else ""
-                for line in textwrap.dedent("\n".join(search_lines)).splitlines()
-            ]
-            first_idx = next(idx for idx, line in enumerate(dedented_search) if line)
-            first_stripped = dedented_search[first_idx]
-            target_stripped = [line.strip() for line in target_raw]
-
-            tier3_matches: list[tuple[int, str]] = []
-            for start in range(len(target_raw) - win_len + 1):
-                if target_stripped[start + first_idx] != first_stripped:
-                    continue
-                window = target_raw[start : start + win_len]
-                base_indent = _common_leading_indent(window)
-                norm_window = [
-                    line[len(base_indent) :].rstrip(" \t") if line.strip() else ""
-                    for line in window
-                ]
-                if norm_window == dedented_search:
-                    tier3_matches.append((start, base_indent))
-
-            if len(tier3_matches) == 1:
-                start, base_indent = tier3_matches[0]
-                dedented_replace = textwrap.dedent("\n".join(replace_lines)).splitlines()
-                reindented = [
-                    (base_indent + line) if line.strip() else "" for line in dedented_replace
-                ]
-                matched_slice = target_lines[start : start + win_len]
-                repl_formatted = _format_replacement_lines(
-                    reindented, matched_slice, default_nl
-                )
-                updated = "".join(
-                    target_lines[:start] + repl_formatted + target_lines[start + win_len :]
-                )
-                return updated, "dedent_indent"
-            if len(tier3_matches) > 1:
-                line_nums = [idx + 1 for idx, _indent in tier3_matches]
+            if scoped_res.status == "ambiguous":
                 raise PatchApplyError(
-                    f"Search anchor matched {len(tier3_matches)} locations in {normalized} "
-                    f"({_format_line_list(line_nums)}; must match exactly 1). "
-                    "Include 2-3 additional surrounding context lines.",
+                    f"Search anchor matched {len(scoped_res.ambiguous_lines)} locations in "
+                    f"{normalized} ({_format_line_list(scoped_res.ambiguous_lines)}; "
+                    "must match exactly 1). Include 2-3 additional surrounding context lines.",
                     retryable=True,
                 )
+            if scoped_res.status == "matched" and scoped_res.tier is not None:
+                return (
+                    "".join(target_lines[:scoped_lo])
+                    + scoped_res.updated
+                    + "".join(target_lines[scoped_hi:]),
+                    scoped_res.tier,
+                )
+        elif raw_scoped_res.status == "ambiguous":
+            raise PatchApplyError(
+                f"Search anchor matched {len(raw_scoped_res.ambiguous_lines)} locations in "
+                f"{normalized} ({_format_line_list(raw_scoped_res.ambiguous_lines)}; "
+                "must match exactly 1). Include 2-3 additional surrounding context lines.",
+                retryable=True,
+            )
+
+    # Full-file 3-tier fallback.
+    full_res = _match_and_apply_in_lines(
+        normalized=normalized,
+        target_lines=target_lines,
+        default_nl=default_nl,
+        search_clean=search_clean,
+        replace_clean=replace_clean,
+        line_offset=0,
+        scoped=False,
+    )
+    if full_res.status == "ambiguous":
+        raise PatchApplyError(
+            f"Search anchor matched {len(full_res.ambiguous_lines)} locations in {normalized} "
+            f"({_format_line_list(full_res.ambiguous_lines)}; must match exactly 1). "
+            "Include 2-3 additional surrounding context lines.",
+            retryable=True,
+        )
+    if full_res.status == "matched" and full_res.tier is not None:
+        return full_res.updated, full_res.tier
 
     excerpt = _find_nearest_snippet_excerpt(normalized, target_raw, search_lines)
-    hint = f"\n\n{excerpt}" if excerpt else ""
+    hints: list[str] = []
+    if excerpt:
+        hints.append(excerpt)
+    if start_line is not None and target_raw:
+        hint_lo = max(0, min(start_line - 1, len(target_raw) - 1) - 6)
+        hint_hi = min(len(target_raw), hint_lo + _NEAREST_EXCERPT_LINES)
+        hint_lo = max(0, hint_hi - _NEAREST_EXCERPT_LINES)
+        hint_block = "\n".join(f"{idx + 1} | {target_raw[idx]}" for idx in range(hint_lo, hint_hi))
+        around_text = (
+            f"Lines around requested start_line L{start_line} in {normalized} "
+            f"(L{hint_lo + 1}-L{hint_hi}):\n{hint_block}"
+        )
+        if f"(L{hint_lo + 1}-L{hint_hi})" not in excerpt:
+            hints.append(around_text)
+    hint = ("\n\n" + "\n\n".join(hints)) if hints else ""
     raise PatchApplyError(
         f"Search anchor not found in {normalized}. "
-        "Keep search anchors compact (3-8 distinctive lines) without line-number prefixes."
+        "Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, "
+        "and include matching start_line/end_line."
         f"{hint}",
         retryable=True,
     )
@@ -542,7 +690,12 @@ def apply_anchored_edits_with_stats(
         ):
             assert edit.search is not None and edit.replace is not None
             updated, tier = _apply_single_anchored_edit(
-                normalized, current, edit.search, edit.replace
+                normalized,
+                current,
+                edit.search,
+                edit.replace,
+                start_line=edit.start_line,
+                end_line=edit.end_line,
             )
             working[normalized] = updated
             tier_counts[tier] = tier_counts.get(tier, 0) + 1

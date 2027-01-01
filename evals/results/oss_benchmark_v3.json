@@ -1,0 +1,396 @@
+{
+  "benchmark": "oss_benchmark_v3",
+  "sandbox": "docker (network_disabled=True)",
+  "total_bugs": 10,
+  "solved": "40.0% (4/10)",
+  "pass_at_1": "30.0% (3/10)",
+  "reproduction_rate": "100.0% (10/10)",
+  "multi_file_fixes": 0,
+  "total_investigation_tool_calls": 18,
+  "anchor_tier_totals": {
+    "scoped_exact": 14
+  },
+  "median_latency_seconds": 49.4,
+  "avg_tokens_per_bug": 18403,
+  "avg_estimated_cost_usd": 0.002162,
+  "results": [
+    {
+      "id": "oss_01_click_74f01919",
+      "repo": "pallets/click",
+      "pr_or_issue_url": "https://github.com/pallets/click/commit/74f019190968ade4214d5ecff0c6053367d964b4",
+      "base_commit": "b15f28270a1ec17a11af3de29dc586d3524fb71a",
+      "fix_commit": "74f019190968ade4214d5ecff0c6053367d964b4",
+      "upstream_changed_files": 1,
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 10,
+      "elapsed_seconds": 74.983,
+      "files_touched": [],
+      "multi_file_fix": false,
+      "risk_level": null,
+      "risk_reasons": [],
+      "audit": null,
+      "total_input_tokens": 27364,
+      "total_output_tokens": 1879,
+      "estimated_cost_usd": 0.003488,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 1,
+      "investigation_files": [
+        "src/click/core.py"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 3
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    },
+    {
+      "id": "oss_02_click_7e2545f4",
+      "repo": "pallets/click",
+      "pr_or_issue_url": "https://github.com/pallets/click/commit/7e2545f4d99bf0233020e6e1c04d2f4e2f46b259",
+      "base_commit": "6ca1f700e9d8c79517b04f6b004d92f6271c9183",
+      "fix_commit": "7e2545f4d99bf0233020e6e1c04d2f4e2f46b259",
+      "upstream_changed_files": 1,
+      "status": "PATCH_FAILED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 7,
+      "elapsed_seconds": 52.538,
+      "files_touched": [],
+      "multi_file_fix": false,
+      "risk_level": null,
+      "risk_reasons": [],
+      "audit": null,
+      "total_input_tokens": 19408,
+      "total_output_tokens": 600,
+      "estimated_cost_usd": 0.002181,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [],
+      "anchor_tiers": {},
+      "patch_retry_errors": [
+        "Edit for src/click/core.py must provide search/replace or updated_content.",
+        "Edit for src/click/core.py must provide search/replace or updated_content.",
+        "Edit for src/click/core.py must provide search/replace or updated_content."
+      ],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Edit for src/click/core.py must provide search/replace or updated_content."
+    },
+    {
+      "id": "oss_03_packaging_4f45b64f",
+      "repo": "pypa/packaging",
+      "pr_or_issue_url": "https://github.com/pypa/packaging/commit/4f45b64f88e81c2fff0826c237ac86035602c5ca",
+      "base_commit": "864bb4c3e02f9e08157c63ab04b84ff20caafc1f",
+      "fix_commit": "4f45b64f88e81c2fff0826c237ac86035602c5ca",
+      "upstream_changed_files": 1,
+      "status": "PATCH_FAILED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 7,
+      "elapsed_seconds": 25.574,
+      "files_touched": [],
+      "multi_file_fix": false,
+      "risk_level": null,
+      "risk_reasons": [],
+      "audit": null,
+      "total_input_tokens": 18765,
+      "total_output_tokens": 1228,
+      "estimated_cost_usd": 0.002368,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [],
+      "anchor_tiers": {},
+      "patch_retry_errors": [
+        "Edit for src/packaging/markers.py must provide search/replace or updated_content.",
+        "Search anchor not found in src/packaging/markers.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.",
+        "Search anchor not found in src/packaging/markers.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line."
+      ],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Search anchor not found in src/packaging/markers.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.\n\nNearest snippet in src/packaging/markers.py (L624-L637):\n624 |             markers = state[\"_markers\"]\n625 |             if isinstance(markers, list):\n626 |                 self._markers = markers\n627 |                 return\n628 |         if isinstance(state, tuple) and len(state) == 2:\n629 |             # Old format (packaging <= 26.1, __slots__): (None, {slot: value}).\n630 |             _, slot_dict = state\n631 |             if isinstance(slot_dict, dict) and \"_markers\" in slot_dict:\n632 |                 markers = slot_dict[\"_markers\"]\n633 |                 if isinstance(markers, list):\n634 |                     self._markers = markers\n635 |                     return\n636 |         raise TypeError(f\"Cannot restore Marker from {state!r}\")\n637 | \n\nLines around requested start_line L619 in src/packaging/markers.py (L613-L626):\n613 |         # State restoration can replace the tree on an existing instance.\n614 |         self._serialized = None\n615 |         if isinstance(state, str):\n616 |             # New format (26.2+): just the marker expression string.\n617 |             try:\n618 |                 self._markers = _normalize_extra_values(_parse_marker(state))\n619 |             except ParserSyntaxError as exc:\n620 |                 raise TypeError(f\"Cannot restore Marker from {state!r}\") from exc\n621 |             return\n622 |         if isinstance(state, dict) and \"_markers\" in state:\n623 |             # Old format (packaging <= 26.1, no __slots__): plain __dict__.\n624 |             markers = state[\"_markers\"]\n625 |             if isinstance(markers, list):\n626 |                 self._markers = markers"
+    },
+    {
+      "id": "oss_04_packaging_a39ad64d",
+      "repo": "pypa/packaging",
+      "pr_or_issue_url": "https://github.com/pypa/packaging/commit/a39ad64d6a1d830bbb38026bce5b580bcb12160f",
+      "base_commit": "3350c96791d3fd6252e38e6fb67478436f087cb2",
+      "fix_commit": "a39ad64d6a1d830bbb38026bce5b580bcb12160f",
+      "upstream_changed_files": 1,
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": true,
+      "reproduced": true,
+      "patch_attempts": 1,
+      "steps": 8,
+      "elapsed_seconds": 48.573,
+      "files_touched": [
+        "src/packaging/dependency_groups.py"
+      ],
+      "multi_file_fix": false,
+      "risk_level": "LOW",
+      "risk_reasons": [],
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": false,
+        "skip_reason": null
+      },
+      "total_input_tokens": 12478,
+      "total_output_tokens": 1039,
+      "estimated_cost_usd": 0.001814,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [
+        "src/packaging/dependency_groups.py"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 1
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "0c12c997f7a978f035cf31f25f266476b731d8ebad675a2c1ff16a24dc811f75",
+      "failure_reason": null
+    },
+    {
+      "id": "oss_05_more_itertools_9cb9bf10",
+      "repo": "more-itertools/more-itertools",
+      "pr_or_issue_url": "https://github.com/more-itertools/more-itertools/commit/9cb9bf106364ece6ec66890398dc82a723c850de",
+      "base_commit": "38a26e64cb4527d8130cc1c64bb182cd3841946e",
+      "fix_commit": "9cb9bf106364ece6ec66890398dc82a723c850de",
+      "upstream_changed_files": 1,
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 9,
+      "elapsed_seconds": 64.343,
+      "files_touched": [],
+      "multi_file_fix": false,
+      "risk_level": null,
+      "risk_reasons": [],
+      "audit": null,
+      "total_input_tokens": 19248,
+      "total_output_tokens": 1109,
+      "estimated_cost_usd": 0.002368,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [],
+      "anchor_tiers": {
+        "scoped_exact": 2
+      },
+      "patch_retry_errors": [
+        "Search anchor not found in more_itertools/more.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line."
+      ],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    },
+    {
+      "id": "oss_06_more_itertools_1f0053e0",
+      "repo": "more-itertools/more-itertools",
+      "pr_or_issue_url": "https://github.com/more-itertools/more-itertools/commit/1f0053e0d9663cb5a30061e4cbe9d4bade5b40e2",
+      "base_commit": "c3bad73b8338ef3a16fc80f87499c81e5a67973f",
+      "fix_commit": "1f0053e0d9663cb5a30061e4cbe9d4bade5b40e2",
+      "upstream_changed_files": 1,
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 2,
+      "steps": 10,
+      "elapsed_seconds": 88.089,
+      "files_touched": [
+        "more_itertools/recipes.py"
+      ],
+      "multi_file_fix": false,
+      "risk_level": "LOW",
+      "risk_reasons": [],
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": true,
+        "skip_reason": "RouterError: Groq audit failed (openai/gpt-oss-120b): Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01k9232j2cfwksjwt49f93tbhf` service tier `on_demand` on tokens per day (TPD): Limit 200000, Used"
+      },
+      "total_input_tokens": 14116,
+      "total_output_tokens": 959,
+      "estimated_cost_usd": 0.001795,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [
+        "more_itertools/recipes.py"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 2
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "ca938b2377c9ed3a15221d2d39d5d887f9d4ddc91d6bae7207ba324cdd10a2d5",
+      "failure_reason": null
+    },
+    {
+      "id": "oss_07_tomli_4e245a4b",
+      "repo": "hukkin/tomli",
+      "pr_or_issue_url": "https://github.com/hukkin/tomli/commit/4e245a4bbbefed99e550e196095ea65c851cf31d",
+      "base_commit": "facdab0f5aacc5eb223753c42604d5de7bdaee9d",
+      "fix_commit": "4e245a4bbbefed99e550e196095ea65c851cf31d",
+      "upstream_changed_files": 1,
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": true,
+      "reproduced": true,
+      "patch_attempts": 1,
+      "steps": 8,
+      "elapsed_seconds": 46.763,
+      "files_touched": [
+        "src/tomli/_parser.py"
+      ],
+      "multi_file_fix": false,
+      "risk_level": "LOW",
+      "risk_reasons": [],
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": true,
+        "skip_reason": "RouterError: Groq audit failed (openai/gpt-oss-120b): Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01k9232j2cfwksjwt49f93tbhf` service tier `on_demand` on tokens per day (TPD): Limit 200000, Used"
+      },
+      "total_input_tokens": 7752,
+      "total_output_tokens": 589,
+      "estimated_cost_usd": 0.001011,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 2,
+      "investigation_files": [
+        "src/tomli/__init__.py",
+        "src/tomli/_parser.py"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 1
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "8a02d7409b0fc1a04b98ba044428ed8da5fbc52ad14a881fdceb8513f8cf32c4",
+      "failure_reason": null
+    },
+    {
+      "id": "oss_08_boltons_2ecf547b",
+      "repo": "mahmoud/boltons",
+      "pr_or_issue_url": "https://github.com/mahmoud/boltons/commit/2ecf547be07e4458fa6b22129d208402392317c9",
+      "base_commit": "69a1214879f872c8d1ed9686444ec647fc7ab8d5",
+      "fix_commit": "2ecf547be07e4458fa6b22129d208402392317c9",
+      "upstream_changed_files": 1,
+      "status": "READY_FOR_PR",
+      "solved": true,
+      "pass_at_1": true,
+      "reproduced": true,
+      "patch_attempts": 1,
+      "steps": 8,
+      "elapsed_seconds": 47.125,
+      "files_touched": [
+        "boltons/excutils.py"
+      ],
+      "multi_file_fix": false,
+      "risk_level": "LOW",
+      "risk_reasons": [],
+      "audit": {
+        "approved": true,
+        "severity": "LOW",
+        "provider": "groq",
+        "model": "openai/gpt-oss-120b",
+        "skipped": true,
+        "skip_reason": "RouterError: Groq audit failed (openai/gpt-oss-120b): Error code: 429 - Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01k9232j2cfwksjwt49f93tbhf` service tier `on_demand` on tokens per day (TPD): Limit 200000, Used"
+      },
+      "total_input_tokens": 5857,
+      "total_output_tokens": 480,
+      "estimated_cost_usd": 0.000778,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 1,
+      "investigation_files": [
+        "boltons/excutils.py"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 1
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": "6abf1a3369b4de53efdef9d36f437619c00fa28b85cf0a40da89f720a0bf4952",
+      "failure_reason": null
+    },
+    {
+      "id": "oss_09_boltons_2873144d",
+      "repo": "mahmoud/boltons",
+      "pr_or_issue_url": "https://github.com/mahmoud/boltons/commit/2873144dc5646331e9466893424fd7b42334d25e",
+      "base_commit": "6270b5e35ed902859df6188970eec5bee5ab73d1",
+      "fix_commit": "2873144dc5646331e9466893424fd7b42334d25e",
+      "upstream_changed_files": 1,
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 10,
+      "elapsed_seconds": 42.835,
+      "files_touched": [],
+      "multi_file_fix": false,
+      "risk_level": null,
+      "risk_reasons": [],
+      "audit": null,
+      "total_input_tokens": 25690,
+      "total_output_tokens": 1238,
+      "estimated_cost_usd": 0.003064,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 3,
+      "investigation_files": [
+        "boltons/statsutils.py"
+      ],
+      "anchor_tiers": {
+        "scoped_exact": 3
+      },
+      "patch_retry_errors": [],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    },
+    {
+      "id": "oss_10_click_c53d3732",
+      "repo": "pallets/click",
+      "pr_or_issue_url": "https://github.com/pallets/click/commit/c53d3732b98c764932e146c007146ad402acb229",
+      "base_commit": "bb695aaecdef95832d167fc1d508921745aa824e",
+      "fix_commit": "c53d3732b98c764932e146c007146ad402acb229",
+      "upstream_changed_files": 1,
+      "status": "MAX_RETRIES_EXCEEDED",
+      "solved": false,
+      "pass_at_1": false,
+      "reproduced": true,
+      "patch_attempts": 3,
+      "steps": 8,
+      "elapsed_seconds": 50.228,
+      "files_touched": [],
+      "multi_file_fix": false,
+      "risk_level": null,
+      "risk_reasons": [],
+      "audit": null,
+      "total_input_tokens": 23125,
+      "total_output_tokens": 1105,
+      "estimated_cost_usd": 0.002755,
+      "investigation_skipped": false,
+      "investigation_tool_calls": 1,
+      "investigation_files": [],
+      "anchor_tiers": {
+        "scoped_exact": 1
+      },
+      "patch_retry_errors": [
+        "Search anchor not found in src/click/core.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.",
+        "Search anchor not found in src/click/core.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line."
+      ],
+      "proof_bundle_sha256": null,
+      "failure_reason": "Reached max patch retries (3)"
+    }
+  ]
+}

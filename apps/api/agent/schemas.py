@@ -114,11 +114,22 @@ class FileEdit(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     path: str = Field(description="Relative POSIX path of an existing non-test source file.")
+    start_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-indexed start line hint matching the FILE: line numbers.",
+    )
+    end_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-indexed end line hint matching the FILE: line numbers.",
+    )
     search: str | None = Field(
         default=None,
         description=(
-            "Exact snippet (include 2-4 surrounding context lines) matching exactly once "
-            "in the target file. Prefer search/replace over updated_content."
+            "Compact snippet (3-8 distinctive lines, no line-number prefixes) matching "
+            "uniquely inside the target line range or file. Prefer search/replace over "
+            "updated_content."
         ),
     )
     replace: str | None = Field(

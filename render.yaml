@@ -25,7 +25,7 @@ services:
       - key: LLM_PER_CALL_TIMEOUT_SECONDS
         value: "30"
       - key: AGENT_MAX_STEPS
-        value: "11"
+        value: "13"
       - key: AGENT_MAX_PATCH_RETRIES
         value: "3"
       - key: AGENT_MAX_WALL_CLOCK_SECONDS

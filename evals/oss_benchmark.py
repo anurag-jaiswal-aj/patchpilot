@@ -208,9 +208,23 @@ def run_benchmark(
 
         bug_anchor_tiers: dict[str, int] = {}
         bug_retry_errors: list[str] = []
+        bug_inv_calls = 0
+        bug_inv_files: list[str] = []
+        bug_inv_skipped: bool | None = None
 
         def _on_event(event_type: str, payload: dict[str, Any]) -> None:
-            if event_type != "node.completed" or payload.get("node") != "patch":
+            nonlocal bug_inv_calls, bug_inv_skipped
+            if event_type != "node.completed":
+                return
+            node_name = payload.get("node")
+            if node_name == "investigate":
+                bug_inv_skipped = bool(payload.get("skipped", False))
+                bug_inv_calls = int(payload.get("tool_calls", 0) or 0)
+                raw_files = payload.get("files_inspected")
+                if isinstance(raw_files, list):
+                    bug_inv_files.extend(str(p) for p in raw_files)
+                return
+            if node_name != "patch":
                 return
             if payload.get("ok"):
                 raw_tiers = payload.get("anchor_tiers")
@@ -295,6 +309,9 @@ def run_benchmark(
             "total_input_tokens": tokens_in,
             "total_output_tokens": tokens_out,
             "estimated_cost_usd": round(cost_usd, 6),
+            "investigation_skipped": bug_inv_skipped,
+            "investigation_tool_calls": bug_inv_calls,
+            "investigation_files": bug_inv_files,
             "anchor_tiers": bug_anchor_tiers,
             "patch_retry_errors": bug_retry_errors,
             "proof_bundle_sha256": (
@@ -306,7 +323,8 @@ def run_benchmark(
         print(
             f"  -> {result.status.value} solved={solved} pass@1={pass_at_1} "
             f"attempts={result.patch_attempts} elapsed={result.elapsed_seconds:.2f}s "
-            f"tiers={bug_anchor_tiers} files={files_touched} cost=${cost_usd:.6f}",
+            f"inv_tools={bug_inv_calls} tiers={bug_anchor_tiers} files={files_touched} "
+            f"cost=${cost_usd:.6f}",
             flush=True,
         )
         if pace_seconds > 0 and idx < len(entries) - 1:
@@ -338,6 +356,7 @@ def run_benchmark(
             f"{(100 * repro_count / total):.1f}% ({repro_count}/{total})" if total else "n/a"
         ),
         "multi_file_fixes": multi_count,
+        "total_investigation_tool_calls": sum(int(r["investigation_tool_calls"]) for r in rows),
         "anchor_tier_totals": anchor_tier_totals,
         "median_latency_seconds": round(statistics.median(latencies), 2) if latencies else 0.0,
         "avg_tokens_per_bug": avg_tokens,

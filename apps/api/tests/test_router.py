@@ -100,10 +100,11 @@ def test_settings_defaults_do_not_hardcode_secrets(monkeypatch: pytest.MonkeyPat
     assert settings.gemini_patch_model == "gemini-3.8-flash"
     assert settings.groq_fallback_model == "openai/gpt-oss-120b"
     assert settings.groq_rpm == 10.0
-    assert settings.agent_max_steps == 11
+    assert settings.agent_max_steps == 13
     assert settings.agent_max_patch_retries == 3
     assert settings.agent_max_wall_clock_seconds == 120.0
     assert settings.llm_per_call_timeout_seconds == 30.0
+    assert settings.llm_model_cooldown_seconds == 60.0
 
     monkeypatch.setenv("EMBEDDING_DIMENSIONS", "768")
     monkeypatch.setenv("AGENT_MAX_WALL_CLOCK_SECONDS", "180")

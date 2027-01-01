@@ -33,8 +33,9 @@ class Settings(BaseSettings):
     llm_base_backoff_seconds: float = Field(default=1.0, gt=0)
     llm_max_backoff_seconds: float = Field(default=16.0, gt=0)
     llm_per_call_timeout_seconds: float = Field(default=30.0, gt=0)
+    llm_model_cooldown_seconds: float = Field(default=60.0, ge=0)
 
-    agent_max_steps: int = Field(default=11, ge=1)
+    agent_max_steps: int = Field(default=13, ge=1)
     agent_max_patch_retries: int = Field(default=3, ge=1)
     agent_max_wall_clock_seconds: float = Field(default=120.0, gt=0)
 

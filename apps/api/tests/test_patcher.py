@@ -664,3 +664,117 @@ def test_patch_prompt_renders_numbered_file_headers_and_anchor_rules() -> None:
     assert "220 | def stop():" in prompt
     assert "3-8 distinctive lines" in prompt
     assert "omit line-number prefixes" in prompt
+    assert "start_line" in prompt
+
+
+def test_scoped_line_hint_disambiguates_duplicate_blocks_and_falls_back() -> None:
+    filler = "".join(f"x_{i} = {i}\n" for i in range(60))
+    block = "    if self.multiple:\n        return list(value)\n"
+    ws = {
+        "src/click/core.py": (
+            "def first(self, value):\n"
+            + block
+            + filler
+            + "def second(self, value):\n"
+            + block
+        ),
+        "tests/test_core.py": "def test_c(): assert True\n",
+    }
+    adapter = get_language_adapter("python")
+    policy = RepoPolicy()
+
+    # Without start_line, identical block is ambiguous (rejected).
+    with pytest.raises(PatchApplyError, match="matched 2 locations"):
+        apply_anchored_edits_with_stats(
+            ws,
+            [
+                AnchoredFileEdit(
+                    path="src/click/core.py",
+                    search=block.rstrip("\n"),
+                    replace="    if self.multiple:\n        return tuple(value)",
+                )
+            ],
+            adapter,
+            policy,
+        )
+
+    # With start_line pointing near the second block (L64-L65), applies cleanly!
+    patched, _diff, tiers = apply_anchored_edits_with_stats(
+        ws,
+        [
+            AnchoredFileEdit(
+                path="src/click/core.py",
+                start_line=64,
+                end_line=65,
+                search=block.rstrip("\n"),
+                replace="    if self.multiple:\n        return tuple(value)",
+            )
+        ],
+        adapter,
+        policy,
+    )
+    assert tiers == {"scoped_exact": 1}
+    assert "return list(value)" in patched["src/click/core.py"]
+    assert "return tuple(value)" in patched["src/click/core.py"]
+    assert patched["src/click/core.py"].endswith("return tuple(value)\n")
+
+    # Off-by->20-lines hint falls back cleanly to full-file unique match.
+    unique_ws = {
+        "src/mod.py": (
+            "".join(f"a_{i} = {i}\n" for i in range(50))
+            + "def target(n: int) -> int:\n"
+            + "    return n - 1\n"
+        )
+    }
+    patched_fb, _diff_fb, tiers_fb = apply_anchored_edits_with_stats(
+        unique_ws,
+        [
+            AnchoredFileEdit(
+                path="src/mod.py",
+                start_line=5,
+                end_line=6,
+                search="def target(n: int) -> int:\n    return n - 1",
+                replace="def target(n: int) -> int:\n    return n + 1",
+            )
+        ],
+        adapter,
+        policy,
+    )
+    assert tiers_fb == {"exact": 1}
+    assert "return n + 1" in patched_fb["src/mod.py"]
+
+    # Zero match with start_line includes BOTH nearest-snippet and lines around start_line.
+    with pytest.raises(PatchApplyError) as exc_miss:
+        apply_anchored_edits_with_stats(
+            unique_ws,
+            [
+                AnchoredFileEdit(
+                    path="src/mod.py",
+                    start_line=5,
+                    end_line=8,
+                    search="def does_not_exist():\n    return 999",
+                    replace="def does_not_exist():\n    return 1",
+                )
+            ],
+            adapter,
+            policy,
+        )
+    assert "Lines around requested start_line L5" in str(exc_miss.value)
+
+    # Tamper guard still rejects test files even when start_line/end_line are supplied.
+    with pytest.raises(PatchApplyError, match="test file") as exc_test:
+        apply_anchored_edits_with_stats(
+            ws,
+            [
+                AnchoredFileEdit(
+                    path="tests/test_core.py",
+                    start_line=1,
+                    end_line=1,
+                    search="assert True",
+                    replace="assert False",
+                )
+            ],
+            adapter,
+            policy,
+        )
+    assert exc_test.value.retryable is False
