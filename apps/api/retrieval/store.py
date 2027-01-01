@@ -54,20 +54,33 @@ class RetrievalStore(ABC):
 
 
 class PgVectorRetrievalStore(RetrievalStore):
-    def __init__(self, database_url: str, *, embedding_dim: int = 768) -> None:
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        migration_url: str | None = None,
+        embedding_dim: int = 768,
+    ) -> None:
         self._database_url = database_url
+        self._migration_url = migration_url or database_url
         self._embedding_dim = validate_embedding_dim(embedding_dim)
 
-    def _connect(self, *, register_pgvector: bool = True) -> psycopg.Connection[Any]:
+    def _connect(
+        self,
+        *,
+        register_pgvector: bool = True,
+        direct: bool = False,
+    ) -> psycopg.Connection[Any]:
+        target_url = self._migration_url if direct else self._database_url
         # prepare_threshold=None ensures compatibility with Neon PgBouncer transaction pooling.
-        conn = psycopg.connect(self._database_url, autocommit=False, prepare_threshold=None)
+        conn = psycopg.connect(target_url, autocommit=False, prepare_threshold=None)
         if register_pgvector:
             register_vector(conn)
         return conn
 
     def ensure_schema(self) -> None:
         dim = validate_embedding_dim(self._embedding_dim)
-        with self._connect(register_pgvector=False) as conn:
+        with self._connect(register_pgvector=False, direct=True) as conn:
             with conn.cursor() as cur:
                 cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 cur.execute(

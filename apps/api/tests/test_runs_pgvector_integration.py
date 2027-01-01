@@ -25,7 +25,14 @@ from integrations.proof_bundle import build_proof_bundle, verify_proof_bundle
 def test_postgres_runs_and_events_atomic_transitions() -> None:
     settings = Settings()
     assert settings.database_url is not None, "DATABASE_URL must be configured in .env"
-    repo = PostgresRunRepository(settings.database_url.get_secret_value())
+    repo = PostgresRunRepository(
+        settings.database_url.get_secret_value(),
+        migration_url=(
+            settings.database_url_unpooled.get_secret_value()
+            if settings.database_url_unpooled
+            else None
+        ),
+    )
     repo.ensure_schema()
 
     run_id = f"test-{uuid4().hex}"

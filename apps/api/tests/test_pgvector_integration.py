@@ -22,6 +22,11 @@ def test_pgvector_store_upsert_skip_prune_and_code_aware_fts() -> None:
     assert settings.database_url is not None, "DATABASE_URL must be configured in .env"
     store = PgVectorRetrievalStore(
         settings.database_url.get_secret_value(),
+        migration_url=(
+            settings.database_url_unpooled.get_secret_value()
+            if settings.database_url_unpooled
+            else None
+        ),
         embedding_dim=settings.embedding_dimensions,
     )
     store.ensure_schema()

@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     retrieval_max_total_chars: int = Field(default=24_000, ge=500)
 
     database_url: SecretStr | None = None
+    database_url_unpooled: SecretStr | None = None
 
     patchpilot_api_token: SecretStr | None = None
     allow_public_byok_runs: bool = False

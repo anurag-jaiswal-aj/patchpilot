@@ -28,3 +28,4 @@ evals/traces/*.json
 .DS_Store
 .vscode/
 .idea/
+.neon

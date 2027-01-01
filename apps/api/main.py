@@ -306,7 +306,18 @@ def _verify_github_signature(secret: str, body: bytes, signature_header: str | N
 
 def _default_repository(settings: Settings) -> tuple[RunRepository, str]:
     if settings.database_url and settings.database_url.get_secret_value():
-        return PostgresRunRepository(settings.database_url.get_secret_value()), "postgres"
+        migration_url = (
+            settings.database_url_unpooled.get_secret_value()
+            if settings.database_url_unpooled
+            else None
+        )
+        return (
+            PostgresRunRepository(
+                settings.database_url.get_secret_value(),
+                migration_url=migration_url,
+            ),
+            "postgres",
+        )
     return InMemoryRunRepository(), "memory"
 
 
@@ -324,8 +335,14 @@ def _build_default_retriever(settings: Settings, *, hybrid: bool) -> CodeRetriev
     store: PgVectorRetrievalStore | None = None
     embedder: GeminiEmbeddingProvider | None = None
     if hybrid and settings.database_url and settings.gemini_api_key:
+        migration_url = (
+            settings.database_url_unpooled.get_secret_value()
+            if settings.database_url_unpooled
+            else None
+        )
         store = PgVectorRetrievalStore(
             settings.database_url.get_secret_value(),
+            migration_url=migration_url,
             embedding_dim=settings.embedding_dimensions,
         )
         embedder = GeminiEmbeddingProvider(settings=settings)

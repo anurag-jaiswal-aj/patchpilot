@@ -309,15 +309,17 @@ def _row_to_event(row: tuple[Any, ...]) -> RunEventRecord:
 
 
 class PostgresRunRepository(RunRepository):
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, migration_url: str | None = None) -> None:
         self._database_url = database_url
+        self._migration_url = migration_url or database_url
 
-    def _connect(self) -> psycopg.Connection[Any]:
+    def _connect(self, *, direct: bool = False) -> psycopg.Connection[Any]:
+        target_url = self._migration_url if direct else self._database_url
         # prepare_threshold=None ensures compatibility with Neon PgBouncer transaction pooling.
-        return psycopg.connect(self._database_url, autocommit=False, prepare_threshold=None)
+        return psycopg.connect(target_url, autocommit=False, prepare_threshold=None)
 
     def ensure_schema(self) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connect(direct=True) as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS runs (

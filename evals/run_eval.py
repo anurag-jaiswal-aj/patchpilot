@@ -166,6 +166,11 @@ def run_eval_suite(
         store = (
             PgVectorRetrievalStore(
                 cfg.database_url.get_secret_value(),
+                migration_url=(
+                    cfg.database_url_unpooled.get_secret_value()
+                    if cfg.database_url_unpooled
+                    else None
+                ),
                 embedding_dim=cfg.embedding_dimensions,
             )
             if hybrid and cfg.database_url and cfg.gemini_api_key

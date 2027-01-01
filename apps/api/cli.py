@@ -148,8 +148,14 @@ def _build_retriever(settings: Settings, *, hybrid: bool) -> HybridCodeRetriever
     store: PgVectorRetrievalStore | None = None
     embedder: GeminiEmbeddingProvider | None = None
     if hybrid and settings.database_url and settings.gemini_api_key:
+        migration_url = (
+            settings.database_url_unpooled.get_secret_value()
+            if settings.database_url_unpooled
+            else None
+        )
         store = PgVectorRetrievalStore(
             settings.database_url.get_secret_value(),
+            migration_url=migration_url,
             embedding_dim=settings.embedding_dimensions,
         )
         embedder = GeminiEmbeddingProvider(settings=settings)
