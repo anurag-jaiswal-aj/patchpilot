@@ -95,7 +95,7 @@ def test_cross_provider_audit_target_selection() -> None:
     ) == ("groq", "openai/gpt-oss-120b")
     assert both.select_audit_target(
         patch_provider="groq", patch_model="openai/gpt-oss-120b"
-    ) == ("gemini", "gemini-3.8-flash")
+    ) == ("gemini", "gemini-3.5-flash-lite")
 
     gemini_only = LLMRouter(
         settings=Settings(_env_file=None, gemini_api_key="gk", groq_api_key=None),  # type: ignore[call-arg]
@@ -164,7 +164,7 @@ def test_audit_uses_last_patch_usage_after_fallback_and_wraps_untrusted() -> Non
     assert verdict.approved is False
     assert verdict.severity == "HIGH"
     assert verdict.auditor_provider == "gemini"
-    assert verdict.auditor_model == "gemini-3.8-flash"
+    assert verdict.auditor_model == "gemini-3.5-flash-lite"
     assert audit_usage is not None and audit_usage.task == ModelTask.AUDIT
     assert len(gemini.calls) == 1
     assert len(groq.calls) == 0

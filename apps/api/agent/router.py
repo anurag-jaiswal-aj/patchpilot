@@ -348,7 +348,8 @@ class LLMRouter:
 
         if patch_provider == "groq":
             if "gemini" in available:
-                return ("gemini", self._settings.gemini_patch_model)
+                # Prefer the fast triage tier for read-only auditing to avoid patch-tier 503 stalls.
+                return ("gemini", self._settings.gemini_triage_model)
             return None
 
         if "groq" in available:

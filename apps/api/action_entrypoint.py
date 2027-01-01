@@ -254,6 +254,8 @@ def run_action(
         "sandbox_provider": inputs.sandbox,
         "github_base_branch": inputs.base_branch,
     }
+    if not source.get("AGENT_MAX_WALL_CLOCK_SECONDS"):
+        settings_overrides["agent_max_wall_clock_seconds"] = 180.0
     if inputs.gemini_api_key is not None:
         settings_overrides["gemini_api_key"] = inputs.gemini_api_key
     if inputs.groq_api_key is not None:
