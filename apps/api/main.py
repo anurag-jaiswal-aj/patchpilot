@@ -17,21 +17,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, SecretStr
 
+from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
+from agent.policy import load_policy_from_workspace
 from agent.router import LLMRouter, StructuredLLMClient
 from agent.schemas import (
     TERMINAL_OR_PAUSED_STATUSES,
     FailureReport,
     ProofBundle,
     PRResult,
+    RiskLevel,
     RunStatus,
 )
 from agent.workspace import LoadedWorkspace, capture_failure_trace
 from cli import load_fixture
 from config import REPO_ROOT, Settings
 from db.runs import (
+    FingerprintCheckResult,
     InMemoryRunRepository,
     PostgresRunRepository,
+    RepositoryRateLimiter,
     RunEventRecord,
     RunRecord,
     RunRepository,
@@ -44,6 +49,7 @@ from integrations.github_repo import (
     parse_public_github_repo,
     validate_git_ref,
 )
+from integrations.proof_bundle import derive_public_key_info
 from observability.langfuse_tracer import RunTracer, build_tracer
 from resilience import SlidingWindowRateLimiter
 from retrieval.embeddings import GeminiEmbeddingProvider
@@ -178,6 +184,7 @@ class CreateRunRequest(BaseModel):
     test_command: str = "pytest -q"
     hybrid: bool = False
     flaky_check: bool | None = None
+    force: bool = False
 
 
 class RunDetailResponse(BaseModel):
@@ -366,7 +373,7 @@ def create_app(
     retriever: CodeRetriever | None = None,
     tracer: RunTracer | None = None,
     repo_fetcher: RepoFetcher | None = None,
-    public_rate_limiter: SlidingWindowRateLimiter | None = None,
+    public_rate_limiter: SlidingWindowRateLimiter | RepositoryRateLimiter | None = None,
     datasets_root: Path = _DATASETS_ROOT,
 ) -> FastAPI:
     cfg = settings or Settings()
@@ -381,9 +388,13 @@ def create_app(
     llm_router: StructuredLLMClient | None = router
     sb: SandboxProvider | None = sandbox
     fetcher: RepoFetcher = repo_fetcher or fetch_public_github_repo
-    byok_limiter = public_rate_limiter or SlidingWindowRateLimiter(
-        max_requests=cfg.public_byok_rate_limit_per_hour,
-        window_seconds=3600.0,
+    byok_limiter: SlidingWindowRateLimiter | RepositoryRateLimiter = (
+        public_rate_limiter
+        or RepositoryRateLimiter(
+            repo,
+            max_requests=cfg.public_byok_rate_limit_per_hour,
+            window_seconds=3600.0,
+        )
     )
     hub = RunEventHub()
     tasks: set[asyncio.Task[None]] = set()
@@ -435,6 +446,7 @@ def create_app(
         test_command: list[str] | None = None,
         hybrid: bool = False,
         flaky_check: bool = False,
+        force: bool = False,
         byok_gemini_key: str | None = None,
         byok_groq_key: str | None = None,
     ) -> None:
@@ -509,6 +521,34 @@ def create_app(
             def _on_graph_event(ev_type: str, payload: dict[str, Any]) -> None:
                 _persist_and_broadcast(loop, run_id, ev_type, payload)
 
+            effective_repo_key = normalize_repo_key(repo_url or report.fixture_id)
+
+            def _dedup_check(
+                fp: str,
+                rk: str,
+                cmd_text: str,
+                rid: str,
+                win_min: int,
+                is_forced: bool,
+            ) -> FingerprintCheckResult:
+                return repo.check_and_record_fingerprint(
+                    fp,
+                    repo_key=rk,
+                    test_command=cmd_text,
+                    run_id=rid,
+                    window_minutes=win_min,
+                    force=is_forced,
+                )
+
+            def _recent_pr_count(rk: str) -> int:
+                return repo.count_recent_prs(rk, hours=24)
+
+            signing_key_val = (
+                run_settings.patchpilot_signing_private_key.get_secret_value()
+                if run_settings.patchpilot_signing_private_key
+                else None
+            )
+
             result = await asyncio.to_thread(
                 run_remediation,
                 report=report,
@@ -524,6 +564,11 @@ def create_app(
                 sandbox_provider=run_settings.sandbox_provider,
                 network_disabled=(run_settings.sandbox_provider != "ci_runner"),
                 verify_command=effective_verify_command,
+                signing_private_key=signing_key_val,
+                dedup_check=_dedup_check,
+                recent_pr_count_fn=_recent_pr_count,
+                force=force,
+                repo_key=effective_repo_key,
             )
 
             risk_level = result.risk_assessment.level if result.risk_assessment else None
@@ -559,43 +604,77 @@ def create_app(
             final_status = result.status
             pr_url: str | None = None
             if result.status == RunStatus.READY_FOR_PR:
-                pr_result = await publisher.open_draft_pr(
-                    updated,
-                    patched_files=result.patched_files,
-                    base_branch=run_settings.github_base_branch,
-                )
-                if not pr_result.dry_run:
-                    pr_url = pr_result.pr_url
-                    repo.transition_status(
-                        run_id,
-                        expected_statuses=[RunStatus.READY_FOR_PR],
-                        new_status=RunStatus.PR_OPENED,
-                        pr_url=pr_url,
+                loaded_policy = load_policy_from_workspace(workspace_files)
+                recent_prs = repo.count_recent_prs(effective_repo_key, hours=24)
+                pr_limit = loaded_policy.policy.max_prs_per_day
+                if recent_prs >= pr_limit:
+                    cb_reason = (
+                        f"PR circuit breaker tripped: {recent_prs}/{pr_limit} "
+                        "automated PRs in last 24h"
                     )
-                    final_status = RunStatus.PR_OPENED
+                    updated_reasons = [*risk_reasons, cb_reason]
+                    repo.update_run(
+                        run_id,
+                        status=RunStatus.AWAITING_APPROVAL,
+                        risk_level=RiskLevel.HIGH,
+                        risk_reasons=updated_reasons,
+                    )
+                    final_status = RunStatus.AWAITING_APPROVAL
+                    risk_level = RiskLevel.HIGH
                     _persist_and_broadcast(
                         loop,
                         run_id,
-                        "pr.opened",
+                        "pr.circuit_breaker",
                         {
-                            "pr_url": pr_url,
-                            "branch": pr_result.branch,
-                            "title": pr_result.title,
-                            "dry_run": False,
+                            "repo_key": effective_repo_key,
+                            "recent_prs": recent_prs,
+                            "limit": pr_limit,
+                            "reason": cb_reason,
                         },
                     )
                 else:
-                    _persist_and_broadcast(
-                        loop,
-                        run_id,
-                        "pr.dry_run",
-                        {
-                            "branch": pr_result.branch,
-                            "title": pr_result.title,
-                            "dry_run": True,
-                            "reason": pr_result.reason,
-                        },
+                    pr_result = await publisher.open_draft_pr(
+                        updated,
+                        patched_files=result.patched_files,
+                        base_branch=run_settings.github_base_branch,
                     )
+                    if not pr_result.dry_run:
+                        pr_url = pr_result.pr_url
+                        repo.record_pr_opened(
+                            effective_repo_key,
+                            run_id=run_id,
+                            pr_url=pr_url,
+                        )
+                        repo.transition_status(
+                            run_id,
+                            expected_statuses=[RunStatus.READY_FOR_PR],
+                            new_status=RunStatus.PR_OPENED,
+                            pr_url=pr_url,
+                        )
+                        final_status = RunStatus.PR_OPENED
+                        _persist_and_broadcast(
+                            loop,
+                            run_id,
+                            "pr.opened",
+                            {
+                                "pr_url": pr_url,
+                                "branch": pr_result.branch,
+                                "title": pr_result.title,
+                                "dry_run": False,
+                            },
+                        )
+                    else:
+                        _persist_and_broadcast(
+                            loop,
+                            run_id,
+                            "pr.dry_run",
+                            {
+                                "branch": pr_result.branch,
+                                "title": pr_result.title,
+                                "dry_run": True,
+                                "reason": pr_result.reason,
+                            },
+                        )
 
             _persist_and_broadcast(
                 loop,
@@ -640,6 +719,14 @@ def create_app(
             "storage": storage_backend,
             "sandbox_available": active_sandbox.is_available(),
         }
+
+    @app.get("/api/public-key")
+    async def get_public_key() -> dict[str, Any]:
+        secret = cfg.patchpilot_signing_private_key
+        if secret is None or not secret.get_secret_value().strip():
+            return {"configured": False}
+        info = derive_public_key_info(secret.get_secret_value())
+        return {"configured": True, **info}
 
     @app.get("/api/fixtures", response_model=list[FixtureInfo])
     async def list_fixtures() -> list[FixtureInfo]:
@@ -744,6 +831,7 @@ def create_app(
                 ),
                 hybrid=body.hybrid,
                 flaky_check=effective_flaky_check,
+                force=body.force,
                 byok_gemini_key=byok_gemini,
                 byok_groq_key=byok_groq,
             )
@@ -877,6 +965,9 @@ def create_app(
             reviewer_note=body.note or None,
         )
         assert updated is not None
+        if not pr_result.dry_run:
+            repo_key = normalize_repo_key(updated.repo_url or updated.fixture_id)
+            repo.record_pr_opened(repo_key, run_id=run_id, pr_url=pr_result.pr_url)
 
         loop = asyncio.get_running_loop()
         pr_event = "pr.dry_run" if pr_result.dry_run else "pr.opened"

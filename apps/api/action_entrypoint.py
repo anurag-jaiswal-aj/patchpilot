@@ -5,7 +5,7 @@ import os
 import shlex
 import sys
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -13,7 +13,9 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr
 
+from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
+from agent.policy import load_policy_from_workspace
 from agent.router import LLMRouter, StructuredLLMClient
 from agent.schemas import AgentRunResult, FailureReport, ProofBundle, RunStatus
 from agent.workspace import capture_failure_trace, load_workspace
@@ -236,12 +238,70 @@ def _render_job_summary(
     return "\n".join(lines)
 
 
+def count_recent_patchpilot_prs(
+    repo_slug: str,
+    token: str,
+    *,
+    hours: int = 24,
+    client: httpx.Client | None = None,
+    now: datetime | None = None,
+) -> int:
+    normalized = normalize_repo_key(repo_slug)
+    if "/" not in normalized:
+        raise ValueError(f"Invalid GitHub repository slug: {repo_slug!r}")
+    owner, repo_name = normalized.split("/", 1)
+    url = (
+        f"https://api.github.com/repos/{owner}/{repo_name}/pulls"
+        "?state=all&sort=created&direction=desc&per_page=30"
+    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if client is not None:
+        resp = client.get(url, headers=headers, timeout=15.0)
+        resp.raise_for_status()
+        payload = resp.json()
+    else:
+        with httpx.Client() as http_client:
+            resp = http_client.get(url, headers=headers, timeout=15.0)
+            resp.raise_for_status()
+            payload = resp.json()
+
+    if not isinstance(payload, list):
+        return 0
+    cutoff = (now or datetime.now(UTC)) - timedelta(hours=hours)
+    count = 0
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        head = item.get("head")
+        head_ref = str(head.get("ref", "")) if isinstance(head, dict) else ""
+        title = str(item.get("title", ""))
+        if not (head_ref.startswith("patchpilot/") or title.startswith("[PatchPilot]")):
+            continue
+        created_raw = item.get("created_at")
+        if not isinstance(created_raw, str):
+            continue
+        try:
+            created_at = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        if created_at >= cutoff:
+            count += 1
+    return count
+
+
 def run_action(
     *,
     env: Mapping[str, str] | None = None,
     router: StructuredLLMClient | None = None,
     sandbox: SandboxProvider | None = None,
     pr_publisher: PRPublisher | None = None,
+    github_client: httpx.Client | None = None,
 ) -> int:
     source = os.environ if env is None else env
     inputs = parse_action_inputs(source)
@@ -336,6 +396,11 @@ def run_action(
         sandbox_provider=inputs.sandbox,
         network_disabled=(inputs.sandbox != "ci_runner"),
         verify_command=test_command,
+        signing_private_key=(
+            settings.patchpilot_signing_private_key.get_secret_value()
+            if settings.patchpilot_signing_private_key
+            else None
+        ),
     )
 
     effective_status = result.status.value
@@ -354,32 +419,61 @@ def run_action(
         )
         if can_open_pr:
             token_val = inputs.github_token.get_secret_value() if inputs.github_token else ""
-            publisher = pr_publisher or GitHubPRPublisher(token_val)
-            record = _build_run_record(
-                run_id=run_id,
-                repo_id=workspace.repo_id,
-                repo_url=inputs.github_repository,
-                status=result.status,
-                result=result,
-            )
+            loaded_policy = load_policy_from_workspace(workspace.files)
+            pr_limit = loaded_policy.policy.max_prs_per_day
+            breaker_tripped = False
             try:
-                pr_result = asyncio.run(
-                    publisher.open_draft_pr(
-                        record,
-                        patched_files=result.patched_files,
-                        base_branch=inputs.base_branch,
-                    )
+                recent_prs = count_recent_patchpilot_prs(
+                    inputs.github_repository,
+                    token_val,
+                    hours=24,
+                    client=github_client,
                 )
-                if not pr_result.dry_run and pr_result.pr_url:
-                    effective_status = RunStatus.PR_OPENED.value
-                    pr_url = pr_result.pr_url
-                elif result.final_diff:
-                    patch_path = _write_patch_artifact(working_dir, result.final_diff)
+                if recent_prs >= pr_limit:
+                    breaker_tripped = True
+                    pr_error = (
+                        f"PR circuit breaker tripped: {recent_prs}/{pr_limit} "
+                        "automated PRs in last 24h"
+                    )
             except (httpx.HTTPError, ValueError) as exc:
-                pr_error = f"Failed to open Draft PR ({type(exc).__name__}: {exc})"
+                breaker_tripped = True
+                pr_error = (
+                    "PR circuit breaker check failed closed "
+                    f"({type(exc).__name__}: {exc}); skipped opening PR"
+                )
                 print(f"Warning: {pr_error}", file=sys.stderr)
+
+            if breaker_tripped:
+                effective_status = RunStatus.AWAITING_APPROVAL.value
                 if result.final_diff:
                     patch_path = _write_patch_artifact(working_dir, result.final_diff)
+            else:
+                publisher = pr_publisher or GitHubPRPublisher(token_val)
+                record = _build_run_record(
+                    run_id=run_id,
+                    repo_id=workspace.repo_id,
+                    repo_url=inputs.github_repository,
+                    status=result.status,
+                    result=result,
+                )
+                try:
+                    pr_result = asyncio.run(
+                        publisher.open_draft_pr(
+                            record,
+                            patched_files=result.patched_files,
+                            base_branch=inputs.base_branch,
+                        )
+                    )
+                    if not pr_result.dry_run and pr_result.pr_url:
+                        effective_status = RunStatus.PR_OPENED.value
+                        pr_url = pr_result.pr_url
+                    elif result.final_diff:
+                        patch_path = _write_patch_artifact(working_dir, result.final_diff)
+                except (httpx.HTTPError, ValueError) as exc:
+                    pr_error = f"Failed to open Draft PR ({type(exc).__name__}: {exc})"
+                    print(f"Warning: {pr_error}", file=sys.stderr)
+                    if result.final_diff:
+                        patch_path = _write_patch_artifact(working_dir, result.final_diff)
         elif result.final_diff:
             patch_path = _write_patch_artifact(working_dir, result.final_diff)
     elif result.status == RunStatus.AWAITING_APPROVAL and result.final_diff:

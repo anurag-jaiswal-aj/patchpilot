@@ -29,6 +29,8 @@ class RepoPolicy(BaseModel):
     flaky_check_runs: int = Field(default=1, ge=1, le=2)
     enable_cross_model_audit: bool = True
     strict_audit: bool = False
+    dedup_window_minutes: int = Field(default=60, ge=0, le=1440)
+    max_prs_per_day: int = Field(default=5, ge=1, le=50)
 
 
 class LoadedPolicy(BaseModel):

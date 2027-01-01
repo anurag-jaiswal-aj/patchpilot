@@ -9,9 +9,10 @@ from pathlib import Path
 
 from agent.graph import BudgetConfig, run_remediation
 from agent.router import LLMRouter
-from agent.schemas import FailureReport, RunStatus
+from agent.schemas import FailureReport, ProofBundle, RunStatus
 from agent.workspace import capture_failure_trace, load_workspace
 from config import Settings
+from integrations.proof_bundle import verify_proof_bundle, verify_proof_signature
 from observability.langfuse_tracer import build_tracer
 from retrieval.embeddings import GeminiEmbeddingProvider
 from retrieval.hybrid import HybridCodeRetriever
@@ -169,8 +170,71 @@ def _build_retriever(settings: Settings, *, hybrid: bool) -> HybridCodeRetriever
     )
 
 
+def _run_verify_proof(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="patchpilot verify-proof",
+        description=(
+            "Verify SHA-256 integrity and optional Ed25519 signature of a ProofBundle JSON."
+        ),
+    )
+    parser.add_argument(
+        "bundle_path",
+        type=Path,
+        help="Path to a ProofBundle JSON file (or RunDetailResponse / AgentRunResult JSON).",
+    )
+    parser.add_argument(
+        "--public-key",
+        type=str,
+        default=None,
+        help="Expected base64-encoded 32-byte Ed25519 public key.",
+    )
+    args = parser.parse_args(argv)
+    if not args.bundle_path.is_file():
+        print(f"Error: Proof bundle file not found: {args.bundle_path}", file=sys.stderr)
+        return 1
+    try:
+        raw = json.loads(args.bundle_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Error: Failed to read proof bundle JSON: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(raw, dict):
+        print("Error: Proof bundle JSON must be an object.", file=sys.stderr)
+        return 1
+
+    candidate = raw.get("proof_bundle") if isinstance(raw.get("proof_bundle"), dict) else raw
+    if not isinstance(candidate, dict):
+        print("Error: Missing proof_bundle object in JSON.", file=sys.stderr)
+        return 1
+    try:
+        bundle = ProofBundle.model_validate(candidate)
+    except Exception as exc:
+        print(f"Error: Invalid ProofBundle schema: {exc}", file=sys.stderr)
+        return 1
+
+    if not verify_proof_bundle(bundle):
+        print("INVALID: bundle_sha256 mismatch (proof content tampered).", file=sys.stderr)
+        return 1
+
+    if bundle.signature is not None or (args.public_key and args.public_key.strip()):
+        ok, message = verify_proof_signature(
+            bundle,
+            expected_public_key_b64=args.public_key,
+        )
+        if not ok:
+            print(f"INVALID: {message}", file=sys.stderr)
+            return 1
+        print(f"VALID: bundle_sha256={bundle.bundle_sha256} | {message}")
+        return 0
+
+    print(f"VALID (unsigned): bundle_sha256={bundle.bundle_sha256}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "verify-proof":
+        return _run_verify_proof(raw_argv[1:])
+    args = _parse_args(raw_argv)
     settings = Settings()
     if args.sandbox is not None:
         settings = settings.model_copy(update={"sandbox_provider": args.sandbox})
@@ -257,6 +321,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sandbox_provider=settings.sandbox_provider,
         network_disabled=(settings.sandbox_provider != "ci_runner"),
         verify_command=verify_command,
+        signing_private_key=(
+            settings.patchpilot_signing_private_key.get_secret_value()
+            if settings.patchpilot_signing_private_key
+            else None
+        ),
     )
 
     if args.write_patch is not None and result.final_diff:

@@ -11,6 +11,7 @@ export type RunStatus =
   | "REJECTED"
   | "REPRODUCTION_FAILED"
   | "NO_FAILURE"
+  | "DEDUPLICATED"
   | "FLAKY_TEST"
   | "PATCH_FAILED"
   | "MAX_RETRIES_EXCEEDED"
@@ -93,6 +94,14 @@ export interface ProofBudget {
   estimated_cost_usd: number;
 }
 
+export interface ProofSignature {
+  algorithm: "ed25519";
+  key_id: string;
+  public_key: string;
+  signature: string;
+  signed_at: string;
+}
+
 export interface ProofBundle {
   bundle_version: string;
   bundle_sha256: string;
@@ -101,6 +110,7 @@ export interface ProofBundle {
   policy: ProofPolicy;
   audit: AuditVerdict;
   budget: ProofBudget;
+  signature?: ProofSignature | null;
 }
 
 export interface RunRecord extends RunSummary {
@@ -187,6 +197,7 @@ export const TERMINAL_OR_PAUSED_STATUSES: ReadonlySet<RunStatus> = new Set<RunSt
   "REJECTED",
   "REPRODUCTION_FAILED",
   "NO_FAILURE",
+  "DEDUPLICATED",
   "FLAKY_TEST",
   "PATCH_FAILED",
   "MAX_RETRIES_EXCEEDED",

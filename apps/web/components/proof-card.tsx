@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy, Fingerprint, ShieldCheck, ShieldAlert } from "lucide-react";
+import { Check, Copy, Fingerprint, KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import type { ProofBundle } from "@/lib/types";
 
@@ -17,18 +17,24 @@ const SEVERITY_STYLES: Record<"LOW" | "MEDIUM" | "HIGH", string> = {
 
 export function ProofCard({ bundle, visible }: ProofCardProps) {
   const [copied, setCopied] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
+
+  const handleCopyText = async (text: string, onDone: (value: boolean) => void) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onDone(true);
+      setTimeout(() => onDone(false), 1800);
+    } catch {
+      onDone(false);
+    }
+  };
 
   const handleCopySha = async () => {
     if (!bundle) {
       return;
     }
-    try {
-      await navigator.clipboard.writeText(bundle.bundle_sha256);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setCopied(false);
-    }
+    await handleCopyText(bundle.bundle_sha256, setCopied);
   };
 
   return (
@@ -204,6 +210,68 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                 </span>
               </div>
             </div>
+
+            {bundle.signature ? (
+              <div className="border border-emerald-500/30 bg-black p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <KeyRound className="h-3 w-3 text-emerald-400" />
+                    <span className="text-[9px] text-neutral-500 uppercase">
+                      Cryptographic Attestation
+                    </span>
+                  </div>
+                  <span className="border border-emerald-500/40 px-1 py-0 text-[9px] text-emerald-300 uppercase">
+                    {bundle.signature.algorithm}
+                  </span>
+                </div>
+                <div className="mt-1 break-words whitespace-normal text-[10px] leading-relaxed text-neutral-200">
+                  Ed25519 · key <span className="text-emerald-300">{bundle.signature.key_id}</span>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        `patchpilot verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`,
+                        setCopiedCmd
+                      )
+                    }
+                    className="inline-flex items-center gap-1 border border-neutral-700 bg-[#0a0a0a] px-1.5 py-0.5 text-[9px] text-neutral-300 hover:border-neutral-500 hover:text-neutral-100"
+                  >
+                    {copiedCmd ? (
+                      <>
+                        <Check className="h-2.5 w-2.5 text-emerald-400" />
+                        CMD COPIED
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-2.5 w-2.5" />
+                        Copy verify-proof
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(bundle.signature?.public_key ?? "", setCopiedKey)
+                    }
+                    className="inline-flex items-center gap-1 border border-neutral-700 bg-[#0a0a0a] px-1.5 py-0.5 text-[9px] text-neutral-300 hover:border-neutral-500 hover:text-neutral-100"
+                  >
+                    {copiedKey ? (
+                      <>
+                        <Check className="h-2.5 w-2.5 text-emerald-400" />
+                        KEY COPIED
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-2.5 w-2.5" />
+                        Copy pubkey
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         )}
       </div>

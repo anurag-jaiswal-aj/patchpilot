@@ -62,6 +62,15 @@ function summarizeEvent(event: RunEventRecord): string {
   if (typeof p.error === "string") {
     parts.push(p.error);
   }
+  if (typeof p.prior_run_id === "string") {
+    parts.push(`prior=${p.prior_run_id.slice(0, 8)}`);
+  }
+  if (typeof p.hit_count === "number") {
+    parts.push(`hit #${p.hit_count}`);
+  }
+  if (typeof p.reason === "string") {
+    parts.push(p.reason);
+  }
   return parts.join(" · ");
 }
 
@@ -69,7 +78,14 @@ function eventAccentClass(eventType: string): string {
   if (eventType === "run.failed" || eventType === "hitl.rejected") {
     return "text-red-300";
   }
-  if (eventType === "risk_gate.evaluated" || eventType === "pr.dry_run") {
+  if (eventType === "run.deduplicated") {
+    return "text-violet-300";
+  }
+  if (
+    eventType === "risk_gate.evaluated" ||
+    eventType === "pr.dry_run" ||
+    eventType === "pr.circuit_breaker"
+  ) {
     return "text-amber-300";
   }
   if (eventType === "pr.opened" || eventType === "hitl.approved") {

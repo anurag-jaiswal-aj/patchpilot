@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 from agent.policy import LoadedPolicy
 from agent.schemas import (
@@ -13,6 +23,7 @@ from agent.schemas import (
     ProofBundle,
     ProofPolicy,
     ProofReproduction,
+    ProofSignature,
     ProofVerification,
     ReproductionResult,
     RiskAssessment,
@@ -30,6 +41,45 @@ _REFERENCE_RATES_PER_1M_USD: dict[str, tuple[float, float]] = {
 
 
 _OPTIONAL_REPRO_KEYS = ("deps_installed", "deps_skipped", "deps_binary_only")
+_EXCLUDED_HASH_KEYS = frozenset({"bundle_sha256", "signature"})
+
+
+def _decode_b64_key(raw_b64: str, *, expected_len: int, label: str) -> bytes:
+    cleaned = raw_b64.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must not be empty")
+    padded = cleaned + ("=" * ((4 - len(cleaned) % 4) % 4))
+    try:
+        decoded = (
+            base64.urlsafe_b64decode(padded)
+            if ("-" in padded or "_" in padded)
+            else base64.b64decode(padded, validate=True)
+        )
+    except Exception as exc:
+        raise ValueError(f"{label} is not valid base64") from exc
+    if len(decoded) != expected_len:
+        raise ValueError(
+            f"{label} must decode to exactly {expected_len} bytes (got {len(decoded)})"
+        )
+    return decoded
+
+
+def public_key_id(raw_public_key: bytes) -> str:
+    return hashlib.sha256(raw_public_key).hexdigest()[:12]
+
+
+def derive_public_key_info(private_key_b64: str) -> dict[str, str]:
+    seed = _decode_b64_key(private_key_b64, expected_len=32, label="Ed25519 private key")
+    priv = Ed25519PrivateKey.from_private_bytes(seed)
+    raw_pub = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return {
+        "algorithm": "ed25519",
+        "key_id": public_key_id(raw_pub),
+        "public_key": base64.b64encode(raw_pub).decode("ascii"),
+    }
 
 
 def canonical_json(data: Any) -> str:
@@ -41,7 +91,7 @@ def sha256_hex(text: str) -> str:
 
 
 def _strip_null_optional_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
-    cleaned = {k: v for k, v in payload.items() if k != "bundle_sha256"}
+    cleaned = {k: v for k, v in payload.items() if k not in _EXCLUDED_HASH_KEYS}
     repro = cleaned.get("reproduction")
     if isinstance(repro, Mapping):
         cleaned["reproduction"] = {
@@ -52,6 +102,70 @@ def _strip_null_optional_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def compute_bundle_sha256(payload_without_hash: Mapping[str, Any]) -> str:
     return sha256_hex(canonical_json(_strip_null_optional_fields(payload_without_hash)))
+
+
+def sign_proof_bundle(bundle: ProofBundle, private_key_b64: str) -> ProofBundle:
+    if not verify_proof_bundle(bundle):
+        raise ValueError("Cannot sign proof bundle with invalid bundle_sha256")
+    seed = _decode_b64_key(private_key_b64, expected_len=32, label="Ed25519 private key")
+    priv = Ed25519PrivateKey.from_private_bytes(seed)
+    raw_pub = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    sig_bytes = priv.sign(bundle.bundle_sha256.encode("utf-8"))
+    signature = ProofSignature(
+        algorithm="ed25519",
+        key_id=public_key_id(raw_pub),
+        public_key=base64.b64encode(raw_pub).decode("ascii"),
+        signature=base64.b64encode(sig_bytes).decode("ascii"),
+        signed_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+    )
+    return bundle.model_copy(update={"signature": signature})
+
+
+def verify_proof_signature(
+    bundle: ProofBundle,
+    expected_public_key_b64: str | None = None,
+) -> tuple[bool, str]:
+    if not verify_proof_bundle(bundle):
+        return False, "bundle_sha256 mismatch (proof content tampered)"
+    sig = bundle.signature
+    if sig is None:
+        return False, "Proof bundle is unsigned"
+    if sig.algorithm != "ed25519":
+        return False, f"Unsupported signature algorithm: {sig.algorithm!r}"
+    try:
+        actual_pub = _decode_b64_key(
+            sig.public_key, expected_len=32, label="Proof public key"
+        )
+        sig_bytes = _decode_b64_key(
+            sig.signature, expected_len=64, label="Proof signature"
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
+    computed_key_id = public_key_id(actual_pub)
+    if sig.key_id != computed_key_id:
+        return False, f"key_id mismatch (expected {computed_key_id}, got {sig.key_id})"
+
+    if expected_public_key_b64 is not None and expected_public_key_b64.strip():
+        try:
+            expected_pub = _decode_b64_key(
+                expected_public_key_b64, expected_len=32, label="Expected public key"
+            )
+        except ValueError as exc:
+            return False, str(exc)
+        if not hmac.compare_digest(actual_pub, expected_pub):
+            return False, "Signer public key does not match expected key"
+
+    try:
+        Ed25519PublicKey.from_public_bytes(actual_pub).verify(
+            sig_bytes, bundle.bundle_sha256.encode("utf-8")
+        )
+    except InvalidSignature:
+        return False, "Invalid Ed25519 signature"
+    return True, f"Verified Ed25519 signature (key {sig.key_id})"
 
 
 def estimate_cost_usd(usage: Sequence[LLMUsageRecord]) -> float:
@@ -82,6 +196,7 @@ def build_proof_bundle(
     usage: Sequence[LLMUsageRecord],
     sandbox_provider: str = "docker",
     network_disabled: bool = True,
+    signing_private_key: str | None = None,
 ) -> ProofBundle:
     total_in = sum(item.input_tokens for item in usage)
     total_out = sum(item.output_tokens for item in usage)
@@ -135,7 +250,7 @@ def build_proof_bundle(
     }
     bundle_sha256 = compute_bundle_sha256(body_without_hash)
 
-    return ProofBundle(
+    bundle = ProofBundle(
         bundle_version="1.0",
         bundle_sha256=bundle_sha256,
         reproduction=proof_repro,
@@ -144,6 +259,9 @@ def build_proof_bundle(
         audit=audit_verdict,
         budget=proof_budget,
     )
+    if signing_private_key and signing_private_key.strip():
+        return sign_proof_bundle(bundle, signing_private_key)
+    return bundle
 
 
 def verify_proof_bundle(bundle: ProofBundle) -> bool:
@@ -188,6 +306,22 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         deps_lines.append(
             f"- **Skipped Deps:** `{'`, `'.join(repro.deps_skipped)}`"
         )
+    attestation_lines: list[str] = []
+    if bundle.signature is not None:
+        sig = bundle.signature
+        attestation_lines.append(
+            f"- **Attestation:** Ed25519 · key `{sig.key_id}` · "
+            "verified via `GET /api/public-key` or `patchpilot verify-proof`"
+        )
+        attestation_lines.append(f"- **Public Key (Ed25519):** `{sig.public_key}`")
+    attestation_row = (
+        [
+            f"| Attestation | Ed25519 · key `{bundle.signature.key_id}` | "
+            "verified via `GET /api/public-key` or `patchpilot verify-proof` |"
+        ]
+        if bundle.signature is not None
+        else []
+    )
     lines = [
         "### Proof-Carrying PR Card",
         "",
@@ -211,6 +345,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
             f"policy `{policy.policy_sha256[:12]}` |"
         ),
         f"| Cross-Model Audit | {audit_summary} | {len(audit.findings)} finding(s) |",
+        *attestation_row,
         (
             f"| Hard Budgets | {budget.steps_used}/{budget.max_steps} steps, "
             f"{budget.patch_attempts} retry(s) | "
@@ -229,6 +364,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         f"- **Repro Command:** `{' '.join(repro.command)}`",
         f"- **Verify Command:** `{' '.join(verify.command)}`",
         *deps_lines,
+        *attestation_lines,
         "",
         "**Risk Gate Reasons**",
         risk_reasons_md,

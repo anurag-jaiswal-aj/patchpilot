@@ -31,6 +31,7 @@ class RunStatus(StrEnum):
     REJECTED = "REJECTED"
     REPRODUCTION_FAILED = "REPRODUCTION_FAILED"
     NO_FAILURE = "NO_FAILURE"
+    DEDUPLICATED = "DEDUPLICATED"
     FLAKY_TEST = "FLAKY_TEST"
     PATCH_FAILED = "PATCH_FAILED"
     MAX_RETRIES_EXCEEDED = "MAX_RETRIES_EXCEEDED"
@@ -46,6 +47,7 @@ TERMINAL_OR_PAUSED_STATUSES = frozenset(
         RunStatus.REJECTED,
         RunStatus.REPRODUCTION_FAILED,
         RunStatus.NO_FAILURE,
+        RunStatus.DEDUPLICATED,
         RunStatus.FLAKY_TEST,
         RunStatus.PATCH_FAILED,
         RunStatus.MAX_RETRIES_EXCEEDED,
@@ -254,6 +256,16 @@ class ProofBudget(BaseModel):
     estimated_cost_usd: float
 
 
+class ProofSignature(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    algorithm: Literal["ed25519"] = "ed25519"
+    key_id: str
+    public_key: str
+    signature: str
+    signed_at: str
+
+
 class ProofBundle(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -264,6 +276,7 @@ class ProofBundle(BaseModel):
     policy: ProofPolicy
     audit: AuditVerdict
     budget: ProofBudget
+    signature: ProofSignature | None = None
 
 
 class AgentRunResult(BaseModel):

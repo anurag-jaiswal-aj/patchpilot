@@ -201,7 +201,17 @@ def test_action_low_risk_opens_draft_pr_and_writes_outputs_without_secrets(
         "INPUT_OPEN_PR": "true",
         "INPUT_SANDBOX": "ci_runner",
     }
-    code = run_action(env=env, router=router, sandbox=sandbox, pr_publisher=publisher)
+    import httpx
+
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=[]))
+    with httpx.Client(transport=transport) as gh_client:
+        code = run_action(
+            env=env,
+            router=router,
+            sandbox=sandbox,
+            pr_publisher=publisher,
+            github_client=gh_client,
+        )
     assert code == 0
     assert publisher.calls == [("acme/repo", "main")]
     assert sandbox.commands[-1] == ["pytest", "-q", "-m", "not slow"]
@@ -266,7 +276,17 @@ def test_action_high_risk_never_opens_pr_and_saves_patch_artifact(tmp_path: Path
         "INPUT_OPEN_PR": "true",
         "INPUT_SANDBOX": "ci_runner",
     }
-    code = run_action(env=env, router=router, sandbox=sandbox, pr_publisher=publisher)
+    import httpx
+
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=[]))
+    with httpx.Client(transport=transport) as gh_client:
+        code = run_action(
+            env=env,
+            router=router,
+            sandbox=sandbox,
+            pr_publisher=publisher,
+            github_client=gh_client,
+        )
     assert code == 0
     assert publisher.calls == []
 

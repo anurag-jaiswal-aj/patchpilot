@@ -472,8 +472,35 @@ export function ControlPlane() {
                   {activeRun.repo_url ? <span>repo: {activeRun.repo_url}</span> : null}
                 </div>
                 {activeRun.abort_reason ? (
-                  <div className="mt-2 border border-red-500/40 bg-red-950/20 px-3 py-1.5 font-mono text-[11px] text-red-300">
-                    {activeRun.abort_reason}
+                  <div
+                    className={`mt-2 border px-3 py-1.5 font-mono text-[11px] ${
+                      activeRun.status === "DEDUPLICATED"
+                        ? "border-violet-500/40 bg-violet-950/20 text-violet-200"
+                        : "border-red-500/40 bg-red-950/20 text-red-300"
+                    }`}
+                  >
+                    <span>{activeRun.abort_reason}</span>
+                    {(() => {
+                      const dedupEvent = visibleEvents.find(
+                        (e) => e.event_type === "run.deduplicated"
+                      );
+                      const priorRunId =
+                        dedupEvent && typeof dedupEvent.payload_json.prior_run_id === "string"
+                          ? dedupEvent.payload_json.prior_run_id
+                          : null;
+                      if (!priorRunId || !sidebarRuns.some((r) => r.id === priorRunId)) {
+                        return null;
+                      }
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectRun(priorRunId)}
+                          className="ml-2 underline hover:text-white"
+                        >
+                          Open {priorRunId.slice(0, 8)}
+                        </button>
+                      );
+                    })()}
                   </div>
                 ) : null}
               </div>

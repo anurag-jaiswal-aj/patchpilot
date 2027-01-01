@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     database_url_unpooled: SecretStr | None = None
 
     patchpilot_api_token: SecretStr | None = None
+    patchpilot_signing_private_key: SecretStr | None = None
     allow_public_byok_runs: bool = False
     public_byok_rate_limit_per_hour: int = Field(default=3, ge=1)
     trust_proxy_headers: bool = False

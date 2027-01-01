@@ -10,6 +10,7 @@ const STATUS_STYLES: Record<RunStatus, string> = {
   AWAITING_APPROVAL: "border-amber-500/60 bg-amber-950/40 text-amber-300",
   REJECTED: "border-red-500/50 bg-red-950/40 text-red-300",
   NO_FAILURE: "border-neutral-600 bg-neutral-900/60 text-neutral-300",
+  DEDUPLICATED: "border-violet-500/50 bg-violet-950/30 text-violet-300",
   FLAKY_TEST: "border-orange-500/60 bg-orange-950/40 text-orange-300",
   REPRODUCTION_FAILED: "border-red-500/50 bg-red-950/30 text-red-300",
   PATCH_FAILED: "border-red-500/50 bg-red-950/30 text-red-300",

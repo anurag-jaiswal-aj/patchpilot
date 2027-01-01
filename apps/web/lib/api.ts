@@ -15,6 +15,8 @@ const KNOWN_SSE_EVENTS: readonly string[] = [
   "node.started",
   "node.completed",
   "risk_gate.evaluated",
+  "run.deduplicated",
+  "pr.circuit_breaker",
   "pr.opened",
   "pr.dry_run",
   "run.completed",
@@ -123,6 +125,7 @@ export interface CreateRunPayload {
   test_command?: string;
   hybrid?: boolean;
   flaky_check?: boolean;
+  force?: boolean;
   token?: string;
   geminiApiKey?: string;
   groqApiKey?: string;
@@ -144,6 +147,9 @@ export function createRun(payload: CreateRunPayload): Promise<RunRecord> {
   }
   if (typeof payload.flaky_check === "boolean") {
     body.flaky_check = payload.flaky_check;
+  }
+  if (payload.force === true) {
+    body.force = true;
   }
   return requestJson<RunRecord>("/api/runs", {
     method: "POST",

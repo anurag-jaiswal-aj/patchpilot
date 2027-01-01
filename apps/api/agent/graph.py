@@ -11,6 +11,11 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from agent.auditor import audit_patch, wrap_untrusted
+from agent.dedup import (
+    compute_failure_fingerprint,
+    extract_failure_signature,
+    normalize_repo_key,
+)
 from agent.policy import (
     LoadedPolicy,
     is_policy_file,
@@ -38,6 +43,7 @@ from agent.schemas import (
     VerificationResult,
 )
 from config import Settings
+from db.runs import FingerprintCheckResult
 from integrations.proof_bundle import build_proof_bundle
 from observability.langfuse_tracer import NoOpTracer, RunTracer
 from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
@@ -46,6 +52,7 @@ from sandbox.base import SandboxPathError, SandboxProvider
 from sandbox.docker_impl import validate_relative_path
 
 EventCallback = Callable[[str, dict[str, Any]], None]
+DedupCheckCallback = Callable[[str, str, str, str, int, bool], FingerprintCheckResult]
 
 _TRIAGE_SYSTEM = (
     "You are PatchPilot's CI failure triage parser. Extract the exact failing pytest node ID, "
@@ -250,6 +257,12 @@ def build_graph(
     flaky_check: bool = False,
     sandbox_provider: str = "docker",
     network_disabled: bool = True,
+    signing_private_key: str | None = None,
+    dedup_check: DedupCheckCallback | None = None,
+    recent_pr_count_fn: Callable[[str], int] | None = None,
+    force: bool = False,
+    repo_key: str | None = None,
+    run_id: str | None = None,
 ) -> Any:
     cfg = budget or BudgetConfig()
     active_retriever: CodeRetriever = retriever or HybridCodeRetriever()
@@ -633,6 +646,44 @@ def build_graph(
                 **({"deps_warning": result.deps_warning} if result.deps_warning else {}),
             },
         )
+        if dedup_check is not None and loaded_policy.policy.dedup_window_minutes > 0:
+            effective_repo_key = normalize_repo_key(repo_key or report.fixture_id)
+            effective_run_id = run_id or report.fixture_id
+            failure_items = extract_failure_signature(triage, result.stdout, result.stderr)
+            fingerprint = compute_failure_fingerprint(
+                effective_repo_key, repro_cmd, failure_items
+            )
+            hit = dedup_check(
+                fingerprint,
+                effective_repo_key,
+                " ".join(repro_cmd),
+                effective_run_id,
+                loaded_policy.policy.dedup_window_minutes,
+                force,
+            )
+            if hit.deduplicated:
+                reason = (
+                    f"Deduplicated against prior run {hit.prior_run_id} "
+                    f"(hit #{hit.hit_count})"
+                )
+                _emit(
+                    "run.deduplicated",
+                    {
+                        "node": "dedup",
+                        "step": steps,
+                        "fingerprint": fingerprint,
+                        "prior_run_id": hit.prior_run_id,
+                        "hit_count": hit.hit_count,
+                        "expires_at": hit.expires_at.isoformat(),
+                    },
+                )
+                return {
+                    "steps": steps,
+                    "repro_command": repro_cmd,
+                    "reproduction": repro,
+                    "status": RunStatus.DEDUPLICATED,
+                    "abort_reason": reason,
+                }
         return {"steps": steps, "repro_command": repro_cmd, "reproduction": repro}
 
     def patch_node(state: GraphState) -> dict[str, Any]:
@@ -914,6 +965,21 @@ def build_graph(
             policy_warnings=loaded_policy.warnings,
             audit_verdict=audit_verdict,
         )
+        if recent_pr_count_fn is not None:
+            effective_repo_key = normalize_repo_key(repo_key or state["report"].fixture_id)
+            recent_pr_count = recent_pr_count_fn(effective_repo_key)
+            pr_limit = loaded_policy.policy.max_prs_per_day
+            if recent_pr_count >= pr_limit:
+                cb_reason = (
+                    f"PR circuit breaker tripped: {recent_pr_count}/{pr_limit} "
+                    "automated PRs in last 24h"
+                )
+                assessment = assessment.model_copy(
+                    update={
+                        "level": RiskLevel.HIGH,
+                        "reasons": [*assessment.reasons, cb_reason],
+                    }
+                )
         next_status = (
             RunStatus.AWAITING_APPROVAL
             if assessment.level == RiskLevel.HIGH
@@ -949,6 +1015,7 @@ def build_graph(
                 usage=state.get("usage", []),
                 sandbox_provider=sandbox_provider,
                 network_disabled=network_disabled,
+                signing_private_key=signing_private_key,
             )
 
         _emit(
@@ -1095,6 +1162,11 @@ def run_remediation(
     sandbox_provider: str = "docker",
     network_disabled: bool = True,
     verify_command: Sequence[str] | None = None,
+    signing_private_key: str | None = None,
+    dedup_check: DedupCheckCallback | None = None,
+    recent_pr_count_fn: Callable[[str], int] | None = None,
+    force: bool = False,
+    repo_key: str | None = None,
 ) -> AgentRunResult:
     cfg = budget or BudgetConfig()
     effective_verify_command = (
@@ -1116,6 +1188,12 @@ def run_remediation(
         flaky_check=flaky_check,
         sandbox_provider=sandbox_provider,
         network_disabled=network_disabled,
+        signing_private_key=signing_private_key,
+        dedup_check=dedup_check,
+        recent_pr_count_fn=recent_pr_count_fn,
+        force=force,
+        repo_key=repo_key,
+        run_id=run_id,
     )
 
     initial_state: GraphState = {

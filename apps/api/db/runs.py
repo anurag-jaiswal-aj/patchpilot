@@ -4,7 +4,7 @@ import json
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -46,6 +46,15 @@ class RunEventRecord(BaseModel):
     event_type: str
     payload_json: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class FingerprintCheckResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    deduplicated: bool
+    prior_run_id: str | None = None
+    hit_count: int = Field(ge=1)
+    expires_at: datetime
 
 
 class RunRepository(ABC):
@@ -112,6 +121,78 @@ class RunRepository(ABC):
     @abstractmethod
     def delete_run(self, run_id: str) -> bool: ...
 
+    @abstractmethod
+    def check_rate_limit(
+        self,
+        bucket_key: str,
+        *,
+        max_requests: int,
+        window_seconds: int = 3600,
+        now: datetime | None = None,
+    ) -> bool: ...
+
+    @abstractmethod
+    def check_and_record_fingerprint(
+        self,
+        fingerprint: str,
+        *,
+        repo_key: str,
+        test_command: str,
+        run_id: str,
+        window_minutes: int,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> FingerprintCheckResult: ...
+
+    @abstractmethod
+    def count_recent_prs(
+        self,
+        repo_key: str,
+        *,
+        hours: int = 24,
+        now: datetime | None = None,
+    ) -> int: ...
+
+    @abstractmethod
+    def record_pr_opened(
+        self,
+        repo_key: str,
+        *,
+        run_id: str,
+        pr_url: str | None = None,
+        now: datetime | None = None,
+    ) -> None: ...
+
+
+class RepositoryRateLimiter:
+    """Rate limiter backed by RunRepository (Postgres in prod, in-memory in tests)."""
+
+    def __init__(
+        self,
+        repository: RunRepository,
+        *,
+        max_requests: int,
+        window_seconds: float = 3600.0,
+    ) -> None:
+        if max_requests < 1 or window_seconds <= 0:
+            raise ValueError("max_requests must be >= 1 and window_seconds must be > 0")
+        self._repository = repository
+        self._max_requests = max_requests
+        self._window_seconds = max(1, int(window_seconds))
+
+    def allow(self, key: str) -> bool:
+        return self._repository.check_rate_limit(
+            key,
+            max_requests=self._max_requests,
+            window_seconds=self._window_seconds,
+        )
+
+
+def _window_start(current: datetime, window_seconds: int) -> datetime:
+    epoch = int(current.timestamp())
+    floored = (epoch // window_seconds) * window_seconds
+    return datetime.fromtimestamp(floored, tz=UTC)
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -140,6 +221,9 @@ class InMemoryRunRepository(RunRepository):
         self._lock = threading.Lock()
         self._runs: dict[str, RunRecord] = {}
         self._events: dict[str, list[RunEventRecord]] = {}
+        self._rate_limits: dict[tuple[str, datetime], int] = {}
+        self._fingerprints: dict[str, tuple[str, str, str, str, int, datetime, datetime]] = {}
+        self._pr_events: list[tuple[str, str, str | None, datetime]] = []
 
     def ensure_schema(self) -> None:
         return None
@@ -270,6 +354,112 @@ class InMemoryRunRepository(RunRepository):
             self._events.pop(run_id, None)
             return self._runs.pop(run_id, None) is not None
 
+    def check_rate_limit(
+        self,
+        bucket_key: str,
+        *,
+        max_requests: int,
+        window_seconds: int = 3600,
+        now: datetime | None = None,
+    ) -> bool:
+        current = now or _utc_now()
+        win_start = _window_start(current, window_seconds)
+        cutoff = win_start - timedelta(seconds=window_seconds)
+        with self._lock:
+            stale = [key for key in self._rate_limits if key[1] < cutoff]
+            for key in stale:
+                del self._rate_limits[key]
+            bucket = (bucket_key, win_start)
+            count = self._rate_limits.get(bucket, 0)
+            if count >= max_requests:
+                return False
+            self._rate_limits[bucket] = count + 1
+            return True
+
+    def check_and_record_fingerprint(
+        self,
+        fingerprint: str,
+        *,
+        repo_key: str,
+        test_command: str,
+        run_id: str,
+        window_minutes: int,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> FingerprintCheckResult:
+        current = now or _utc_now()
+        new_expiry = current + timedelta(minutes=window_minutes)
+        with self._lock:
+            existing = self._fingerprints.get(fingerprint)
+            if (
+                not force
+                and existing is not None
+                and existing[6] > current
+                and existing[2] != run_id
+            ):
+                e_repo, e_cmd, first_run_id, _last_run_id, hit_count, created_at, expires_at = (
+                    existing
+                )
+                updated_hits = hit_count + 1
+                self._fingerprints[fingerprint] = (
+                    e_repo,
+                    e_cmd,
+                    first_run_id,
+                    run_id,
+                    updated_hits,
+                    created_at,
+                    expires_at,
+                )
+                return FingerprintCheckResult(
+                    deduplicated=True,
+                    prior_run_id=first_run_id,
+                    hit_count=updated_hits,
+                    expires_at=expires_at,
+                )
+            self._fingerprints[fingerprint] = (
+                repo_key,
+                test_command,
+                run_id,
+                run_id,
+                1,
+                current,
+                new_expiry,
+            )
+            return FingerprintCheckResult(
+                deduplicated=False,
+                prior_run_id=None,
+                hit_count=1,
+                expires_at=new_expiry,
+            )
+
+    def count_recent_prs(
+        self,
+        repo_key: str,
+        *,
+        hours: int = 24,
+        now: datetime | None = None,
+    ) -> int:
+        current = now or _utc_now()
+        cutoff = current - timedelta(hours=hours)
+        with self._lock:
+            return sum(
+                1
+                for ev_repo, _run_id, _pr_url, created_at in self._pr_events
+                if ev_repo == repo_key and created_at >= cutoff
+            )
+
+    def record_pr_opened(
+        self,
+        repo_key: str,
+        *,
+        run_id: str,
+        pr_url: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        current = now or _utc_now()
+        with self._lock:
+            self._pr_events.append((repo_key, run_id, pr_url, current))
+
 
 _RUN_SELECT_COLUMNS = """
     id, status, fixture_id, repo_url, risk_level, risk_reasons,
@@ -357,6 +547,48 @@ class PostgresRunRepository(RunRepository):
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (run_id, seq)
                 )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS api_rate_limits (
+                    bucket_key TEXT NOT NULL,
+                    window_start TIMESTAMPTZ NOT NULL,
+                    request_count INT NOT NULL,
+                    PRIMARY KEY (bucket_key, window_start)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS failure_fingerprints (
+                    fingerprint TEXT PRIMARY KEY,
+                    repo_key TEXT NOT NULL,
+                    test_command TEXT NOT NULL,
+                    first_run_id TEXT NOT NULL,
+                    last_run_id TEXT NOT NULL,
+                    hit_count INT NOT NULL DEFAULT 1,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pr_circuit_breaker_events (
+                    id BIGSERIAL PRIMARY KEY,
+                    repo_key TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    pr_url TEXT,
+                    created_at TIMESTAMPTZ NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS pr_cb_repo_created_idx
+                ON pr_circuit_breaker_events (repo_key, created_at DESC)
                 """
             )
             conn.commit()
@@ -574,3 +806,159 @@ class PostgresRunRepository(RunRepository):
             deleted = cur.rowcount
             conn.commit()
         return bool(deleted and deleted > 0)
+
+    def check_rate_limit(
+        self,
+        bucket_key: str,
+        *,
+        max_requests: int,
+        window_seconds: int = 3600,
+        now: datetime | None = None,
+    ) -> bool:
+        current = now or _utc_now()
+        win_start = _window_start(current, window_seconds)
+        cutoff = win_start - timedelta(seconds=window_seconds)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM api_rate_limits WHERE window_start < %s",
+                (cutoff,),
+            )
+            cur.execute(
+                """
+                INSERT INTO api_rate_limits (bucket_key, window_start, request_count)
+                VALUES (%s, %s, 1)
+                ON CONFLICT (bucket_key, window_start)
+                DO UPDATE SET request_count = api_rate_limits.request_count + 1
+                WHERE api_rate_limits.request_count < %s
+                RETURNING request_count
+                """,
+                (bucket_key, win_start, max_requests),
+            )
+            row = cur.fetchone()
+            conn.commit()
+        return row is not None
+
+    def check_and_record_fingerprint(
+        self,
+        fingerprint: str,
+        *,
+        repo_key: str,
+        test_command: str,
+        run_id: str,
+        window_minutes: int,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> FingerprintCheckResult:
+        current = now or _utc_now()
+        new_expiry = current + timedelta(minutes=window_minutes)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (fingerprint,))
+            cur.execute(
+                """
+                SELECT first_run_id, hit_count, expires_at
+                FROM failure_fingerprints
+                WHERE fingerprint = %s
+                """,
+                (fingerprint,),
+            )
+            existing = cur.fetchone()
+            if (
+                not force
+                and existing is not None
+                and existing[2] > current
+                and str(existing[0]) != run_id
+            ):
+                first_run_id = str(existing[0])
+                hit_count = int(existing[1]) + 1
+                expires_at: datetime = existing[2]
+                cur.execute(
+                    """
+                    UPDATE failure_fingerprints
+                    SET last_run_id = %s, hit_count = %s, updated_at = %s
+                    WHERE fingerprint = %s
+                    """,
+                    (run_id, hit_count, current, fingerprint),
+                )
+                conn.commit()
+                return FingerprintCheckResult(
+                    deduplicated=True,
+                    prior_run_id=first_run_id,
+                    hit_count=hit_count,
+                    expires_at=expires_at,
+                )
+
+            cur.execute(
+                """
+                INSERT INTO failure_fingerprints (
+                    fingerprint, repo_key, test_command, first_run_id, last_run_id,
+                    hit_count, expires_at, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, 1, %s, %s, %s)
+                ON CONFLICT (fingerprint) DO UPDATE SET
+                    repo_key = EXCLUDED.repo_key,
+                    test_command = EXCLUDED.test_command,
+                    first_run_id = EXCLUDED.first_run_id,
+                    last_run_id = EXCLUDED.last_run_id,
+                    hit_count = 1,
+                    expires_at = EXCLUDED.expires_at,
+                    created_at = EXCLUDED.created_at,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    fingerprint,
+                    repo_key,
+                    test_command,
+                    run_id,
+                    run_id,
+                    new_expiry,
+                    current,
+                    current,
+                ),
+            )
+            conn.commit()
+        return FingerprintCheckResult(
+            deduplicated=False,
+            prior_run_id=None,
+            hit_count=1,
+            expires_at=new_expiry,
+        )
+
+    def count_recent_prs(
+        self,
+        repo_key: str,
+        *,
+        hours: int = 24,
+        now: datetime | None = None,
+    ) -> int:
+        current = now or _utc_now()
+        cutoff = current - timedelta(hours=hours)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                FROM pr_circuit_breaker_events
+                WHERE repo_key = %s AND created_at >= %s
+                """,
+                (repo_key, cutoff),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def record_pr_opened(
+        self,
+        repo_key: str,
+        *,
+        run_id: str,
+        pr_url: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        current = now or _utc_now()
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO pr_circuit_breaker_events (repo_key, run_id, pr_url, created_at)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (repo_key, run_id, pr_url, current),
+            )
+            conn.commit()

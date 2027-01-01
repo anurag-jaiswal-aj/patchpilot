@@ -23,6 +23,7 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
   const [testCommand, setTestCommand] = useState("pytest -q");
   const [hybrid, setHybrid] = useState(false);
   const [flakyCheck, setFlakyCheck] = useState(true);
+  const [force, setForce] = useState(false);
   const [token, setToken] = useState("");
   // BYOK keys stay strictly in React memory — never persisted to localStorage or sessionStorage.
   const [geminiApiKey, setGeminiApiKey] = useState("");
@@ -105,6 +106,7 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
               ref: gitRef.trim() || null,
               test_command: testCommand.trim() || "pytest -q",
               flaky_check: flakyCheck,
+              force,
               geminiApiKey: geminiApiKey.trim() || undefined,
               groqApiKey: groqApiKey.trim() || undefined,
               token,
@@ -113,6 +115,7 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
               fixture,
               hybrid,
               flaky_check: flakyCheck,
+              force,
               geminiApiKey: geminiApiKey.trim() || undefined,
               groqApiKey: groqApiKey.trim() || undefined,
               token,
@@ -366,6 +369,16 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
               className="h-3.5 w-3.5 accent-neutral-100"
             />
             Double-reproduce failure (Flaky-Test Guard)
+          </label>
+
+          <label className="flex items-center gap-2 font-mono text-xs text-neutral-300">
+            <input
+              type="checkbox"
+              checked={force}
+              onChange={(e) => setForce(e.target.checked)}
+              className="h-3.5 w-3.5 accent-neutral-100"
+            />
+            Bypass dedup cache (force)
           </label>
 
           {error ? (
