@@ -172,11 +172,33 @@ def _build_retriever(settings: Settings, *, hybrid: bool) -> HybridCodeRetriever
     )
 
 
+def _fetch_pinned_public_key(url: str) -> str:
+    import httpx
+
+    cleaned = url.strip()
+    if not cleaned.startswith("https://"):
+        raise ValueError("--public-key-url must use https://")
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        resp = client.get(cleaned, headers={"Accept": "application/json"})
+        resp.raise_for_status()
+        data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError("Public key endpoint returned non-object JSON")
+    if data.get("configured") is False:
+        raise ValueError("Public key endpoint reports signing key is not configured")
+    pub = data.get("public_key")
+    alg = data.get("algorithm")
+    if alg != "ed25519" or not isinstance(pub, str) or not pub.strip():
+        raise ValueError("Public key endpoint returned invalid Ed25519 schema")
+    return pub.strip()
+
+
 def _run_verify_proof(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="patchpilot verify-proof",
         description=(
-            "Verify SHA-256 integrity and optional Ed25519 signature of a ProofBundle JSON."
+            "Verify SHA-256 integrity and Ed25519 signature of a ProofBundle JSON "
+            "against a pinned public key."
         ),
     )
     parser.add_argument(
@@ -184,11 +206,23 @@ def _run_verify_proof(argv: Sequence[str]) -> int:
         type=Path,
         help="Path to a ProofBundle JSON file (or RunDetailResponse / AgentRunResult JSON).",
     )
-    parser.add_argument(
+    key_group = parser.add_mutually_exclusive_group()
+    key_group.add_argument(
         "--public-key",
         type=str,
         default=None,
         help="Expected base64-encoded 32-byte Ed25519 public key.",
+    )
+    key_group.add_argument(
+        "--public-key-url",
+        type=str,
+        default=None,
+        help="HTTPS URL of a trusted PatchPilot GET /api/public-key endpoint.",
+    )
+    parser.add_argument(
+        "--allow-untrusted-embedded-key",
+        action="store_true",
+        help="Local debugging only: verify against the key embedded inside the bundle.",
     )
     args = parser.parse_args(argv)
     if not args.bundle_path.is_file():
@@ -217,14 +251,30 @@ def _run_verify_proof(argv: Sequence[str]) -> int:
         print("INVALID: bundle_sha256 mismatch (proof content tampered).", file=sys.stderr)
         return 1
 
-    if bundle.signature is not None or (args.public_key and args.public_key.strip()):
+    expected_pub: str | None = args.public_key
+    if args.public_key_url:
+        try:
+            expected_pub = _fetch_pinned_public_key(args.public_key_url)
+        except Exception as exc:
+            print(f"Error: Failed to fetch --public-key-url: {exc}", file=sys.stderr)
+            return 1
+
+    if bundle.signature is not None or (expected_pub and expected_pub.strip()):
+        allow_embedded = bool(args.allow_untrusted_embedded_key and not expected_pub)
         ok, message = verify_proof_signature(
             bundle,
-            expected_public_key_b64=args.public_key,
+            expected_public_key_b64=expected_pub,
+            allow_embedded_key=allow_embedded,
         )
         if not ok:
             print(f"INVALID: {message}", file=sys.stderr)
             return 1
+        if allow_embedded:
+            print(
+                "WARNING: Verified against untrusted embedded key — proves internal "
+                "consistency only, NOT provenance!",
+                file=sys.stderr,
+            )
         print(f"VALID: bundle_sha256={bundle.bundle_sha256} | {message}")
         return 0
 

@@ -8,13 +8,23 @@ import type { FixtureInfo, RunRecord } from "@/lib/types";
 
 interface NewRunModalProps {
   open: boolean;
+  publicByokEnabled: boolean;
   onClose: () => void;
   onCreated: (run: RunRecord) => void;
+  onOpenInstallAction: () => void;
+  onOpenReplay: () => void;
 }
 
 type RunTab = "repo" | "fixture";
 
-export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
+export function NewRunModal({
+  open,
+  publicByokEnabled,
+  onClose,
+  onCreated,
+  onOpenInstallAction,
+  onOpenReplay,
+}: NewRunModalProps) {
   const [tab, setTab] = useState<RunTab>("repo");
   const [fixtures, setFixtures] = useState<FixtureInfo[]>([]);
   const [fixture, setFixture] = useState("");
@@ -94,9 +104,7 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
 
     setSubmitting(true);
     setError(null);
-    if (tab === "fixture") {
-      setStoredApiToken(token);
-    }
+    setStoredApiToken(token);
 
     try {
       const created =
@@ -126,7 +134,13 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
       onClose();
     } catch (err: unknown) {
       if (err instanceof ApiError && err.status === 401) {
-        setError("Unauthorized (401): provide a valid Bearer token or X-Gemini-Api-Key.");
+        setError(
+          publicByokEnabled
+            ? "Unauthorized (401): provide a valid Bearer token or X-Gemini-Api-Key."
+            : "Unauthorized (401): anonymous runs are disabled; enter PATCHPILOT_API_TOKEN."
+        );
+      } else if (err instanceof ApiError && err.status === 403) {
+        setError("Forbidden (403): unauthenticated BYOK runs cannot open Pull Requests.");
       } else if (err instanceof ApiError && err.status === 429) {
         setError("Rate limited (429): hourly public BYOK run cap reached.");
       } else {
@@ -188,6 +202,32 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 p-5">
+          {!publicByokEnabled && !token.trim() ? (
+            <div className="space-y-2 border border-amber-500/40 bg-amber-950/20 px-3 py-2.5 font-mono text-[10px] leading-relaxed text-amber-200">
+              <p>
+                Live cloud sandbox runs require an API token (
+                <span className="text-amber-100">PATCHPILOT_API_TOKEN</span>) to protect sandbox
+                compute and server tokens.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenReplay}
+                  className="border border-amber-400/50 bg-black px-2 py-0.5 text-[10px] text-amber-100 hover:border-amber-200"
+                >
+                  Open Replay Mode
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenInstallAction}
+                  className="border border-amber-400/50 bg-black px-2 py-0.5 text-[10px] text-amber-100 hover:border-amber-200"
+                >
+                  Use GitHub Action (@v1)
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {tab === "repo" ? (
             <>
               <div>
@@ -281,6 +321,27 @@ export function NewRunModal({ open, onClose, onCreated }: NewRunModalProps) {
                     value={groqApiKey}
                     onChange={(e) => setGroqApiKey(e.target.value)}
                     placeholder="Optional X-Groq-Api-Key"
+                    className="w-full border border-neutral-700 bg-[#0a0a0a] px-3 py-1.5 font-mono text-xs text-neutral-100 placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="repo-api-token"
+                    className="mb-1 block font-mono text-[10px] tracking-widest text-neutral-400 uppercase"
+                  >
+                    Control Plane Token (PATCHPILOT_API_TOKEN)
+                  </label>
+                  <input
+                    id="repo-api-token"
+                    type="password"
+                    autoComplete="off"
+                    value={token}
+                    onChange={(e) => setToken(e.target.value)}
+                    placeholder={
+                      publicByokEnabled
+                        ? "Optional when public BYOK is enabled"
+                        : "Required for live cloud sandbox runs"
+                    }
                     className="w-full border border-neutral-700 bg-[#0a0a0a] px-3 py-1.5 font-mono text-xs text-neutral-100 placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none"
                   />
                 </div>

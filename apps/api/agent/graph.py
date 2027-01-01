@@ -433,6 +433,7 @@ def build_graph(
     sandbox_provider: str = "docker",
     network_disabled: bool = True,
     signing_private_key: str | None = None,
+    audit_skip_reason: str | None = None,
     dedup_check: DedupCheckCallback | None = None,
     recent_pr_count_fn: Callable[[str], int] | None = None,
     force: bool = False,
@@ -1179,7 +1180,8 @@ def build_graph(
         loaded_policy = state["loaded_policy"]
         usage = list(state.get("usage", []))
 
-        if not loaded_policy.policy.enable_cross_model_audit:
+        if audit_skip_reason is not None or not loaded_policy.policy.enable_cross_model_audit:
+            reason = audit_skip_reason or "Cross-model audit disabled by policy"
             verdict = AuditVerdict(
                 approved=True,
                 severity="LOW",
@@ -1187,7 +1189,7 @@ def build_graph(
                 auditor_provider="none",
                 auditor_model="none",
                 skipped=True,
-                skip_reason="Cross-model audit disabled by policy",
+                skip_reason=reason,
             )
             _emit(
                 "node.completed",
@@ -1477,6 +1479,7 @@ def run_remediation(
     network_disabled: bool = True,
     verify_command: Sequence[str] | None = None,
     signing_private_key: str | None = None,
+    audit_skip_reason: str | None = None,
     dedup_check: DedupCheckCallback | None = None,
     recent_pr_count_fn: Callable[[str], int] | None = None,
     force: bool = False,
@@ -1504,6 +1507,7 @@ def run_remediation(
         sandbox_provider=sandbox_provider,
         network_disabled=network_disabled,
         signing_private_key=signing_private_key,
+        audit_skip_reason=audit_skip_reason,
         dedup_check=dedup_check,
         recent_pr_count_fn=recent_pr_count_fn,
         force=force,

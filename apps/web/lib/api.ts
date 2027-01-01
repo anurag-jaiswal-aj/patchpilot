@@ -25,7 +25,6 @@ const KNOWN_SSE_EVENTS: readonly string[] = [
   "run.failed",
   "hitl.approved",
   "hitl.rejected",
-  "webhook.received",
 ];
 
 export class ApiError extends Error {

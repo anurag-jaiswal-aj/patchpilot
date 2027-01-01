@@ -8,6 +8,8 @@ services:
     startCommand: uv run --no-dev --no-sync uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: APP_ENV
+        value: production
       - key: SANDBOX_PROVIDER
         value: vercel
       - key: GEMINI_TRIAGE_MODEL
@@ -43,7 +45,7 @@ services:
       - key: GITHUB_BASE_BRANCH
         value: main
       - key: ALLOW_PUBLIC_BYOK_RUNS
-        value: "true"
+        value: "false"
       - key: PUBLIC_BYOK_RATE_LIMIT_PER_HOUR
         value: "3"
       - key: TRUST_PROXY_HEADERS
@@ -67,8 +69,6 @@ services:
       - key: VERCEL_PROJECT_ID
         sync: false
       - key: GITHUB_TOKEN
-        sync: false
-      - key: GITHUB_WEBHOOK_SECRET
         sync: false
       - key: PATCHPILOT_API_TOKEN
         sync: false

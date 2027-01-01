@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import json
 import logging
@@ -268,6 +267,7 @@ class CreateRunRequest(BaseModel):
     hybrid: bool = False
     flaky_check: bool | None = None
     force: bool = False
+    open_pr: bool | None = None
 
 
 class RunDetailResponse(BaseModel):
@@ -385,13 +385,6 @@ def _format_sse(event: RunEventRecord) -> str:
         }
     )
     return f"id: {event.seq}\nevent: {event.event_type}\ndata: {payload}\n\n"
-
-
-def _verify_github_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
-    if not signature_header or not signature_header.startswith("sha256="):
-        return False
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature_header)
 
 
 def _default_repository(settings: Settings) -> tuple[RunRepository, str]:
@@ -512,12 +505,28 @@ def create_app(
     hub = RunEventHub()
     tasks: set[asyncio.Task[None]] = set()
 
+    def _configured_api_token() -> str | None:
+        token_secret = cfg.patchpilot_api_token
+        if token_secret is None:
+            return None
+        val = token_secret.get_secret_value().strip()
+        return val or None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if cfg.app_env == "production" and _configured_api_token() is None:
+            raise RuntimeError(
+                "PATCHPILOT_API_TOKEN must be configured when APP_ENV=production"
+            )
         repo.ensure_schema()
+        recovered = repo.recover_stale_runs(
+            reason="Interrupted by server restart (in-process worker)"
+        )
+        if recovered > 0:
+            logger.warning("Recovered %d stale QUEUED/RUNNING run(s) as FAILED", recovered)
         yield
 
-    app = FastAPI(title="PatchPilot API", version="0.8.0", lifespan=lifespan)
+    app = FastAPI(title="PatchPilot API", version="1.8.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
@@ -530,10 +539,18 @@ def create_app(
     app.state.tasks = tasks
 
     def _require_auth(authorization: str | None = Header(default=None)) -> None:
-        token_secret = cfg.patchpilot_api_token
-        if token_secret is None or not token_secret.get_secret_value():
+        token_val = _configured_api_token()
+        if token_val is None:
+            if cfg.app_env == "production":
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Server auth misconfigured: PATCHPILOT_API_TOKEN "
+                        "is required in production"
+                    ),
+                )
             return
-        expected = f"Bearer {token_secret.get_secret_value()}"
+        expected = f"Bearer {token_val}"
         if not authorization or not hmac.compare_digest(authorization, expected):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -562,6 +579,8 @@ def create_app(
         force: bool = False,
         byok_gemini_key: str | None = None,
         byok_groq_key: str | None = None,
+        is_byok_run: bool = False,
+        allow_open_pr: bool = True,
     ) -> None:
         loop = asyncio.get_running_loop()
         secrets_to_scrub = (byok_gemini_key, byok_groq_key)
@@ -571,11 +590,26 @@ def create_app(
 
         try:
             key_overrides: dict[str, object] = {}
-            if byok_gemini_key:
-                key_overrides["gemini_api_key"] = SecretStr(byok_gemini_key)
-            if byok_groq_key:
-                key_overrides["groq_api_key"] = SecretStr(byok_groq_key)
+            if is_byok_run:
+                # Hard isolation: NEVER fall back to server LLM keys or GITHUB_TOKEN for BYOK runs.
+                key_overrides["gemini_api_key"] = (
+                    SecretStr(byok_gemini_key) if byok_gemini_key else None
+                )
+                key_overrides["groq_api_key"] = (
+                    SecretStr(byok_groq_key) if byok_groq_key else None
+                )
+                key_overrides["github_token"] = None
+            else:
+                if byok_gemini_key:
+                    key_overrides["gemini_api_key"] = SecretStr(byok_gemini_key)
+                if byok_groq_key:
+                    key_overrides["groq_api_key"] = SecretStr(byok_groq_key)
             run_settings = cfg.model_copy(update=key_overrides) if key_overrides else cfg
+            audit_skip_reason = (
+                "BYOK run: secondary provider key not supplied; server keys isolated"
+                if is_byok_run and not byok_groq_key
+                else None
+            )
 
             active_router = llm_router or LLMRouter(settings=run_settings)
             active_sandbox = sb or _default_sandbox(run_settings)
@@ -684,6 +718,7 @@ def create_app(
                 network_disabled=(run_settings.sandbox_provider != "ci_runner"),
                 verify_command=effective_verify_command,
                 signing_private_key=signing_key_val,
+                audit_skip_reason=audit_skip_reason,
                 dedup_check=_dedup_check,
                 recent_pr_count_fn=_recent_pr_count,
                 force=force,
@@ -723,93 +758,106 @@ def create_app(
             final_status = result.status
             pr_url: str | None = None
             if result.status == RunStatus.READY_FOR_PR:
-                loaded_policy = load_policy_from_workspace(workspace_files)
-                recent_prs = repo.count_recent_prs(effective_repo_key, hours=24)
-                pr_limit = loaded_policy.policy.max_prs_per_day
-                if recent_prs >= pr_limit:
-                    cb_reason = (
-                        f"PR circuit breaker tripped: {recent_prs}/{pr_limit} "
-                        "automated PRs in last 24h"
-                    )
-                    updated_reasons = [*risk_reasons, cb_reason]
-                    repo.update_run(
-                        run_id,
-                        status=RunStatus.AWAITING_APPROVAL,
-                        risk_level=RiskLevel.HIGH,
-                        risk_reasons=updated_reasons,
-                    )
-                    final_status = RunStatus.AWAITING_APPROVAL
-                    risk_level = RiskLevel.HIGH
+                if not allow_open_pr:
                     _persist_and_broadcast(
                         loop,
                         run_id,
-                        "pr.circuit_breaker",
+                        "pr.skipped_byok",
                         {
-                            "repo_key": effective_repo_key,
-                            "recent_prs": recent_prs,
-                            "limit": pr_limit,
-                            "reason": cb_reason,
+                            "reason": (
+                                "Unauthenticated BYOK runs cannot open Pull Requests "
+                                "using host GitHub credentials."
+                            )
                         },
                     )
                 else:
-                    pr_result = await publisher.open_draft_pr(
-                        updated,
-                        patched_files=result.patched_files,
-                        base_branch=run_settings.github_base_branch,
-                    )
-                    if not pr_result.dry_run:
-                        pr_url = pr_result.pr_url
-                        repo.record_pr_opened(
-                            effective_repo_key,
-                            run_id=run_id,
-                            pr_url=pr_url,
+                    loaded_policy = load_policy_from_workspace(workspace_files)
+                    recent_prs = repo.count_recent_prs(effective_repo_key, hours=24)
+                    pr_limit = loaded_policy.policy.max_prs_per_day
+                    if recent_prs >= pr_limit:
+                        cb_reason = (
+                            f"PR circuit breaker tripped: {recent_prs}/{pr_limit} "
+                            "automated PRs in last 24h"
                         )
-                        if pr_url:
-                            try:
-                                pr_owner, pr_repo, pr_num = parse_github_pr_url(pr_url)
-                                repo.upsert_pr_outcome(
-                                    run_id=run_id,
-                                    repo=f"{pr_owner}/{pr_repo}",
-                                    pr_number=pr_num,
-                                    pr_url=pr_url,
-                                    pr_state="OPEN",
-                                    is_draft=True,
-                                    merged=False,
-                                    bot_commit_sha=pr_result.bot_commit_sha,
-                                    head_commit_sha=pr_result.bot_commit_sha,
-                                )
-                            except ValueError:
-                                pass
-                        repo.transition_status(
+                        updated_reasons = [*risk_reasons, cb_reason]
+                        repo.update_run(
                             run_id,
-                            expected_statuses=[RunStatus.READY_FOR_PR],
-                            new_status=RunStatus.PR_OPENED,
-                            pr_url=pr_url,
+                            status=RunStatus.AWAITING_APPROVAL,
+                            risk_level=RiskLevel.HIGH,
+                            risk_reasons=updated_reasons,
                         )
-                        final_status = RunStatus.PR_OPENED
+                        final_status = RunStatus.AWAITING_APPROVAL
+                        risk_level = RiskLevel.HIGH
                         _persist_and_broadcast(
                             loop,
                             run_id,
-                            "pr.opened",
+                            "pr.circuit_breaker",
                             {
-                                "pr_url": pr_url,
-                                "branch": pr_result.branch,
-                                "title": pr_result.title,
-                                "dry_run": False,
+                                "repo_key": effective_repo_key,
+                                "recent_prs": recent_prs,
+                                "limit": pr_limit,
+                                "reason": cb_reason,
                             },
                         )
                     else:
-                        _persist_and_broadcast(
-                            loop,
-                            run_id,
-                            "pr.dry_run",
-                            {
-                                "branch": pr_result.branch,
-                                "title": pr_result.title,
-                                "dry_run": True,
-                                "reason": pr_result.reason,
-                            },
+                        pr_result = await publisher.open_draft_pr(
+                            updated,
+                            patched_files=result.patched_files,
+                            base_branch=run_settings.github_base_branch,
                         )
+                        if not pr_result.dry_run:
+                            pr_url = pr_result.pr_url
+                            repo.record_pr_opened(
+                                effective_repo_key,
+                                run_id=run_id,
+                                pr_url=pr_url,
+                            )
+                            if pr_url:
+                                try:
+                                    pr_owner, pr_repo, pr_num = parse_github_pr_url(pr_url)
+                                    repo.upsert_pr_outcome(
+                                        run_id=run_id,
+                                        repo=f"{pr_owner}/{pr_repo}",
+                                        pr_number=pr_num,
+                                        pr_url=pr_url,
+                                        pr_state="OPEN",
+                                        is_draft=True,
+                                        merged=False,
+                                        bot_commit_sha=pr_result.bot_commit_sha,
+                                        head_commit_sha=pr_result.bot_commit_sha,
+                                    )
+                                except ValueError:
+                                    pass
+                            repo.transition_status(
+                                run_id,
+                                expected_statuses=[RunStatus.READY_FOR_PR],
+                                new_status=RunStatus.PR_OPENED,
+                                pr_url=pr_url,
+                            )
+                            final_status = RunStatus.PR_OPENED
+                            _persist_and_broadcast(
+                                loop,
+                                run_id,
+                                "pr.opened",
+                                {
+                                    "pr_url": pr_url,
+                                    "branch": pr_result.branch,
+                                    "title": pr_result.title,
+                                    "dry_run": False,
+                                },
+                            )
+                        else:
+                            _persist_and_broadcast(
+                                loop,
+                                run_id,
+                                "pr.dry_run",
+                                {
+                                    "branch": pr_result.branch,
+                                    "title": pr_result.title,
+                                    "dry_run": True,
+                                    "reason": pr_result.reason,
+                                },
+                            )
 
             _persist_and_broadcast(
                 loop,
@@ -853,6 +901,7 @@ def create_app(
             "status": "ok",
             "storage": storage_backend,
             "sandbox_available": active_sandbox.is_available(),
+            "public_byok_enabled": bool(cfg.allow_public_byok_runs),
         }
 
     @app.get("/api/public-key")
@@ -971,7 +1020,18 @@ def create_app(
                 detail="Invalid or tampered ProofBundle SHA-256 hash",
             )
         if bundle.signature is not None:
-            sig_ok, sig_reason = verify_proof_signature(bundle)
+            expected_pub: str | None = None
+            if (
+                cfg.patchpilot_signing_private_key is not None
+                and cfg.patchpilot_signing_private_key.get_secret_value().strip()
+            ):
+                expected_pub = derive_public_key_info(
+                    cfg.patchpilot_signing_private_key.get_secret_value()
+                )["public_key"]
+            sig_ok, sig_reason = verify_proof_signature(
+                bundle,
+                expected_public_key_b64=expected_pub,
+            )
             if not sig_ok:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -1084,9 +1144,16 @@ def create_app(
         byok_gemini = (x_gemini_api_key or "").strip() or None
         byok_groq = (x_groq_api_key or "").strip() or None
 
-        token_secret = cfg.patchpilot_api_token
-        if token_secret is not None and token_secret.get_secret_value():
-            expected = f"Bearer {token_secret.get_secret_value()}"
+        token_val = _configured_api_token()
+        is_byok_run = False
+        allow_open_pr = body.open_pr is not False
+        if token_val is None and cfg.app_env == "production":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Server auth misconfigured: PATCHPILOT_API_TOKEN is required in production",
+            )
+        if token_val is not None:
+            expected = f"Bearer {token_val}"
             is_bearer_ok = authorization is not None and hmac.compare_digest(
                 authorization, expected
             )
@@ -1101,6 +1168,14 @@ def create_app(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Provide a valid bearer token or X-Gemini-Api-Key header",
                     )
+                if body.open_pr is True:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=(
+                            "Unauthenticated BYOK runs cannot open Pull Requests "
+                            "using host GitHub credentials"
+                        ),
+                    )
                 client_ip = _extract_client_ip(
                     request, trust_proxy_headers=cfg.trust_proxy_headers
                 )
@@ -1112,6 +1187,12 @@ def create_app(
                             f"({cfg.public_byok_rate_limit_per_hour}/hour)"
                         ),
                     )
+                is_byok_run = True
+                allow_open_pr = False
+        elif byok_gemini is not None:
+            # Defense-in-depth: even in dev with no server token, treat explicit BYOK as isolated.
+            is_byok_run = True
+            allow_open_pr = False
 
         has_fixture = bool(body.fixture and body.fixture.strip())
         has_repo = bool(body.repo_url and body.repo_url.strip())
@@ -1173,6 +1254,8 @@ def create_app(
                 force=body.force,
                 byok_gemini_key=byok_gemini,
                 byok_groq_key=byok_groq,
+                is_byok_run=is_byok_run,
+                allow_open_pr=allow_open_pr,
             )
         )
         tasks.add(task)
@@ -1381,70 +1464,6 @@ def create_app(
             {"status": RunStatus.REJECTED.value, "reviewer_note": body.note},
         )
         return updated
-
-    @app.post("/api/webhooks/github")
-    async def github_webhook(
-        request: Request,
-        x_github_event: str | None = Header(default=None, alias="X-GitHub-Event"),
-        x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
-    ) -> Any:
-        secret = cfg.github_webhook_secret
-        if secret is None or not secret.get_secret_value():
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="GITHUB_WEBHOOK_SECRET is not configured",
-            )
-
-        raw_body = await request.body()
-        if not _verify_github_signature(secret.get_secret_value(), raw_body, x_hub_signature_256):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid GitHub webhook signature",
-            )
-
-        payload: dict[str, Any] = json.loads(raw_body.decode("utf-8"))
-        event_name = (x_github_event or "").lower()
-        if event_name == "ping":
-            return {"accepted": False, "event": "ping", "message": "pong"}
-
-        if event_name not in {"workflow_run", "check_run"}:
-            return {"accepted": False, "event": event_name, "reason": "ignored_event"}
-
-        action = str(payload.get("action", "")).lower()
-        entity = payload.get(event_name) or {}
-        conclusion = str(entity.get("conclusion", "")).lower()
-        if action != "completed" or conclusion != "failure":
-            return {"accepted": False, "event": event_name, "reason": "not_a_failure"}
-
-        repository_info = payload.get("repository") or {}
-        repo_url = repository_info.get("html_url")
-        target_name = str(entity.get("name") or f"{event_name}_failure")
-        run_id = uuid4().hex
-        record = repo.create_run(
-            run_id,
-            fixture_id=target_name,
-            status=RunStatus.QUEUED,
-            repo_url=str(repo_url) if repo_url else None,
-        )
-        loop = asyncio.get_running_loop()
-        _persist_and_broadcast(
-            loop,
-            run_id,
-            "webhook.received",
-            {
-                "event": event_name,
-                "action": action,
-                "conclusion": conclusion,
-                "name": target_name,
-                "repo_url": record.repo_url,
-            },
-        )
-        from fastapi.responses import JSONResponse
-
-        return JSONResponse(
-            status_code=status.HTTP_202_ACCEPTED,
-            content={"accepted": True, "run_id": run_id, "status": record.status.value},
-        )
 
     return app
 

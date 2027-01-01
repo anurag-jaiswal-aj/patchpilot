@@ -81,13 +81,13 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
     database_url_unpooled: SecretStr | None = None
 
+    app_env: Literal["development", "test", "production"] = "development"
     patchpilot_api_token: SecretStr | None = None
     patchpilot_signing_private_key: SecretStr | None = None
     allow_public_byok_runs: bool = False
     public_byok_rate_limit_per_hour: int = Field(default=3, ge=1)
     trust_proxy_headers: bool = False
     github_token: SecretStr | None = None
-    github_webhook_secret: SecretStr | None = None
     github_base_branch: str = "main"
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]

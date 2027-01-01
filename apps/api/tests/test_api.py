@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -148,10 +146,6 @@ def _repro_and_pass() -> list[ExecutionResult]:
             duration_seconds=0.1,
         ),
     ]
-
-
-def _sign(secret: str, raw: bytes) -> str:
-    return "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
 async def _wait_for_status(
@@ -330,63 +324,21 @@ async def test_high_risk_approve_dry_run_transitions_to_pr_opened(tmp_path: Path
 
 
 @pytest.mark.anyio
-async def test_github_webhook_hmac_verification() -> None:
+async def test_webhook_endpoint_removed_and_health_exposes_byok_flag(tmp_path: Path) -> None:
     repo = InMemoryRunRepository()
-    app_no_secret = create_app(Settings(_env_file=None), repository=repo)  # type: ignore[call-arg]
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app_no_secret), base_url="http://test"
-    ) as client:
-        missing = await client.post("/api/webhooks/github", content=b"{}")
-        assert missing.status_code == 503
-
-    secret = "whsec_test_123"
     app = create_app(
-        Settings(_env_file=None, github_webhook_secret=secret),  # type: ignore[call-arg]
+        Settings(_env_file=None, allow_public_byok_runs=False),  # type: ignore[call-arg]
         repository=repo,
+        datasets_root=tmp_path,
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        bad = await client.post(
-            "/api/webhooks/github",
-            content=b'{"action":"completed"}',
-            headers={"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": "sha256=bad"},
-        )
-        assert bad.status_code == 401
-
-        ping_body = b'{"zen":"keep calm"}'
-        ping = await client.post(
-            "/api/webhooks/github",
-            content=ping_body,
-            headers={
-                "X-GitHub-Event": "ping",
-                "X-Hub-Signature-256": _sign(secret, ping_body),
-            },
-        )
-        assert ping.status_code == 200
-        assert ping.json()["accepted"] is False
-
-        fail_body = json.dumps(
-            {
-                "action": "completed",
-                "workflow_run": {"name": "CI", "conclusion": "failure"},
-                "repository": {"html_url": "https://github.com/acme/api"},
-            }
-        ).encode("utf-8")
-        accepted = await client.post(
-            "/api/webhooks/github",
-            content=fail_body,
-            headers={
-                "X-GitHub-Event": "workflow_run",
-                "X-Hub-Signature-256": _sign(secret, fail_body),
-            },
-        )
-        assert accepted.status_code == 202
-        assert accepted.json()["accepted"] is True
-        run_id = accepted.json()["run_id"]
-        stored = repo.get_run(run_id)
-        assert stored is not None
-        assert stored.repo_url == "https://github.com/acme/api"
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["public_byok_enabled"] is False
+        gone = await client.post("/api/webhooks/github", content=b"{}")
+        assert gone.status_code == 404
 
 
 @pytest.mark.anyio

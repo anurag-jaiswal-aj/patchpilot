@@ -135,7 +135,7 @@ class ReproductionResult(BaseModel):
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
     network_disabled: bool | None = None
-    isolation_mode: Literal["linux_netns", "host_process"] | None = None
+    isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
 
 
 class FileEdit(BaseModel):
@@ -285,7 +285,7 @@ class ProofReproduction(BaseModel):
     deps_skipped: list[str] | None = None
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
-    isolation_mode: Literal["linux_netns", "host_process"] | None = None
+    isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
 
 
 class ProofVerification(BaseModel):

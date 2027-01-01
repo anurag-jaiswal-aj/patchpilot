@@ -73,6 +73,7 @@ export function ControlPlane() {
   const [bootState, setBootState] = useState<"connecting" | "online" | "offline">("connecting");
   const [mode, setMode] = useState<Mode>("live");
   const [apiOnline, setApiOnline] = useState(false);
+  const [publicByokEnabled, setPublicByokEnabled] = useState(false);
   const [fallbackBanner, setFallbackBanner] = useState<string | null>(null);
   const bootAbortRef = useRef<AbortController | null>(null);
 
@@ -120,12 +121,13 @@ export function ControlPlane() {
       signal?: AbortSignal;
     }) => {
       try {
-        await fetchHealth(signal);
+        const health = await fetchHealth(signal);
         if (signal?.aborted) {
           return;
         }
         setBootState("online");
         setApiOnline(true);
+        setPublicByokEnabled(Boolean(health.public_byok_enabled));
         const [runs, outcomeMetrics] = await Promise.all([
           fetchRuns(50, signal),
           fetchOutcomeMetrics(signal).catch((err: unknown) => {
@@ -683,8 +685,17 @@ export function ControlPlane() {
 
       <NewRunModal
         open={newRunOpen}
+        publicByokEnabled={publicByokEnabled}
         onClose={() => setNewRunOpen(false)}
         onCreated={handleRunCreated}
+        onOpenInstallAction={() => {
+          setNewRunOpen(false);
+          setInstallActionOpen(true);
+        }}
+        onOpenReplay={() => {
+          setNewRunOpen(false);
+          handleModeChange("replay");
+        }}
       />
 
       <InstallActionModal

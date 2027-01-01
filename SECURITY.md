@@ -1,0 +1,51 @@
+# Security Model & Threat Boundaries
+
+PatchPilot executes untrusted repository code and LLM-generated patches. This document describes exact isolation guarantees, known boundaries, and disclosure guidance honestly—without claiming guarantees the runtime does not enforce.
+
+## Reporting a Vulnerability
+
+Please report security issues privately via GitHub Security Advisories on `anurag-jaiswal-aj/patchpilot` rather than opening a public issue containing exploit details or credentials.
+
+## Sandbox Isolation Boundaries
+
+| Provider | Where It Runs | Network Isolation | Filesystem / Process Boundary | Dependency Quarantine |
+| --- | --- | --- | --- | --- |
+| `VercelSandboxProvider` (cloud default) | Vercel Sandbox microVM (`persistent=False`, destroyed on exit) | `NetworkPolicy.deny_all()` locked **before** uploading untrusted `workspace_files` | Ephemeral microVM; minimal scrubbed env; `<= 60s` timeout; `64 KiB` output cap | Phase 1 installs on clean empty VM: Python `--only-binary :all:`, Node `--ignore-scripts --legacy-peer-deps` with `scripts` stripped |
+| `DockerSandboxProvider` (local dev) | `patchpilot-sandbox:py313` / `patchpilot-sandbox:node22` | `network_disabled=True` (Python) / `network_mode="none"` (Node, keeps loopback `/etc/hosts`) | `--cap-drop=ALL`, `no-new-privileges`, non-root user, RAM/CPU/PID caps (`256m`/`64` Py; `512m`/`128` Node), `kill()` before `logs()`, `remove(force=True)` in `finally` | Node Phase 1 uses named volume + `--ignore-scripts --legacy-peer-deps`; Phase 2 mounts read-only symlinks inside writable `/workspace/node_modules` |
+| `E2BSandboxProvider` (optional cloud) | E2B Firecracker microVM | `allow_internet_access=False` | Ephemeral microVM; `sandbox.kill()` in `finally` | Binary wheel / script-free quarantine |
+| `CIRunnerSandboxProvider` (GitHub Action only; **forbidden** in FastAPI) | Ephemeral `ubuntu-latest` runner | `unshare --net --pid --fork --mount-proc` (`isolation_mode="linux_pid_netns"`, `network_disabled=True`) | Fresh PID namespace + private `/proc` prevents reading `/proc/<ppid>/environ` or sibling process env. Probe order: (A) unprivileged userns, (B) `sudo -n ... setpriv --reuid=65534 --regid=65534 --clear-groups -- env -i`, (C) `sudo -n ... setpriv --reuid=<uid> --regid=<gid> --clear-groups -- env -i` when the runtime binary is not readable by `nobody`. **Fails closed** when `GITHUB_ACTIONS=true` or sensitive env vars exist unless `PATCHPILOT_ALLOW_UNISOLATED_HOST=true` (local dev/tests only). | Runs against dependencies pre-installed by the consumer workflow inside a temp workspace copy |
+
+## Ed25519 ProofBundle Attestation (What It Does and Does Not Prove)
+
+- A signed `ProofBundle` is **server attestation** that the PatchPilot control plane holding the Ed25519 private key generated the canonical JSON bundle digest (`bundle_sha256`).
+- It is **not** hardware TEE / reproducible-build attestation. Anyone with access to the server signing key could sign arbitrary bundle content.
+- **Always pin the expected public key out-of-band** when running verification:
+  - `patchpilot verify-proof proof.json --public-key <base64-pubkey>`
+  - `patchpilot verify-proof proof.json --public-key-url https://<your-host>/api/public-key`
+- By default, `verify-proof` and `verify_proof_signature()` **refuse** to trust a public key embedded inside the bundle itself. Passing `--allow-untrusted-embedded-key` prints a warning and verifies internal consistency only—never provenance.
+
+## Control Plane Authentication, BYOK & Secret Isolation
+
+- **Fail-closed production auth:** When `APP_ENV=production`, startup aborts if `PATCHPILOT_API_TOKEN` is unset, and protected routes fail closed with HTTP `503`.
+- **Anonymous public BYOK disabled by default:** `ALLOW_PUBLIC_BYOK_RUNS=false` requires a valid `PATCHPILOT_API_TOKEN` on `POST /api/runs`, even when callers send `X-Gemini-Api-Key`. Public visitors can browse persisted runs, inspect Proof Bundles, and use Replay Mode without consuming host sandbox compute.
+- **Defense-in-depth when self-hosters enable `ALLOW_PUBLIC_BYOK_RUNS=true`:**
+  - `open_pr=true` is rejected with HTTP `403`, and `publisher.open_draft_pr()` is never called (`pr.skipped_byok`).
+  - Host `GITHUB_TOKEN`, `GEMINI_API_KEY`, and `GROQ_API_KEY` are never passed into a BYOK run; single-key Gemini BYOK runs skip cross-model auditing cleanly instead of spending host quota.
+  - Per-IP sliding-window rate limiting uses the rightmost `X-Forwarded-For` entry only when `TRUST_PROXY_HEADERS=true`.
+- **Action telemetry ingest:** `POST /api/runs/ingest-action` requires `PATCHPILOT_API_TOKEN` (fail-closed `401`), verifies `bundle_sha256`, and validates any attached signature against the pinned server key when configured.
+- **No `/api/webhooks/github` stub:** Unwired webhook endpoints are intentionally omitted until backed by real queued execution.
+
+## Prompt-Injection, Tamper & Dependency Defenses
+
+- Untrusted traces, stdout, and stderr are escaped and delimited inside `<untrusted_test_output>...</untrusted_test_output>` tags with explicit data-only instructions.
+- `apply_anchored_edits` validates all edits atomically and refuses test files, lockfiles, build/test configs (`package.json`, `vitest.config.*`, `jest.config.*`, `tsconfig.json`), `.patchpilot.yml`/`.patchpilot.yaml`, and path traversal (`..`, absolute paths).
+- Static dependency parsers (`apps/api/sandbox/deps.py`) reject URLs, git refs, local/editable paths, pip index/build flags, and strip all npm lifecycle `scripts`.
+- **In-process execution trade-off:** The FastAPI control plane runs remediation tasks inside the API process (`asyncio.create_task`) to stay within Render Free's single-service tier. On startup, `recover_stale_runs()` marks any stranded `QUEUED`/`RUNNING` rows from a prior crash/restart as `FAILED`.
+
+## Automated Security Attack Suite
+
+Every CI run executes `apps/api/tests/test_security_attacks.py` on Linux `ubuntu-latest`, testing:
+1. Live `/proc/<ppid>/environ`, `/proc/*/environ`, `os.environ` canary theft and outbound TCP blocking inside `CIRunnerSandboxProvider` (`linux_pid_netns`).
+2. Anonymous BYOK privilege escalation, `open_pr` blocking, and server secret isolation.
+3. Forged self-signed `ProofBundle` rejection by default and under pinned verification.
+4. Test/policy/config tampering, path traversal, and malicious Python/Node dependency injection.

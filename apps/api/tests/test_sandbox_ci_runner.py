@@ -27,6 +27,7 @@ def test_ci_runner_refuses_outside_github_actions_without_opt_in() -> None:
 def test_ci_runner_strips_secrets_and_prefers_target_venv() -> None:
     raw_env = {
         "GITHUB_ACTIONS": "true",
+        "PATCHPILOT_ALLOW_UNISOLATED_HOST": "true",
         "PATH": "/patchpilot/venv/bin:/usr/bin",
         "VIRTUAL_ENV": "/patchpilot/venv",
         "PYTHONPATH": "/host/leak",
@@ -177,19 +178,36 @@ def test_ci_runner_probe_a_unprivileged_netns(monkeypatch: pytest.MonkeyPatch) -
     )
     res = provider.run({"app.py": "x = 1\n"}, ["pytest", "-q"])
     assert res.network_disabled is True
-    assert res.isolation_mode == "linux_netns"
+    assert res.isolation_mode == "linux_pid_netns"
     assert len(probe_calls) == 1
-    assert probe_calls[0][:4] == ["unshare", "--user", "--map-root-user", "--net"]
-    assert popen_calls[0][0][:5] == ["unshare", "--user", "--map-root-user", "--net", "--"]
+    assert probe_calls[0][:7] == [
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--net",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+    ]
+    assert popen_calls[0][0][:8] == [
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--net",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        "--",
+    ]
     assert "GEMINI_API_KEY" not in popen_calls[0][1]
 
-    # Cached probe is not re-run on subsequent invocations.
+    # Cached probe is not re-run on subsequent invocations for the same binary.
     res2 = provider.run({"app.py": "x = 1\n"}, ["pytest", "-q"])
-    assert res2.isolation_mode == "linux_netns"
+    assert res2.isolation_mode == "linux_pid_netns"
     assert len(probe_calls) == 1
 
 
-def test_ci_runner_probe_b_sudo_setpriv_drops_uid_and_scrubs_env(
+def test_ci_runner_probe_b_sudo_nobody_and_probe_c_sudo_user_pid_netns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import os
@@ -199,9 +217,9 @@ def test_ci_runner_probe_b_sudo_setpriv_drops_uid_and_scrubs_env(
     probe_calls: list[list[str]] = []
     popen_calls: list[tuple[list[str], dict[str, str]]] = []
 
-    def _fake_probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    def _fake_probe_nobody(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         probe_calls.append(cmd)
-        # Fail Probe A (AppArmor restricting userns), succeed Probe B.
+        # Fail Probe A (AppArmor restricting userns), succeed Probe B (nobody + binary check).
         rc = 1 if cmd[0] == "unshare" else 0
         return subprocess.CompletedProcess(cmd, rc)
 
@@ -227,21 +245,59 @@ def test_ci_runner_probe_b_sudo_setpriv_drops_uid_and_scrubs_env(
             "GEMINI_API_KEY": "gem-secret",
         },
         platform="linux",
-        probe_runner=_fake_probe,
+        probe_runner=_fake_probe_nobody,
     )
     res = provider.run({"app.py": "x = 1\n"}, [sys.executable, "-c", "print(1)"])
     assert res.network_disabled is True
-    assert res.isolation_mode == "linux_netns"
-    assert len(probe_calls) == 2
+    assert res.isolation_mode == "linux_pid_netns"
     wrapped = popen_calls[0][0]
-    assert wrapped[:6] == ["sudo", "-n", "unshare", "--net", "--", "setpriv"]
-    assert f"--reuid={os.getuid()}" in wrapped
-    assert f"--regid={os.getgid()}" in wrapped
+    assert wrapped[:9] == [
+        "sudo",
+        "-n",
+        "unshare",
+        "--net",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        "--",
+        "setpriv",
+    ]
+    assert "--reuid=65534" in wrapped
+    assert "--regid=65534" in wrapped
     assert "--clear-groups" in wrapped
     assert "env" in wrapped and "-i" in wrapped
     assert not any("gh-secret" in tok or "gem-secret" in tok for tok in wrapped)
     assert "GITHUB_TOKEN" not in popen_calls[0][1]
     assert "GEMINI_API_KEY" not in popen_calls[0][1]
+
+    # When binary is not readable by nobody, fall through to Probe C (same UID, isolated PID+NET).
+    popen_calls.clear()
+
+    def _fake_probe_user_fallback(
+        cmd: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "unshare":
+            return subprocess.CompletedProcess(cmd, 1)
+        if "--reuid=65534" in cmd and cmd[-1] == "--version":
+            return subprocess.CompletedProcess(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    provider_c = CIRunnerSandboxProvider(
+        base_env={
+            "GITHUB_ACTIONS": "true",
+            "PATH": "/usr/bin",
+            "GITHUB_TOKEN": "gh-secret",
+        },
+        platform="linux",
+        probe_runner=_fake_probe_user_fallback,
+    )
+    res_c = provider_c.run({"app.py": "x = 1\n"}, [sys.executable, "-c", "print(1)"])
+    assert res_c.network_disabled is True
+    assert res_c.isolation_mode == "linux_pid_netns"
+    wrapped_c = popen_calls[0][0]
+    assert f"--reuid={os.getuid()}" in wrapped_c
+    assert f"--regid={os.getgid()}" in wrapped_c
+    assert "--pid" in wrapped_c and "--fork" in wrapped_c and "--mount-proc" in wrapped_c
 
 
 def test_ci_runner_fallback_and_fail_closed_and_proof_hash_compat() -> None:
@@ -265,6 +321,7 @@ def test_ci_runner_fallback_and_fail_closed_and_proof_hash_compat() -> None:
     open_provider = CIRunnerSandboxProvider(
         allow_host_exec=True,
         require_network_isolation=False,
+        base_env={"PATH": "/usr/bin", "PATCHPILOT_ALLOW_UNISOLATED_HOST": "true"},
         platform="linux",
         probe_runner=_fail_probe,
     )
@@ -279,8 +336,16 @@ def test_ci_runner_fallback_and_fail_closed_and_proof_hash_compat() -> None:
         platform="linux",
         probe_runner=_fail_probe,
     )
-    with pytest.raises(PermissionError, match="linux_netns"):
+    with pytest.raises(PermissionError, match="linux_pid_netns"):
         strict_provider.run({"ok.py": "x = 1\n"}, [sys.executable, "-c", "print('nope')"])
+
+    ci_auto_fail = CIRunnerSandboxProvider(
+        base_env={"GITHUB_ACTIONS": "true", "PATH": "/usr/bin"},
+        platform="linux",
+        probe_runner=_fail_probe,
+    )
+    with pytest.raises(PermissionError, match="linux_pid_netns"):
+        ci_auto_fail.run({"ok.py": "x = 1\n"}, [sys.executable, "-c", "print('nope')"])
 
     # Backward compatibility: isolation_mode=None is stripped from canonical hash.
     repro = ReproductionResult(

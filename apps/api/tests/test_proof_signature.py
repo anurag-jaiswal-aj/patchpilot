@@ -101,7 +101,12 @@ def test_ed25519_sign_verify_roundtrip_and_tamper_detection() -> None:
     assert signed.signature.key_id == pub_info["key_id"]
     assert signed.signature.public_key == pub_info["public_key"]
 
-    ok, msg = verify_proof_signature(signed)
+    # Default refuses embedded key (must pin --public-key or opt into allow_embedded_key).
+    ok_unpinned, msg_unpinned = verify_proof_signature(signed)
+    assert ok_unpinned is False
+    assert "refusing to trust" in msg_unpinned.lower()
+
+    ok, msg = verify_proof_signature(signed, allow_embedded_key=True)
     assert ok is True
     assert pub_info["key_id"] in msg
     ok_pinned, _ = verify_proof_signature(signed, expected_public_key_b64=pub_info["public_key"])
@@ -114,14 +119,14 @@ def test_ed25519_sign_verify_roundtrip_and_tamper_detection() -> None:
     tampered = signed.model_copy(
         update={"budget": signed.budget.model_copy(update={"patch_attempts": 9})}
     )
-    ok_tamper, msg_tamper = verify_proof_signature(tampered)
+    ok_tamper, msg_tamper = verify_proof_signature(tampered, allow_embedded_key=True)
     assert ok_tamper is False
     assert "tampered" in msg_tamper.lower()
 
     md = render_proof_card_markdown(signed)
     assert f"Ed25519 · key `{pub_info['key_id']}`" in md
     assert "GET /api/public-key" in md
-    assert "patchpilot verify-proof" in md
+    assert f"patchpilot verify-proof proof.json --public-key {pub_info['public_key']}" in md
 
 
 def test_signing_legacy_unsigned_bundle_preserves_sha256() -> None:
@@ -178,7 +183,10 @@ def test_signing_legacy_unsigned_bundle_preserves_sha256() -> None:
     signed = sign_proof_bundle(unsigned, seed_b64)
     assert signed.bundle_sha256 == legacy_payload["bundle_sha256"]
     assert verify_proof_bundle(signed) is True
-    assert verify_proof_signature(signed)[0] is True
+    assert verify_proof_signature(
+        signed,
+        expected_public_key_b64=derive_public_key_info(seed_b64)["public_key"],
+    )[0] is True
 
 
 @pytest.mark.anyio
@@ -236,11 +244,16 @@ def test_cli_verify_proof_exit_codes(tmp_path: Path) -> None:
     tampered_path = tmp_path / "tampered.json"
     tampered_path.write_text(tampered.model_dump_json(indent=2), encoding="utf-8")
 
-    assert cli_main(["verify-proof", str(signed_path)]) == 0
+    # Signed bundles fail by default without --public-key / --public-key-url.
+    assert cli_main(["verify-proof", str(signed_path)]) == 1
+    assert cli_main(["verify-proof", str(wrapped_path)]) == 1
     assert (
         cli_main(["verify-proof", str(signed_path), "--public-key", pub_info["public_key"]]) == 0
     )
-    assert cli_main(["verify-proof", str(wrapped_path)]) == 0
+    assert (
+        cli_main(["verify-proof", str(wrapped_path), "--public-key", pub_info["public_key"]]) == 0
+    )
+    assert cli_main(["verify-proof", str(signed_path), "--allow-untrusted-embedded-key"]) == 0
     assert cli_main(["verify-proof", str(signed_path), "--public-key", other_pub]) == 1
     assert cli_main(["verify-proof", str(unsigned_path)]) == 0
     assert (

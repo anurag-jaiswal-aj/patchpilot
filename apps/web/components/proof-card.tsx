@@ -91,6 +91,11 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                   >
                     {bundle.reproduction.network_disabled ? "net=off" : "net=on"}
                   </span>
+                  {bundle.reproduction.isolation_mode ? (
+                    <span className="border border-neutral-700 px-1 py-0 text-[9px] text-neutral-300">
+                      {bundle.reproduction.isolation_mode}
+                    </span>
+                  ) : null}
                 </div>
               </div>
               <div className="border-l border-neutral-800 pl-2.5">

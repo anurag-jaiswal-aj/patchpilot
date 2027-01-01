@@ -77,18 +77,73 @@ def _normalize_ci_command(command: Sequence[str], *, python_bin: str | None) -> 
 _ProbeRunner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 
-def _build_netns_probes(
-    uid: int, gid: int
-) -> list[tuple[Literal["unprivileged", "sudo_setpriv"], tuple[str, ...]]]:
+_ProbeKind = Literal[
+    "unprivileged_pid_netns",
+    "sudo_nobody_pid_netns",
+    "sudo_user_pid_netns",
+]
+
+_NOBODY_UID = 65534
+_NOBODY_GID = 65534
+
+_SENSITIVE_ENV_NAMES = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "PATCHPILOT_API_TOKEN",
+        "PATCHPILOT_SIGNING_PRIVATE_KEY",
+        "E2B_API_KEY",
+        "VERCEL_TOKEN",
+        "DATABASE_URL",
+        "DATABASE_URL_UNPOOLED",
+    }
+)
+
+
+def _build_netns_probes(uid: int, gid: int) -> list[tuple[_ProbeKind, tuple[str, ...]]]:
     return [
-        ("unprivileged", ("unshare", "--user", "--map-root-user", "--net", "--")),
         (
-            "sudo_setpriv",
+            "unprivileged_pid_netns",
+            (
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--net",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+            ),
+        ),
+        (
+            "sudo_nobody_pid_netns",
             (
                 "sudo",
                 "-n",
                 "unshare",
                 "--net",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+                "setpriv",
+                f"--reuid={_NOBODY_UID}",
+                f"--regid={_NOBODY_GID}",
+                "--clear-groups",
+                "--",
+            ),
+        ),
+        (
+            "sudo_user_pid_netns",
+            (
+                "sudo",
+                "-n",
+                "unshare",
+                "--net",
+                "--pid",
+                "--fork",
+                "--mount-proc",
                 "--",
                 "setpriv",
                 f"--reuid={uid}",
@@ -127,53 +182,73 @@ class CIRunnerSandboxProvider(SandboxProvider):
         self._clock = clock
         self._platform = sys.platform if platform is None else platform
         self._probe_runner: _ProbeRunner = probe_runner or subprocess.run
-        self._netns_probed = False
-        self._netns_kind: Literal["unprivileged", "sudo_setpriv"] | None = None
-        self._netns_prefix: tuple[str, ...] | None = None
+        self._netns_cache: dict[str, tuple[_ProbeKind | None, tuple[str, ...] | None]] = {}
+
+    def _run_probe(self, cmd: list[str], env: Mapping[str, str]) -> bool:
+        try:
+            completed: Any = self._probe_runner(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError):
+            return False
+        return bool(getattr(completed, "returncode", 1) == 0)
 
     def _detect_netns_wrapper(
         self,
-    ) -> tuple[Literal["unprivileged", "sudo_setpriv"] | None, tuple[str, ...] | None]:
-        if self._netns_probed:
-            return self._netns_kind, self._netns_prefix
-        self._netns_probed = True
+        binary: str,
+    ) -> tuple[_ProbeKind | None, tuple[str, ...] | None]:
+        cached = self._netns_cache.get(binary)
+        if cached is not None:
+            return cached
         if not self._platform.startswith("linux"):
-            return None, None
+            result: tuple[_ProbeKind | None, tuple[str, ...] | None] = (None, None)
+            self._netns_cache[binary] = result
+            return result
 
         probe_env = build_scrubbed_env(workdir="/tmp", base_env=self._base_env)
         uid = os.getuid()
         gid = os.getgid()
         for kind, prefix in _build_netns_probes(uid, gid):
-            probe_cmd = [*prefix, "true"]
-            try:
-                completed: Any = self._probe_runner(
-                    probe_cmd,
-                    env=probe_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError):
+            if not self._run_probe([*prefix, "true"], probe_env):
                 continue
-            if getattr(completed, "returncode", 1) == 0:
-                self._netns_kind = kind
-                self._netns_prefix = prefix
-                logger.info("CI runner enabled linux_netns isolation via %s probe", kind)
-                return kind, prefix
-        logger.warning("CI runner linux_netns probes unavailable; falling back to host_process")
-        return None, None
+            if kind == "sudo_nobody_pid_netns":
+                nobody_env = {**probe_env, "HOME": "/tmp", "TMPDIR": "/tmp"}
+                env_pairs = [f"{k}={v}" for k, v in sorted(nobody_env.items())]
+                if not self._run_probe(
+                    [*prefix, "env", "-i", *env_pairs, binary, "--version"],
+                    nobody_env,
+                ):
+                    logger.info(
+                        "Skipping sudo_nobody_pid_netns: binary %r not executable by nobody",
+                        binary,
+                    )
+                    continue
+            logger.info("CI runner enabled linux_pid_netns isolation via %s probe", kind)
+            result = (kind, prefix)
+            self._netns_cache[binary] = result
+            return result
+        logger.warning(
+            "CI runner linux_pid_netns probes unavailable; would fall back to host_process"
+        )
+        result = (None, None)
+        self._netns_cache[binary] = result
+        return result
 
     def _wrap_command_with_netns(
         self,
         cmd: list[str],
         scrubbed_env: Mapping[str, str],
-        kind: Literal["unprivileged", "sudo_setpriv"] | None,
+        kind: _ProbeKind | None,
         prefix: tuple[str, ...] | None,
     ) -> list[str]:
         if kind is None or prefix is None:
             return cmd
-        if kind == "sudo_setpriv":
+        if kind in {"sudo_nobody_pid_netns", "sudo_user_pid_netns"}:
             # Double-scrub inside setpriv after UID drop so sudo never leaks host secrets.
             env_pairs = [f"{k}={v}" for k, v in sorted(scrubbed_env.items())]
             return [*prefix, "env", "-i", *env_pairs, *cmd]
@@ -187,6 +262,16 @@ class CIRunnerSandboxProvider(SandboxProvider):
 
     def is_available(self) -> bool:
         return self._is_permitted()
+
+    def _must_enforce_isolation(self) -> bool:
+        if self._require_network_isolation:
+            return True
+        source = os.environ if self._base_env is None else self._base_env
+        if source.get("PATCHPILOT_ALLOW_UNISOLATED_HOST", "").lower() == "true":
+            return False
+        in_ci = source.get("GITHUB_ACTIONS", "").lower() == "true"
+        has_sensitive = any(bool(source.get(name)) for name in _SENSITIVE_ENV_NAMES)
+        return in_ci or has_sensitive
 
     def run(
         self,
@@ -203,15 +288,16 @@ class CIRunnerSandboxProvider(SandboxProvider):
             )
 
         cmd = _normalize_ci_command(command, python_bin=self._python_bin)
-        netns_kind, netns_prefix = self._detect_netns_wrapper()
+        netns_kind, netns_prefix = self._detect_netns_wrapper(cmd[0])
         network_disabled = netns_prefix is not None
-        isolation_mode: Literal["linux_netns", "host_process"] = (
-            "linux_netns" if network_disabled else "host_process"
+        isolation_mode: Literal["linux_pid_netns", "host_process"] = (
+            "linux_pid_netns" if network_disabled else "host_process"
         )
-        if self._require_network_isolation and not network_disabled:
+        if self._must_enforce_isolation() and not network_disabled:
             raise PermissionError(
-                "Kernel network isolation (linux_netns) is required by policy/config "
-                "but neither unprivileged unshare nor sudo setpriv netns probe succeeded."
+                "Kernel PID+network isolation (linux_pid_netns) is required (CI/sensitive env "
+                "or policy/config), but unshare PID+NET namespace probes failed. Refusing to "
+                "execute untrusted code in host_process where /proc/<ppid>/environ is readable."
             )
 
         requested_timeout = (
@@ -225,8 +311,14 @@ class CIRunnerSandboxProvider(SandboxProvider):
         stdout_raw: bytes = b""
         stderr_raw: bytes = b""
 
-        with tempfile.TemporaryDirectory(prefix="patchpilot-ci-") as tmpdir:
+        with tempfile.TemporaryDirectory(
+            prefix="patchpilot-ci-",
+            ignore_cleanup_errors=True,
+        ) as tmpdir:
             root_path = Path(tmpdir).resolve()
+            is_nobody = netns_kind == "sudo_nobody_pid_netns"
+            if is_nobody:
+                os.chmod(root_path, 0o755)
             for raw_path, content in sorted(files.items()):
                 rel_path = validate_relative_path(raw_path)
                 target = (root_path / rel_path).resolve()
@@ -234,11 +326,24 @@ class CIRunnerSandboxProvider(SandboxProvider):
                     raise SandboxPathError(f"Unsafe sandbox target path: {raw_path!r}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
+                if is_nobody:
+                    # Ensure parent dirs are traversable and files readable by UID 65534.
+                    parent = target.parent
+                    while parent != root_path:
+                        os.chmod(parent, 0o755)
+                        parent = parent.parent
+                    os.chmod(target, 0o644)
 
+            extra_env: dict[str, str] = dict(env) if env else {}
+            if is_nobody:
+                # Give nobody a private writable temp/home dir without touching host HOME.
+                extra_env.setdefault("HOME", "/tmp")
+                extra_env.setdefault("TMPDIR", "/tmp")
+                extra_env.setdefault("XDG_CACHE_HOME", "/tmp")
             scrubbed_env = build_scrubbed_env(
                 workdir=str(root_path),
                 base_env=self._base_env,
-                extra_env=env,
+                extra_env=extra_env or None,
             )
             exec_cmd = self._wrap_command_with_netns(
                 cmd, scrubbed_env, netns_kind, netns_prefix
@@ -263,7 +368,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 except ProcessLookupError:
                     pass
                 except PermissionError:
-                    if netns_kind == "sudo_setpriv":
+                    if netns_kind in {"sudo_nobody_pid_netns", "sudo_user_pid_netns"}:
                         with contextlib.suppress(OSError):
                             self._probe_runner(
                                 ["sudo", "-n", "kill", "-9", f"-{proc.pid}"],

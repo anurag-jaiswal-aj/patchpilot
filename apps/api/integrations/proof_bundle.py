@@ -133,6 +133,8 @@ def sign_proof_bundle(bundle: ProofBundle, private_key_b64: str) -> ProofBundle:
 def verify_proof_signature(
     bundle: ProofBundle,
     expected_public_key_b64: str | None = None,
+    *,
+    allow_embedded_key: bool = False,
 ) -> tuple[bool, str]:
     if not verify_proof_bundle(bundle):
         return False, "bundle_sha256 mismatch (proof content tampered)"
@@ -141,6 +143,15 @@ def verify_proof_signature(
         return False, "Proof bundle is unsigned"
     if sig.algorithm != "ed25519":
         return False, f"Unsupported signature algorithm: {sig.algorithm!r}"
+    if (expected_public_key_b64 is None or not expected_public_key_b64.strip()) and (
+        not allow_embedded_key
+    ):
+        return (
+            False,
+            "Refusing to trust public key embedded inside ProofBundle; pass "
+            "--public-key or --public-key-url (or --allow-untrusted-embedded-key "
+            "for local debugging)",
+        )
     try:
         actual_pub = _decode_b64_key(
             sig.public_key, expected_len=32, label="Proof public key"
@@ -329,13 +340,14 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         sig = bundle.signature
         attestation_lines.append(
             f"- **Attestation:** Ed25519 · key `{sig.key_id}` · "
-            "verified via `GET /api/public-key` or `patchpilot verify-proof`"
+            f"verify via `patchpilot verify-proof proof.json --public-key {sig.public_key}` "
+            "(pin key out-of-band or fetch from trusted `GET /api/public-key`)"
         )
         attestation_lines.append(f"- **Public Key (Ed25519):** `{sig.public_key}`")
     attestation_row = (
         [
             f"| Attestation | Ed25519 · key `{bundle.signature.key_id}` | "
-            "verified via `GET /api/public-key` or `patchpilot verify-proof` |"
+            f"verify with `--public-key` (`GET /api/public-key`) |"
         ]
         if bundle.signature is not None
         else []

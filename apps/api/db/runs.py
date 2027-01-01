@@ -156,6 +156,9 @@ class RunRepository(ABC):
     def delete_run(self, run_id: str) -> bool: ...
 
     @abstractmethod
+    def recover_stale_runs(self, *, reason: str) -> int: ...
+
+    @abstractmethod
     def check_rate_limit(
         self,
         bucket_key: str,
@@ -414,6 +417,22 @@ class InMemoryRunRepository(RunRepository):
         with self._lock:
             self._events.pop(run_id, None)
             return self._runs.pop(run_id, None) is not None
+
+    def recover_stale_runs(self, *, reason: str) -> int:
+        now = _utc_now()
+        recovered = 0
+        with self._lock:
+            for run_id, run in list(self._runs.items()):
+                if run.status in {RunStatus.QUEUED, RunStatus.RUNNING}:
+                    self._runs[run_id] = run.model_copy(
+                        update={
+                            "status": RunStatus.FAILED,
+                            "abort_reason": reason,
+                            "updated_at": now,
+                        }
+                    )
+                    recovered += 1
+        return recovered
 
     def check_rate_limit(
         self,
@@ -945,6 +964,28 @@ class PostgresRunRepository(RunRepository):
             deleted = cur.rowcount
             conn.commit()
         return bool(deleted and deleted > 0)
+
+    def recover_stale_runs(self, *, reason: str) -> int:
+        now = _utc_now()
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE runs
+                SET status = %s,
+                    abort_reason = %s,
+                    updated_at = %s
+                WHERE status = ANY(%s)
+                """,
+                (
+                    RunStatus.FAILED.value,
+                    reason,
+                    now,
+                    [RunStatus.QUEUED.value, RunStatus.RUNNING.value],
+                ),
+            )
+            recovered = cur.rowcount or 0
+            conn.commit()
+        return int(recovered)
 
     def check_rate_limit(
         self,

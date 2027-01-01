@@ -41,7 +41,7 @@ inputs:
     required: false
     default: "ci_runner"
   require-network-isolation:
-    description: "Fail closed if Linux kernel network namespace isolation (unshare --net) is unavailable."
+    description: "Fail closed if Linux kernel PID+network namespace isolation (unshare --net --pid --fork --mount-proc) is unavailable. Auto-enforced when GITHUB_ACTIONS=true."
     required: false
     default: "false"
   control-plane-url:

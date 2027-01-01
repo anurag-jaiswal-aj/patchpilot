@@ -313,7 +313,10 @@ async def test_action_ingest_auth_validation_and_bulk_pr_sync() -> None:
         assert stored_bundle_raw["signature"]["key_id"] == expected_key_id
         from agent.schemas import ProofBundle
 
-        sig_ok, _ = verify_proof_signature(ProofBundle.model_validate(stored_bundle_raw))
+        sig_ok, _ = verify_proof_signature(
+            ProofBundle.model_validate(stored_bundle_raw),
+            expected_public_key_b64=derive_public_key_info(seed_b64)["public_key"],
+        )
         assert sig_ok is True
 
         pre_metrics = (await client.get("/api/metrics/outcomes")).json()
