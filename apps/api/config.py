@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     agent_max_patch_retries: int = Field(default=3, ge=1)
     agent_max_wall_clock_seconds: float = Field(default=120.0, gt=0)
 
-    sandbox_provider: Literal["docker", "e2b", "ci_runner"] = "docker"
+    sandbox_provider: Literal["docker", "e2b", "vercel", "ci_runner"] = "docker"
     sandbox_image: str = "patchpilot-sandbox:py313"
     sandbox_mem_limit: str = "256m"
     sandbox_nano_cpus: int = Field(default=500_000_000, gt=0)
@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     sandbox_timeout_seconds: int = Field(default=60, ge=1, le=60)
     e2b_api_key: SecretStr | None = None
     e2b_template: str | None = None
+    vercel_token: SecretStr | None = None
+    vercel_team_id: str | None = None
+    vercel_project_id: str | None = None
+    vercel_oidc_token: SecretStr | None = None
+    vercel_sandbox_image: str = "vercel/sandbox/python:3.14"
 
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None

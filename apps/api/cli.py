@@ -105,7 +105,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--sandbox",
-        choices=("docker", "e2b", "ci_runner"),
+        choices=("docker", "e2b", "vercel", "ci_runner"),
         default=None,
         help="Override SANDBOX_PROVIDER for this run.",
     )

@@ -7,6 +7,7 @@ from sandbox.base import SandboxConfig, SandboxProvider
 from sandbox.ci_runner_impl import CIRunnerSandboxProvider
 from sandbox.docker_impl import DockerSandboxProvider
 from sandbox.e2b_impl import E2BSandboxProvider
+from sandbox.vercel_impl import VercelSandboxProvider
 
 
 def build_sandbox_provider(
@@ -29,6 +30,19 @@ def build_sandbox_provider(
             config,
             api_key=api_key,
             template=settings.e2b_template or None,
+        )
+    if settings.sandbox_provider == "vercel":
+        return VercelSandboxProvider(
+            config,
+            token=settings.vercel_token.get_secret_value() if settings.vercel_token else None,
+            team_id=settings.vercel_team_id,
+            project_id=settings.vercel_project_id,
+            oidc_token=(
+                settings.vercel_oidc_token.get_secret_value()
+                if settings.vercel_oidc_token
+                else None
+            ),
+            image=settings.vercel_sandbox_image,
         )
     if settings.sandbox_provider == "ci_runner":
         return CIRunnerSandboxProvider(
