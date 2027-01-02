@@ -351,22 +351,16 @@ def grade_external_patch(
 ) -> GradeResult:
     """Deterministically verify, audit, risk-gate, and seal an external patch diff."""
     started = time.monotonic()
-    test_cmd = (
-        validate_test_command(test_command)
-        if isinstance(test_command, str)
-        else validate_test_command(" ".join(test_command))
-    )
+    test_cmd = validate_test_command(test_command)
     loaded_policy = policy_override or load_policy_from_workspace(workspace_files)
     test_cmd = resolve_npm_test_command(test_cmd, workspace_files)
     reg_cmd: list[str] | None = None
     if regression_command is not None:
-        reg_text = (
-            regression_command
-            if isinstance(regression_command, str)
-            else " ".join(regression_command)
-        )
-        if reg_text.strip():
-            reg_cmd = validate_test_command(reg_text)
+        if isinstance(regression_command, str):
+            if regression_command.strip():
+                reg_cmd = validate_test_command(regression_command)
+        elif list(regression_command):
+            reg_cmd = validate_test_command(regression_command)
     elif loaded_policy.policy.regression_command:
         reg_cmd = validate_test_command(loaded_policy.policy.regression_command)
     if reg_cmd is not None:

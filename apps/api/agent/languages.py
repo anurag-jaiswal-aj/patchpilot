@@ -232,17 +232,27 @@ def _validate_node_command_tokens(tokens: list[str]) -> list[str]:
     return tokens
 
 
-def validate_test_command(raw: str) -> list[str]:
+def validate_test_command(raw: str | Sequence[str]) -> list[str]:
     """Validate pytest/vitest/jest/node --test commands against a strict allowlist."""
-    text = raw.strip()
-    if not text:
-        raise ValueError("test_command must not be empty")
-    if any(ch in _SHELL_META_CHARS for ch in text):
-        raise ValueError("test_command contains disallowed shell characters")
-    try:
-        tokens = shlex.split(text)
-    except ValueError as exc:
-        raise ValueError(f"Invalid test_command quoting: {exc}") from exc
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("test_command must not be empty")
+        if any(ch in _SHELL_META_CHARS for ch in text):
+            raise ValueError("test_command contains disallowed shell characters")
+        try:
+            tokens = shlex.split(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid test_command quoting: {exc}") from exc
+    else:
+        tokens = [str(tok) for tok in raw]
+        if not tokens:
+            raise ValueError("test_command must not be empty")
+        for token in tokens:
+            if not token or not token.strip():
+                raise ValueError("test_command must not contain empty tokens")
+            if any(ch in _SHELL_META_CHARS for ch in token):
+                raise ValueError("test_command contains disallowed shell characters")
     if not tokens:
         raise ValueError("test_command must not be empty")
 

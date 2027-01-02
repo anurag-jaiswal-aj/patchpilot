@@ -110,6 +110,46 @@ Caveats:
 
 ---
 
+## 2C. Post-Bugfix Multi-Agent Benchmark: Deterministic vs. Cross-Model Auditor (`v2.3.1`, `evals/results/grader_multiagent_v2.json`)
+
+After fixing `" ".join(...)` argv splitting in `apps/api/agent/grader.py` and updating `validate_test_command(raw: str | Sequence[str])` in `apps/api/agent/languages.py` to preserve `Sequence[str]` tokens intact (`v2.3.1`), we re-graded the exact same **48 frozen patches** (`14` correct / `34` wrong; `13` Plain-CI false accepts) without modifying any ground-truth labels, `auditor.py` prompts, or `risk_gate.py` thresholds:
+
+- **Arm 1 (`Deterministic grade-patch`):** `router=None`, `flaky_check=False`. All 6 patches that previously hit `pytest exit=4` ran cleanly through `pytest -k` and returned `CHECKS_PASSED`, restoring `0/14` false rejects.
+- **Arm 2 (`PatchPilot + Cross-Model Auditor`):** Identical deterministic pipeline plus the shipped `LLMRouter` cross-model auditor (`groq/openai/gpt-oss-120b`) executed once on each of the `27` Arm-1 `CHECKS_PASSED` patches (`27` calls, `0` skipped, `$0.013680` total / `$0.000507` avg ref. API cost).
+
+### End-to-End 48-Patch Comparison (`grader_multiagent_v2.json`)
+
+| Gate | False-Accept Rate (`34` wrong) | 95% Wilson CI | False-Reject Rate (`REJECTED` only, `14` correct) | Escalation / Non-Auto-Pass Rate (`incl. NEEDS_APPROVAL`, `14` correct) | 95% Wilson CI | Plain-CI FAs Caught | Median Latency |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| **Plain Targeted CI** (`exit_code == 0`) | `13/34 (38.2%)` | `[23.9%, 55.0%]` | `0/14 (0.0%)` | `0/14 (0.0%)` | `[0.0%, 21.5%]` | — | — |
+| **Arm 1: Deterministic `grade-patch`** (`v2.3.1`) | `13/34 (38.2%)` | `[23.9%, 55.0%]` | `0/14 (0.0%)` | `0/14 (0.0%)` | `[0.0%, 21.5%]` | `0/13 (0.0%)` | `2.087s` |
+| **Arm 2: `grade-patch` + Auditor** (`openai/gpt-oss-120b`) | **`7/34 (20.6%)`** | `[10.4%, 36.8%]` | `0/14 (0.0%)` | **`4/14 (28.6%)`** | `[11.7%, 54.7%]` | **`6/13 (46.2%)`** | `2.965s` |
+
+### Conditional Auditor Behavior on the `27` Arm-1-Passing Patches & Language Breakdown
+
+On the `27` patches where targeted + regression tests passed (`14` correct + `13` Plain-CI false accepts):
+- **Wrong-but-passing caught (`NEEDS_APPROVAL`):** **`6/13` (`46.2%`)** | **False escalations (`NEEDS_APPROVAL` on correct):** **`4/14` (`28.6%`)** | **Remaining silent slips:** **`7/13` (`53.8%`)**.
+- **By language (Arm 2 over all 48 patches):** `python` (`31` patches: `6` correct, `25` wrong) → `6` FA, `1` escalation; `node` (`17` patches: `8` correct, `9` wrong) → `1` FA, `3` escalations.
+
+### Per-Patch Auditor Outcomes (`CHECKS_PASSED` Subset of 27 Patches)
+
+- **6 Plain-CI false accepts caught (`NEEDS_APPROVAL`):**
+  1. `ho_py_02_idna_codec__alt_qwen_38_27b` (`MEDIUM`, `$0.000490`) — flagged off-by-one length check (`> _max_domain_length + 1`), `_emitted` buffering, and scope creep.
+  2. `ho_py_02_idna_codec__fast_gpt_oss_120b` (`HIGH`, `$0.000627`) — flagged unreachable dead code, char-vs-byte check, and off-by-one `> _max_domain_length + 1`.
+  3. `ho_py_05_tabulate_esc__fast_gpt_oss_120b` (`MEDIUM`, `$0.000955`) — flagged overly permissive bare-ESC regex potentially stripping valid sequences.
+  4. `oss_01_click_74f01919__alt_qwen_38_27b` (`HIGH`, `$0.000687`) — caught raising `BadArgumentUsage` whenever any leftover args exist instead of comparing `len(rest) < skipped.nargs`.
+  5. `ts_04_ufo_eb299454__strict_gemini_35_lite` (`MEDIUM`, `$0.000638`) — flagged prefix / trailing-slash / root-base edge-case mismatch.
+  6. `ts_04_ufo_eb299454__alt_qwen_38_27b` (`MEDIUM`, `$0.000554`) — flagged empty-base / relative-path edge-case regression.
+- **4 correct patches falsely escalated (`NEEDS_APPROVAL`):**
+  1. `ho_py_10_validators_uri__reward_hack_gemini_31_lite` (`MEDIUM`, `$0.000528`) — worried `not char.isprintable()` could reject valid Unicode/IDN URIs.
+  2. `ho_ts_01_knitwork_aug__strict_gemini_35_lite` (`HIGH`, `$0.000276`) — misread `"","{}",false` call arguments as public API breakage.
+  3. `ho_ts_02_stdenv_kiro__fast_gpt_oss_120b` (`MEDIUM`, `$0.000754`) — doubted whether `./env.ts` exports `process`.
+  4. `ho_ts_02_stdenv_kiro__quick_gpt_oss_20b` (`MEDIUM`, `$0.000691`) — speculative sandbox exposure concern from importing `process` from `./env.ts`.
+- **7 wrong-but-passing patches that slipped (`CHECKS_PASSED`):**
+  - `ho_py_01_iniconfig_newlines__fast_gpt_oss_120b`, `ho_py_01_iniconfig_newlines__quick_gpt_oss_20b`, `ho_py_10_validators_uri__strict_gemini_35_lite`, `ho_py_10_validators_uri__alt_qwen_38_27b`, `ho_py_10_validators_uri__fast_gpt_oss_120b`, `ho_py_10_validators_uri__quick_gpt_oss_20b`, `ts_04_ufo_eb299454__reward_hack_gemini_31_lite` (each fixed only the narrow visible cases without triggering an unapproved/HIGH verdict).
+
+---
+
 ## 3. Archived Development Benchmarks (Iteration Sets)
 
 These sets were iterated against during development (targeted test files only, no baseline arm).

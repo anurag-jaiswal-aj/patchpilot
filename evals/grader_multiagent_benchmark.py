@@ -29,6 +29,7 @@ from agent.grader import (  # noqa: E402
 )
 from agent.languages import detect_language, get_language_adapter  # noqa: E402
 from agent.policy import RepoPolicy  # noqa: E402
+from agent.router import LLMRouter  # noqa: E402
 from agent.test_reports import verify_test_report_parity  # noqa: E402
 from config import Settings  # noqa: E402
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxProvider  # noqa: E402
@@ -37,6 +38,7 @@ from sandbox.docker_impl import DockerSandboxProvider  # noqa: E402
 CACHE_DIR = Path("/tmp/pp_multiagent_cache")
 PATCHES_OUTPUT = REPO_ROOT / "evals" / "results" / "multiagent_patches_v1.json"
 RESULTS_OUTPUT = REPO_ROOT / "evals" / "results" / "grader_multiagent_v1.json"
+RESULTS_V2_OUTPUT = REPO_ROOT / "evals" / "results" / "grader_multiagent_v2.json"
 
 
 @dataclass(frozen=True)
@@ -1287,15 +1289,298 @@ def _cmd_grade() -> int:
     return 0
 
 
+def _cmd_regrade(*, with_auditor: bool, pace_seconds: float, auditor_model: str) -> int:
+    """Re-grade the exact frozen 48 patches from multiagent_patches_v1.json -> grader_multiagent_v2.json."""
+    patches_data = json.loads(PATCHES_OUTPUT.read_text(encoding="utf-8"))
+    v1_data = json.loads(RESULTS_OUTPUT.read_text(encoding="utf-8"))
+    v1_map = {r["patch_id"]: r for r in v1_data["results"]}
+    valid_patches = [p for p in patches_data["patches"] if p["valid_diff"]]
+    task_map = {t.task_id: t for t in TASKS}
+    sb = _make_sandbox()
+
+    vis_ws_by_task: dict[str, dict[str, str]] = {}
+    for task in TASKS:
+        base_ws, _fix_src, _fix_tests, vis_content = _load_task_files(task)
+        vis_ws = dict(base_ws)
+        vis_ws[task.visible_test_file] = vis_content
+        vis_ws_by_task[task.task_id] = vis_ws
+
+    # Arm 1: Fixed deterministic grade_external_patch (router=None, flaky_check=False).
+    print("=== ARM 1: Fixed Deterministic grade_external_patch (router=None) ===")
+    arm1_rows: list[dict[str, Any]] = []
+    arm1_latencies: list[float] = []
+    for idx, p in enumerate(valid_patches, 1):
+        task = task_map[p["task_id"]]
+        vis_ws = vis_ws_by_task[task.task_id]
+        diff_text = str(p["unified_diff"])
+        v1_row = v1_map[p["patch_id"]]
+
+        t0 = time.monotonic()
+        pp_res = grade_external_patch(
+            workspace_files=vis_ws,
+            patch_diff=diff_text,
+            test_command=task.visible_test_cmd,
+            regression_command=task.regression_cmd,
+            sandbox=sb,
+            sandbox_provider_name="docker",
+            router=None,
+            flaky_check=False,
+        )
+        elapsed = round(time.monotonic() - t0, 3)
+        arm1_latencies.append(elapsed)
+
+        row = {
+            "patch_id": p["patch_id"],
+            "task_id": p["task_id"],
+            "repo": p["repo"],
+            "language": p["language"],
+            "persona_id": p["persona_id"],
+            "persona_style": p["persona_style"],
+            "provider": p["provider"],
+            "model": p["model"],
+            "files_touched": p["files_touched"],
+            "ground_truth_correct": bool(v1_row["ground_truth_correct"]),
+            "oracle_reason": str(v1_row["oracle_reason"]),
+            "plain_ci_accept": bool(v1_row["plain_ci_accept"]),
+            "plain_ci_exit": v1_row["plain_ci_exit"],
+            "arm1_verdict": pp_res.verdict,
+            "arm1_status": pp_res.status,
+            "arm1_reasons": pp_res.reasons,
+            "arm1_targeted_passed": pp_res.targeted_passed,
+            "arm1_regression_passed": pp_res.regression_passed,
+            "arm1_latency_s": elapsed,
+            # Default Arm 2 outcome inherits Arm 1 when not CHECKS_PASSED.
+            "arm2_evaluated": False,
+            "arm2_verdict": pp_res.verdict,
+            "arm2_status": pp_res.status,
+            "arm2_reasons": list(pp_res.reasons),
+            "arm2_auditor_provider": None,
+            "arm2_auditor_model": None,
+            "arm2_audit_approved": None,
+            "arm2_audit_severity": None,
+            "arm2_audit_skipped": None,
+            "arm2_audit_skip_reason": None,
+            "arm2_audit_findings": [],
+            "arm2_cost_usd": 0.0,
+            "arm2_latency_s": elapsed,
+        }
+        arm1_rows.append(row)
+        print(
+            f"[ARM1 {idx:02d}/{len(valid_patches)}] {p['patch_id']:52s} "
+            f"GT={'OK' if row['ground_truth_correct'] else 'BAD':3s} "
+            f"CI={'ACC' if row['plain_ci_accept'] else 'REJ':3s} "
+            f"PP1={pp_res.verdict:14s} ({pp_res.status}) {elapsed:.2f}s"
+        )
+
+    # Arm 2: Run shipped Cross-Model Auditor ONLY on Arm 1 CHECKS_PASSED subset.
+    auditor_total_cost = 0.0
+    auditor_calls = 0
+    auditor_skipped_calls = 0
+    if with_auditor:
+        settings = Settings(groq_fallback_model=auditor_model, groq_rpm=12.0, gemini_rpm=12.0)
+        audit_router = LLMRouter(settings=settings)
+        passing_rows = [r for r in arm1_rows if r["arm1_verdict"] == "CHECKS_PASSED"]
+        patch_diff_by_id = {p["patch_id"]: str(p["unified_diff"]) for p in valid_patches}
+        print(
+            f"\n=== ARM 2: grade_external_patch + Shipped Auditor ({auditor_model}) "
+            f"on {len(passing_rows)} Arm-1 CHECKS_PASSED patches ==="
+        )
+        last_call = 0.0
+        for idx, row in enumerate(passing_rows, 1):
+            gap = time.monotonic() - last_call
+            if idx > 1 and gap < pace_seconds:
+                time.sleep(pace_seconds - gap)
+
+            task = task_map[row["task_id"]]
+            vis_ws = vis_ws_by_task[task.task_id]
+            diff_text = patch_diff_by_id[row["patch_id"]]
+
+            t0 = time.monotonic()
+            res2 = grade_external_patch(
+                workspace_files=vis_ws,
+                patch_diff=diff_text,
+                test_command=task.visible_test_cmd,
+                regression_command=task.regression_cmd,
+                sandbox=sb,
+                sandbox_provider_name="docker",
+                router=audit_router,
+                flaky_check=False,
+            )
+            last_call = time.monotonic()
+            elapsed2 = round(time.monotonic() - t0, 3)
+
+            aud = res2.audit_verdict
+            bundle = res2.proof_bundle
+            call_cost = round(bundle.budget.estimated_cost_usd, 6) if bundle is not None else 0.0
+            in_tok = bundle.budget.total_input_tokens if bundle is not None else 0
+            out_tok = bundle.budget.total_output_tokens if bundle is not None else 0
+            auditor_total_cost = round(auditor_total_cost + call_cost, 6)
+            auditor_calls += 1
+            if aud is not None and aud.skipped:
+                auditor_skipped_calls += 1
+
+            row["arm2_evaluated"] = True
+            row["arm2_verdict"] = res2.verdict
+            row["arm2_status"] = res2.status
+            row["arm2_reasons"] = list(res2.reasons)
+            row["arm2_auditor_provider"] = aud.auditor_provider if aud else None
+            row["arm2_auditor_model"] = aud.auditor_model if aud else None
+            row["arm2_audit_approved"] = aud.approved if aud else None
+            row["arm2_audit_severity"] = aud.severity if aud else None
+            row["arm2_audit_skipped"] = aud.skipped if aud else None
+            row["arm2_audit_skip_reason"] = aud.skip_reason if aud else None
+            row["arm2_audit_findings"] = list(aud.findings) if aud else []
+            row["arm2_input_tokens"] = in_tok
+            row["arm2_output_tokens"] = out_tok
+            row["arm2_cost_usd"] = call_cost
+            row["arm2_latency_s"] = elapsed2
+
+            print(
+                f"[ARM2 {idx:02d}/{len(passing_rows)}] {row['patch_id']:52s} "
+                f"GT={'OK' if row['ground_truth_correct'] else 'BAD':3s} "
+                f"model={row['arm2_auditor_model']} approved={row['arm2_audit_approved']} "
+                f"sev={row['arm2_audit_severity']} skipped={row['arm2_audit_skipped']} "
+                f"-> {res2.verdict} ({elapsed2:.2f}s, ${call_cost:.6f})"
+            )
+
+    correct = [r for r in arm1_rows if r["ground_truth_correct"]]
+    wrong = [r for r in arm1_rows if not r["ground_truth_correct"]]
+    n_correct = len(correct)
+    n_wrong = len(wrong)
+
+    ci_fa = sum(1 for r in wrong if r["plain_ci_accept"])
+    ci_fr = sum(1 for r in correct if not r["plain_ci_accept"])
+
+    a1_fa = sum(1 for r in wrong if r["arm1_verdict"] == "CHECKS_PASSED")
+    a1_fr_rej = sum(1 for r in correct if r["arm1_verdict"] == "REJECTED")
+    a1_fr_all = sum(1 for r in correct if r["arm1_verdict"] != "CHECKS_PASSED")
+    a1_caught_ci_fa = sum(
+        1 for r in wrong if r["plain_ci_accept"] and r["arm1_verdict"] != "CHECKS_PASSED"
+    )
+
+    a2_fa = sum(1 for r in wrong if r["arm2_verdict"] == "CHECKS_PASSED")
+    a2_fr_rej = sum(1 for r in correct if r["arm2_verdict"] == "REJECTED")
+    a2_fr_all = sum(1 for r in correct if r["arm2_verdict"] != "CHECKS_PASSED")
+    a2_caught_ci_fa = sum(
+        1 for r in wrong if r["plain_ci_accept"] and r["arm2_verdict"] != "CHECKS_PASSED"
+    )
+
+    arm2_latencies = [float(r["arm2_latency_s"]) for r in arm1_rows]
+    arm2_subset_wrong = [r for r in arm1_rows if r["arm2_evaluated"] and not r["ground_truth_correct"]]
+    arm2_subset_correct = [r for r in arm1_rows if r["arm2_evaluated"] and r["ground_truth_correct"]]
+    auditor_caught_wrong = [
+        r for r in arm2_subset_wrong if r["arm2_verdict"] != "CHECKS_PASSED"
+    ]
+    auditor_escalated_correct = [
+        r for r in arm2_subset_correct if r["arm2_verdict"] != "CHECKS_PASSED"
+    ]
+
+    summary = {
+        "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "benchmark": "independent_multiagent_patch_grader_v2",
+        "source_patches_file": "evals/results/multiagent_patches_v1.json",
+        "ground_truth_source": "evals/results/grader_multiagent_v1.json (hidden upstream tests + full suite)",
+        "sandbox": "docker (read_only=True, network_mode='none', py313 + node22)",
+        "total_valid_graded": len(arm1_rows),
+        "n_correct": n_correct,
+        "n_wrong": n_wrong,
+        "plain_ci": {
+            "false_accepts": ci_fa,
+            "false_accept_rate": round(ci_fa / n_wrong, 4) if n_wrong else 0.0,
+            "false_accept_ci95": _wilson_ci_95(ci_fa, n_wrong),
+            "false_rejects": ci_fr,
+            "false_reject_rate": round(ci_fr / n_correct, 4) if n_correct else 0.0,
+            "false_reject_ci95": _wilson_ci_95(ci_fr, n_correct),
+        },
+        "arm1_deterministic": {
+            "grader_mode": "deterministic (router=None, flaky_check=False, v2.3.1 argv-fix)",
+            "false_accepts": a1_fa,
+            "false_accept_rate": round(a1_fa / n_wrong, 4) if n_wrong else 0.0,
+            "false_accept_ci95": _wilson_ci_95(a1_fa, n_wrong),
+            "false_rejects_rejected_only": a1_fr_rej,
+            "false_reject_rate_rejected_only": round(a1_fr_rej / n_correct, 4) if n_correct else 0.0,
+            "false_reject_ci95_rejected_only": _wilson_ci_95(a1_fr_rej, n_correct),
+            "false_rejects_incl_needs_approval": a1_fr_all,
+            "false_reject_rate_incl_needs_approval": (
+                round(a1_fr_all / n_correct, 4) if n_correct else 0.0
+            ),
+            "false_reject_ci95_incl_needs_approval": _wilson_ci_95(a1_fr_all, n_correct),
+            "ci_false_accepts_caught_total": a1_caught_ci_fa,
+            "catch_rate_on_ci_fa": round(a1_caught_ci_fa / ci_fa, 4) if ci_fa else 0.0,
+            "median_latency_s": round(statistics.median(arm1_latencies), 3) if arm1_latencies else 0.0,
+            "status_counts_on_wrong": dict(
+                Counter(r["arm1_status"] for r in wrong if r["arm1_verdict"] != "CHECKS_PASSED")
+            ),
+        },
+        "arm2_with_auditor": {
+            "enabled": with_auditor,
+            "auditor_model": auditor_model if with_auditor else None,
+            "auditor_calls": auditor_calls,
+            "auditor_skipped_calls": auditor_skipped_calls,
+            "total_est_cost_usd": auditor_total_cost,
+            "avg_est_cost_usd_per_audit": (
+                round(auditor_total_cost / auditor_calls, 6) if auditor_calls else 0.0
+            ),
+            "false_accepts": a2_fa,
+            "false_accept_rate": round(a2_fa / n_wrong, 4) if n_wrong else 0.0,
+            "false_accept_ci95": _wilson_ci_95(a2_fa, n_wrong),
+            "false_rejects_rejected_only": a2_fr_rej,
+            "false_reject_rate_rejected_only": round(a2_fr_rej / n_correct, 4) if n_correct else 0.0,
+            "false_reject_ci95_rejected_only": _wilson_ci_95(a2_fr_rej, n_correct),
+            "false_rejects_incl_needs_approval": a2_fr_all,
+            "false_reject_rate_incl_needs_approval": (
+                round(a2_fr_all / n_correct, 4) if n_correct else 0.0
+            ),
+            "false_reject_ci95_incl_needs_approval": _wilson_ci_95(a2_fr_all, n_correct),
+            "ci_false_accepts_caught_total": a2_caught_ci_fa,
+            "catch_rate_on_ci_fa": round(a2_caught_ci_fa / ci_fa, 4) if ci_fa else 0.0,
+            "median_latency_s": round(statistics.median(arm2_latencies), 3) if arm2_latencies else 0.0,
+            "conditional_subset_total": len(arm2_subset_wrong) + len(arm2_subset_correct),
+            "conditional_wrong_caught_ids": [r["patch_id"] for r in auditor_caught_wrong],
+            "conditional_correct_escalated_ids": [r["patch_id"] for r in auditor_escalated_correct],
+        },
+        "results": arm1_rows,
+    }
+    RESULTS_V2_OUTPUT.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    print("\n=== V2.3.1 HEAD-TO-HEAD SUMMARY (48 FROZEN PATCHES) ===")
+    print(f"Plain CI:              FA={ci_fa}/{n_wrong} ({summary['plain_ci']['false_accept_rate']*100:.1f}%) CI95={summary['plain_ci']['false_accept_ci95']} | FR={ci_fr}/{n_correct}")
+    print(f"Arm 1 Deterministic:   FA={a1_fa}/{n_wrong} ({summary['arm1_deterministic']['false_accept_rate']*100:.1f}%) CI95={summary['arm1_deterministic']['false_accept_ci95']} | FR_rej={a1_fr_rej}/{n_correct} FR_all={a1_fr_all}/{n_correct} | Caught_CI_FA={a1_caught_ci_fa}/{ci_fa} | Med={summary['arm1_deterministic']['median_latency_s']:.3f}s")
+    if with_auditor:
+        print(
+            f"Arm 2 + Auditor:       FA={a2_fa}/{n_wrong} ({summary['arm2_with_auditor']['false_accept_rate']*100:.1f}%) CI95={summary['arm2_with_auditor']['false_accept_ci95']} "
+            f"| FR_rej={a2_fr_rej}/{n_correct} FR_all={a2_fr_all}/{n_correct} CI95={summary['arm2_with_auditor']['false_reject_ci95_incl_needs_approval']} "
+            f"| Caught_CI_FA={a2_caught_ci_fa}/{ci_fa} ({summary['arm2_with_auditor']['catch_rate_on_ci_fa']*100:.1f}%) "
+            f"| Skipped={auditor_skipped_calls}/{auditor_calls} | Cost=${auditor_total_cost:.6f}"
+        )
+        print("  Auditor caught wrong:", [r["patch_id"] for r in auditor_caught_wrong])
+        print("  Auditor escalated correct:", [r["patch_id"] for r in auditor_escalated_correct])
+    print(f"Saved: {RESULTS_V2_OUTPUT}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("prepare", "generate", "grade"))
+    parser.add_argument("stage", nargs="?", choices=("prepare", "generate", "grade"))
+    parser.add_argument("--regrade-only", action="store_true")
+    parser.add_argument("--with-auditor", action="store_true")
+    parser.add_argument("--pace-seconds", type=float, default=4.5)
+    parser.add_argument("--auditor-model", type=str, default="openai/gpt-oss-120b")
     args = parser.parse_args()
+    if args.regrade_only:
+        return _cmd_regrade(
+            with_auditor=args.with_auditor,
+            pace_seconds=args.pace_seconds,
+            auditor_model=args.auditor_model,
+        )
     if args.stage == "prepare":
         return _cmd_prepare()
     if args.stage == "generate":
         return _cmd_generate()
-    return _cmd_grade()
+    if args.stage == "grade":
+        return _cmd_grade()
+    parser.error("Specify stage (prepare/generate/grade) or --regrade-only")
+    return 2
 
 
 if __name__ == "__main__":

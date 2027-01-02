@@ -429,3 +429,73 @@ def test_grade_unverified_report_exposed_on_result() -> None:
     assert any("NO_STRUCTURED_REPORT" in r for r in res.reasons)
     assert res.proof_bundle is not None
     assert verify_proof_bundle(res.proof_bundle) is True
+
+
+def test_grade_external_patch_preserves_pytest_k_expression_argv() -> None:
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": (
+            "from src.calc import add\n\n"
+            "def test_add() -> None:\n    assert add(2, 3) == 5\n\n"
+            "def test_slow_case() -> None:\n    assert add(1, 1) == 2\n"
+        ),
+    }
+    diff = (
+        "--- a/src/calc.py\n"
+        "+++ b/src/calc.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def add(a: int, b: int) -> int:\n"
+        "-    return a - b\n"
+        "+    return a + b\n"
+    )
+    observed_cmds: list[list[str]] = []
+
+    class _CheckingSandbox(SandboxProvider):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def run(
+            self,
+            files: Mapping[str, str],
+            command: Sequence[str],
+            *,
+            timeout_seconds: int | None = None,
+            env: Mapping[str, str] | None = None,
+        ) -> ExecutionResult:
+            del files, timeout_seconds, env
+            cmd = list(command)
+            observed_cmds.append(cmd)
+            self._calls += 1
+            # Reject split -k tokens explicitly to mirror pytest exit=4 behavior.
+            if "-k" in cmd and cmd[cmd.index("-k") + 1] != "not slow_case":
+                return ExecutionResult(
+                    command=cmd,
+                    exit_code=4,
+                    stdout="",
+                    stderr="ERROR: file or directory not found: slow_case",
+                    timed_out=False,
+                    duration_seconds=0.01,
+                    test_report=TestReportSummary(
+                        format="junit_xml", total=0, passed=0, failed=0, errors=0, skipped=0
+                    ),
+                )
+            if self._calls == 1:
+                return _exec_fail(cmd)
+            return _exec_pass(cmd)
+
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=diff,
+        test_command=["pytest", "-q", "tests/test_calc.py"],
+        regression_command=["pytest", "-q", "-k", "not slow_case"],
+        sandbox=_CheckingSandbox(),
+        flaky_check=False,
+    )
+    assert res.verdict == "CHECKS_PASSED"
+    assert res.status == "CHECKS_PASSED"
+    assert res.regression_passed is True
+    assert observed_cmds[-1] == ["pytest", "-q", "-k", "not slow_case"]

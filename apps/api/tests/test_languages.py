@@ -313,3 +313,22 @@ not ok 1 - adds two numbers cleanly
     assert matched_test is True
     sig = extract_failure_signature(triage, node_out, "", language="node")
     assert any("adds two numbers cleanly" in item for item in sig)
+
+
+def test_validate_test_command_preserves_sequence_token_quoting_and_blocks_injection() -> None:
+    from agent.languages import validate_test_command
+
+    seq_cmd = validate_test_command(["pytest", "-q", "-k", "not foo and not bar"])
+    assert seq_cmd == ["pytest", "-q", "-k", "not foo and not bar"]
+
+    str_cmd = validate_test_command('pytest -q -k "not foo and not bar"')
+    assert str_cmd == ["pytest", "-q", "-k", "not foo and not bar"]
+
+    for bad in (
+        ["pytest", "-q", "-k", "not foo; rm -rf /"],
+        ["pytest", "-q", "-k", "not foo | cat /etc/passwd"],
+        ["pytest", "-q", "-k", ""],
+        ["node", "-e", "process.exit(0)"],
+    ):
+        with pytest.raises(ValueError):
+            validate_test_command(bad)
