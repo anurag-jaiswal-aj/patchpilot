@@ -166,7 +166,9 @@ def validate_manifest(
         except Exception as exc:
             all_ok = False
             print(f"  -> ERROR: {type(exc).__name__}: {exc}", flush=True)
-            results.append({"id": entry_id, "repo": entry["repo"], "valid": False, "error": str(exc)})
+            results.append(
+                {"id": entry_id, "repo": entry["repo"], "valid": False, "error": str(exc)}
+            )
 
     return results, all_ok
 
@@ -197,7 +199,8 @@ def run_benchmark(
         entry_id = str(entry["id"])
         cmd = [str(tok) for tok in entry["test_command"]]
         print(
-            f"[run {idx + 1}/{len(entries)}] {entry_id} ({entry['repo']}@{entry['fix_commit'][:8]})",
+            f"[run {idx + 1}/{len(entries)}] {entry_id} "
+            f"({entry['repo']}@{entry['fix_commit'][:8]})",
             flush=True,
         )
         buggy_ws, _fixed_ws = _build_entry_workspaces(entry, use_cache=use_cache)
@@ -212,7 +215,13 @@ def run_benchmark(
         bug_inv_files: list[str] = []
         bug_inv_skipped: bool | None = None
 
-        def _on_event(event_type: str, payload: dict[str, Any]) -> None:
+        def _on_event(
+            event_type: str,
+            payload: dict[str, Any],
+            inv_files: list[str] = bug_inv_files,
+            anchor_tiers: dict[str, int] = bug_anchor_tiers,
+            retry_errors: list[str] = bug_retry_errors,
+        ) -> None:
             nonlocal bug_inv_calls, bug_inv_skipped
             if event_type != "node.completed":
                 return
@@ -222,7 +231,7 @@ def run_benchmark(
                 bug_inv_calls = int(payload.get("tool_calls", 0) or 0)
                 raw_files = payload.get("files_inspected")
                 if isinstance(raw_files, list):
-                    bug_inv_files.extend(str(p) for p in raw_files)
+                    inv_files.extend(str(p) for p in raw_files)
                 return
             if node_name != "patch":
                 return
@@ -232,11 +241,11 @@ def run_benchmark(
                     for tier, count in raw_tiers.items():
                         key = str(tier)
                         val = int(count)
-                        bug_anchor_tiers[key] = bug_anchor_tiers.get(key, 0) + val
+                        anchor_tiers[key] = anchor_tiers.get(key, 0) + val
             else:
                 err = payload.get("error")
                 if isinstance(err, str) and err:
-                    bug_retry_errors.append(err.splitlines()[0][:180])
+                    retry_errors.append(err.splitlines()[0][:180])
 
         report = FailureReport(
             fixture_id=entry_id,
@@ -337,7 +346,10 @@ def run_benchmark(
     multi_count = sum(1 for r in rows if r["solved"] and r["multi_file_fix"])
     latencies = [float(r["elapsed_seconds"]) for r in rows]
     avg_tokens = (
-        round(sum(int(r["total_input_tokens"]) + int(r["total_output_tokens"]) for r in rows) / total)
+        round(
+            sum(int(r["total_input_tokens"]) + int(r["total_output_tokens"]) for r in rows)
+            / total
+        )
         if total
         else 0
     )
@@ -350,8 +362,12 @@ def run_benchmark(
         "benchmark": output_path.stem,
         "sandbox": "docker (network_disabled=True)",
         "total_bugs": total,
-        "solved": f"{(100 * solved_count / total):.1f}% ({solved_count}/{total})" if total else "n/a",
-        "pass_at_1": f"{(100 * pass1_count / total):.1f}% ({pass1_count}/{total})" if total else "n/a",
+        "solved": (
+            f"{(100 * solved_count / total):.1f}% ({solved_count}/{total})" if total else "n/a"
+        ),
+        "pass_at_1": (
+            f"{(100 * pass1_count / total):.1f}% ({pass1_count}/{total})" if total else "n/a"
+        ),
         "reproduction_rate": (
             f"{(100 * repro_count / total):.1f}% ({repro_count}/{total})" if total else "n/a"
         ),
@@ -372,7 +388,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Real upstream open-source Python bug benchmark.")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--validate", action="store_true", help="Run mandatory pre-validation gate.")
+    parser.add_argument(
+        "--validate", action="store_true", help="Run mandatory pre-validation gate."
+    )
     parser.add_argument("--run", action="store_true", help="Run PatchPilot benchmark on manifest.")
     parser.add_argument("--pace-seconds", type=float, default=12.0)
     args = parser.parse_args(argv)

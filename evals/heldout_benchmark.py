@@ -218,7 +218,9 @@ def validate_manifest(
         except Exception as exc:
             all_ok = False
             print(f"  -> ERROR: {type(exc).__name__}: {exc}", flush=True)
-            results.append({"id": entry_id, "repo": entry["repo"], "valid": False, "error": str(exc)})
+            results.append(
+                {"id": entry_id, "repo": entry["repo"], "valid": False, "error": str(exc)}
+            )
 
     return results, all_ok
 
@@ -311,7 +313,11 @@ def _run_single_shot_arm(
         except PatchApplyError as exc:
             # Also try strict unified diff parser if single-shot returned diff text? No, structured.
             try:
-                if len(edits) == 1 and edits[0].updated_content and edits[0].updated_content.startswith("--- "):
+                if (
+                    len(edits) == 1
+                    and edits[0].updated_content
+                    and edits[0].updated_content.startswith("--- ")
+                ):
                     patched_files, _d, _t = apply_external_unified_diff(
                         buggy_ws, edits[0].updated_content, adapter, RepoPolicy()
                     )
@@ -335,13 +341,21 @@ def _run_single_shot_arm(
         t_res = sandbox.run(merged, test_cmd, timeout_seconds=60)
         targeted_passed = t_res.exit_code == 0 and not t_res.timed_out
         if targeted_passed:
-            r_res = t_res if reg_cmd == test_cmd else sandbox.run(merged, reg_cmd, timeout_seconds=60)
+            r_res = (
+                t_res
+                if reg_cmd == test_cmd
+                else sandbox.run(merged, reg_cmd, timeout_seconds=60)
+            )
             full_suite_passed = r_res.exit_code == 0 and not r_res.timed_out
             if not full_suite_passed:
                 regression_caught = True
-                failure_reason = f"regression_failed (exit={r_res.exit_code}, timed_out={r_res.timed_out})"
+                failure_reason = (
+                    f"regression_failed (exit={r_res.exit_code}, timed_out={r_res.timed_out})"
+                )
         else:
-            failure_reason = f"targeted_failed (exit={t_res.exit_code}, timed_out={t_res.timed_out})"
+            failure_reason = (
+                f"targeted_failed (exit={t_res.exit_code}, timed_out={t_res.timed_out})"
+            )
     except Exception as exc:
         failure_reason = f"{type(exc).__name__}: {str(exc)[:180]}"
 
@@ -384,9 +398,12 @@ def _run_patchpilot_arm(
 
     def _on_event(ev_type: str, payload: dict[str, Any]) -> None:
         nonlocal regression_caught_any
-        if ev_type == "node.completed" and payload.get("node") == "verify":
-            if payload.get("regression_failed"):
-                regression_caught_any = True
+        if (
+            ev_type == "node.completed"
+            and payload.get("node") == "verify"
+            and payload.get("regression_failed")
+        ):
+            regression_caught_any = True
 
     result = run_remediation(
         report=report,
@@ -442,10 +459,14 @@ def _aggregate_arm(rows: list[dict[str, Any]], key: str) -> dict[str, Any]:
     avg_cost = round(sum(float(r[key]["est_cost_usd"]) for r in rows) / total, 6) if total else 0.0
     avg_tok = round(sum(int(r[key]["tokens"]) for r in rows) / total) if total else 0
     return {
-        "full_suite_solved": f"{full_ok}/{total} ({(100.0 * full_ok / total):.1f}%)" if total else "n/a",
+        "full_suite_solved": (
+            f"{full_ok}/{total} ({(100.0 * full_ok / total):.1f}%)" if total else "n/a"
+        ),
         "full_suite_count": full_ok,
         "full_suite_wilson_95": list(wilson_ci_95(full_ok, total)),
-        "targeted_passed": f"{targ_ok}/{total} ({(100.0 * targ_ok / total):.1f}%)" if total else "n/a",
+        "targeted_passed": (
+            f"{targ_ok}/{total} ({(100.0 * targ_ok / total):.1f}%)" if total else "n/a"
+        ),
         "targeted_wilson_95": list(wilson_ci_95(targ_ok, total)),
         "regressions_caught": reg_caught,
         "median_latency_s": round(statistics.median(latencies), 2) if latencies else 0.0,
@@ -477,7 +498,8 @@ def run_head_to_head(
         reg_cmd = [str(tok) for tok in entry["regression_command"]]
 
         print(
-            f"[{idx + 1}/{len(entries)}] {entry_id} ({entry['repo']}@{entry['fix_commit'][:8]}, {commit_date})",
+            f"[{idx + 1}/{len(entries)}] {entry_id} "
+            f"({entry['repo']}@{entry['fix_commit'][:8]}, {commit_date})",
             flush=True,
         )
         buggy_ws, _fixed_ws = _build_entry_workspaces(entry, use_cache=True)

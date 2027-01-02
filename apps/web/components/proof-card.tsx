@@ -250,7 +250,7 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                     type="button"
                     onClick={() =>
                       void handleCopyText(
-                        `patchpilot verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`,
+                        `uv run python -m cli verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`,
                         setCopiedCmd
                       )
                     }

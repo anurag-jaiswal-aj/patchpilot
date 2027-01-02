@@ -3,8 +3,8 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "PatchPilot — Remediation Control Plane",
-  description: "Autonomous CI & production incident remediation console.",
+  title: "PatchPilot — Verification & Remediation Control Plane",
+  description: "Deterministic pre-merge verification gate & autonomous CI remediation console.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

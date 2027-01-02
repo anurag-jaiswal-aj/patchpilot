@@ -5,8 +5,8 @@
 
 Deterministic pre-merge verification gate for pull requests and AI-generated diffs, with an experimental CI failure-repair loop for Python (`pytest`) and TypeScript/JavaScript (`vitest`, `jest`, `node --test`). Runs untrusted tests inside isolated sandboxes, enforces structured test-report ID parity (blocking `os._exit(0)` / `process.exit(0)` bypasses), evaluates `.patchpilot.yml` risk policies, and emits SHA-256 (optionally Ed25519-signed) proof cards.
 
-- **Control Plane:** https://patchpilot.anuragjaiswal.me · **API:** https://patchpilot-api-8jx8.onrender.com/health
-- **Live PR Gate Comment:** [patchpilot-action-demo `pull/4`](https://github.com/anurag-jaiswal-aj/patchpilot-action-demo/pull/4#issuecomment-8299166106)
+- **Control Plane:** https://patchpilot.anuragjaiswal.me · **API:** https://patchpilot-api-8jx8.onrender.com/health · **Action PR Demo:** [patchpilot-action-demo `pull/4`](https://github.com/anurag-jaiswal-aj/patchpilot-action-demo/pull/4#issuecomment-8299166106)
+- **Live Verified Repos** (3 author + 1 collaborator repo, `linux_isolated_nobody`): pip/FastAPI ([`kjhwr-7m2q#2`](https://github.com/anurag-jaiswal-aj/kjhwr-7m2q/pull/2#issuecomment-8302605222)), uv monorepo ([`blr.life#2`](https://github.com/anurag-jaiswal-aj/blr.life/pull/2#issuecomment-8302603781)), pnpm/Vitest/Miniflare ([`shared-bill-splitter#2`](https://github.com/anurag-jaiswal-aj/shared-bill-splitter/pull/2#issuecomment-8302607216)), collaborator PR ([`ThreatAtlas#54`](https://github.com/dhruvjain-007/ThreatAtlas---OSNIT-Intelligent-Threat-Tracker/pull/54#issuecomment-8303247016))
 
 ## Architecture
 

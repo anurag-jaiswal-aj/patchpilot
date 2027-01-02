@@ -23,3 +23,15 @@
 6. **Parent `/proc/<ppid>/environ` exposure under netns-only isolation:**
    An independent security audit flagged that `unshare --net` alone (or same-UID `sudo setpriv`) still leaves parent process secrets readable via `/proc/<ppid>/environ`, and that default `verify-proof` trusted the public key embedded inside the bundle JSON.
    - **Fix (`v1.8.0`):** Upgraded `CIRunnerSandboxProvider` to `unshare --net --pid --fork --mount-proc` (`linux_pid_netns`, dropping to `nobody` `65534` via Probe B when the binary is readable, failing closed in CI or whenever sensitive env vars exist), pinned `verify_proof_signature` / `verify-proof` to require `--public-key` or `--public-key-url` by default, locked down anonymous BYOK runs (`ALLOW_PUBLIC_BYOK_RUNS=false` + zero server key fallback), and added `apps/api/tests/test_security_attacks.py` running on Linux CI.
+
+7. **`" ".join(regression_command)` splitting `pytest -k "..."` into `exit=4`:**
+   On the frozen 48-patch hidden-test benchmark, `grader.py` flattened `Sequence[str]` commands via `" ".join(...)` before passing them to `validate_test_command(...)`, splitting quoted `-k "not eth_address"` / multi-word expressions on spaces into spurious `exit=4` pytest errors (`grader_multiagent_v1.json`).
+   - **Fix (`v2.3.1`):** Updated `validate_test_command(raw: str | Sequence[str])` in `apps/api/agent/languages.py` and `apps/api/agent/grader.py` to validate list/tuple argv tokens directly without flattening and re-splitting.
+
+8. **Vite 8 `EROFS` on read-only `node_modules/.vite-temp` & missing monorepo assets:**
+   Live consumer testing on `shared-bill-splitter` and `kjhwr-7m2q` exposed two real-world Linux sandbox failures: Vite 8's `loadConfigFromBundledFile` catches `EACCES` on `node_modules/.vite-temp` creation but crashes on `EROFS` from `mount -o remount,ro,bind`, while sibling monorepo imports (`../../web/...`) and committed `>256 KiB` binaries (`analytics.db`) were omitted from `load_workspace()` and blocked behind `0o755` `runner`-owned scratch dirs.
+   - **Fix (`v2.4.1`):** Mounted `node_modules` via ephemeral RAM-backed `overlayfs` (`lowerdir` read-only, RAM `upperdir`, `0777` `.vite-temp`/`.vite`/`.mf`/`.vitest-cache`/`.cache`, preserving `remount,ro,bind` fallback), seeded non-secret `git archive <base_sha>` sibling/binary files safely (`_stage_seed_repo_files`), and made ephemeral scratch subdirs `0o777` for `nobody`.
+
+9. **Miniflare/`workerd` `ENETUNREACH` (`No such module "cloudflare:test-internal"`) under `unshare --net`:**
+   After RAM `overlayfs` unblocked Vitest config loading on `shared-bill-splitter`, `@cloudflare/vitest-plugin` failed starting `workerd` because Miniflare wires `moduleFallback` to `127.0.0.1:<port>`, and a fresh Linux `unshare --net` namespace leaves `lo` in `DOWN` state.
+   - **Fix (`v2.4.2`):** Brought up `lo` (`ip link set lo up`) inside the isolated `netns` in `_MOUNT_ISOLATION_SCRIPT` (matching `docker --network=none`) and added a Linux CI attack test proving private `127.0.0.1` loopback works while host `127.0.0.1` listeners and external networks stay unreachable.

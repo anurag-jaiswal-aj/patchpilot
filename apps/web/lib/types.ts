@@ -67,7 +67,14 @@ export interface ProofReproduction {
   deps_skipped?: string[] | null;
   deps_binary_only?: boolean | null;
   language?: "python" | "node" | null;
-  isolation_mode?: "linux_pid_netns" | "linux_netns" | "host_process" | null;
+  isolation_mode?:
+    | "linux_isolated_nobody"
+    | "docker_container"
+    | "vercel_microvm"
+    | "linux_pid_netns"
+    | "linux_netns"
+    | "host_process"
+    | null;
   regression_command?: string[] | null;
   regression_passed?: boolean | null;
 }

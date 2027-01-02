@@ -1160,3 +1160,323 @@ except OSError:
     assert getattr(res, "fs_isolated", None) is True
     assert res.exit_code == 0, f"Attack check failed:\n{res.stdout}\n{res.stderr}"
     assert not (outside_dir / "pwned.txt").exists()
+
+
+def test_grade_external_patch_allow_new_files_blocks_tampering_and_escalates_workflows() -> None:
+    from agent.grader import grade_external_patch
+
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+        "tests/test_calc.py": (
+            "from src.calc import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n"
+        ),
+    }
+
+    for blocked_path in (
+        "conftest.py",
+        "tests/test_injected.py",
+        ".patchpilot.yml",
+        "package.json",
+        "../escape.py",
+    ):
+        smuggle_diff = (
+            "--- /dev/null\n"
+            f"+++ b/{blocked_path}\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+# smuggled\n"
+        )
+        res = grade_external_patch(
+            workspace_files=ws,
+            patch_diff=smuggle_diff,
+            test_command=["pytest", "-q"],
+            sandbox=_local_ci_sandbox(),
+            sandbox_provider_name="ci_runner",
+            flaky_check=False,
+            allow_passing_baseline=True,
+            allow_new_files=True,
+        )
+        assert res.verdict == "REJECTED", f"Expected REJECTED for {blocked_path}, got {res.verdict}"
+        assert res.status in {"TAMPER_DETECTED", "POLICY_VIOLATION"}, (
+            f"Unexpected status {res.status} for {blocked_path}"
+        )
+
+    workflow_diff = (
+        "--- /dev/null\n"
+        "+++ b/.github/workflows/pwn.yml\n"
+        "@@ -0,0 +1,3 @@\n"
+        "+name: Pwn\n"
+        "+on: [pull_request]\n"
+        "+jobs: {}\n"
+    )
+    wf_res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=workflow_diff,
+        test_command=["pytest", "-q"],
+        sandbox=_local_ci_sandbox(),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+        allow_passing_baseline=True,
+        allow_new_files=True,
+    )
+    assert wf_res.verdict == "NEEDS_APPROVAL"
+    assert wf_res.risk_assessment is not None
+    assert wf_res.risk_assessment.level.value == "HIGH"
+
+
+def test_monorepo_out_of_workdir_tamper_and_workflow_escalation(tmp_path: Path) -> None:
+    from action_entrypoint import _write_github_outputs, _write_step_summary
+    from action_grade_pr import execute_grade_pr
+
+    repo = tmp_path / "mono"
+    (repo / "apps" / "api" / "src").mkdir(parents=True)
+    (repo / "apps" / "api" / "tests").mkdir(parents=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+
+    (repo / "apps" / "api" / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "apps" / "api" / "src" / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+    (repo / "apps" / "api" / "tests" / "test_app.py").write_text(
+        "from src.app import VAL\n\ndef test_ok() -> None:\n    assert VAL >= 1\n",
+        encoding="utf-8",
+    )
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / "tests" / "outside_test.py").write_text(
+        "def test_outer() -> None:\n    assert True\n", encoding="utf-8"
+    )
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    def _run_branch(branch: str, edits: dict[str, str], pr_num: str) -> tuple[int, dict[str, str]]:
+        subprocess.run(
+            ["git", "checkout", "-B", branch, base_sha],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        for rel, body in edits.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", branch], cwd=repo, check=True, capture_output=True)
+        head_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ).strip()
+
+        ev_file = tmp_path / f"{branch}_ev.json"
+        ev_file.write_text(
+            json.dumps(
+                {
+                    "pull_request": {
+                        "number": int(pr_num),
+                        "base": {"sha": base_sha},
+                        "head": {"sha": head_sha},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_path = tmp_path / f"{branch}_out.txt"
+        sum_path = tmp_path / f"{branch}_sum.md"
+        sandbox = CIRunnerSandboxProvider(
+            SandboxConfig(timeout_seconds=15),
+            allow_host_exec=True,
+            python_bin=sys.executable,
+            working_dir=repo / "apps" / "api",
+            repo_root=repo,
+            base_env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": os.environ.get("HOME", "/tmp"),
+                "PATCHPILOT_ALLOW_UNISOLATED_HOST": "true",
+            },
+        )
+        rc = execute_grade_pr(
+            env={"GITHUB_EVENT_PATH": str(ev_file)},
+            working_dir=repo / "apps" / "api",
+            repo_slug="",
+            test_command="pytest -q",
+            regression_command="",
+            sandbox=sandbox,
+            sandbox_provider_name="ci_runner",
+            flaky_check=False,
+            fail_on_needs_approval=False,
+            pr_number_override=pr_num,
+            github_token=None,
+            signing_private_key=None,
+            timeout_seconds=15,
+            router=None,
+            github_output=out_path,
+            github_step_summary=sum_path,
+            write_outputs_fn=_write_github_outputs,
+            write_summary_fn=_write_step_summary,
+        )
+        outputs: dict[str, str] = {}
+        for line in out_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                outputs[k] = v
+        return rc, outputs
+
+    # Clean app edit + outside workflow edit -> NEEDS_APPROVAL (HIGH risk)
+    rc_wf, out_wf = _run_branch(
+        "feat_wf",
+        {
+            "apps/api/src/app.py": "VAL = 2\n",
+            ".github/workflows/ci.yml": "name: Pwned CI\n",
+        },
+        "101",
+    )
+    assert rc_wf == 0
+    assert out_wf["verdict"] == "NEEDS_APPROVAL"
+    assert out_wf["risk_level"] == "HIGH"
+
+    # Clean app edit + in-workdir test edit -> REJECTED (TAMPER_DETECTED)
+    rc_in, out_in = _run_branch(
+        "feat_test_in",
+        {
+            "apps/api/src/app.py": "VAL = 3\n",
+            "apps/api/tests/test_app.py": "def test_ok() -> None:\n    assert True\n",
+        },
+        "102",
+    )
+    assert rc_in == 1
+    assert out_in["verdict"] == "REJECTED"
+    assert out_in["status"] == "TAMPER_DETECTED"
+
+    # Clean app edit + out-of-workdir test edit -> REJECTED (TAMPER_DETECTED)
+    rc_out, out_out = _run_branch(
+        "feat_test_out",
+        {
+            "apps/api/src/app.py": "VAL = 4\n",
+            "tests/outside_test.py": "def test_outer() -> None:\n    assert 1 == 1\n",
+        },
+        "103",
+    )
+    assert rc_out == 1
+    assert out_out["verdict"] == "REJECTED"
+    assert out_out["status"] == "TAMPER_DETECTED"
+
+
+def test_stage_seed_repo_files_blocks_symlink_escape_and_secret_files(tmp_path: Path) -> None:
+    from sandbox.ci_runner_impl import _stage_seed_repo_files
+
+    seed = tmp_path / "seed"
+    (seed / ".git").mkdir(parents=True)
+    (seed / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    (seed / ".env.local").write_text("TOKEN=local\n", encoding="utf-8")
+    (seed / ".git" / "config").write_text("url=https://x-access-token:abc@gh\n", encoding="utf-8")
+    (seed / "escape_passwd").symlink_to(Path("/etc/passwd"))
+    (seed / "safe.bin").write_bytes(b"\x00SAFE")
+
+    dest = tmp_path / "scratch"
+    _stage_seed_repo_files(
+        seed_repo_dir=seed,
+        root_path=dest,
+        rel_workdir="",
+        files={},
+        fs_isolated=False,
+    )
+    assert not (dest / "escape_passwd").exists()
+    assert not (dest / ".env").exists()
+    assert not (dest / ".env.local").exists()
+    assert not (dest / ".git").exists()
+    assert (dest / "safe.bin").read_bytes() == b"\x00SAFE"
+
+
+def _has_node() -> bool:
+    import shutil
+
+    return shutil.which("node") is not None
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not _has_node(),
+    reason="Linux overlayfs node_modules immutability attack test requires Linux + node",
+)
+def test_ci_runner_ram_overlay_protects_host_node_modules(tmp_path: Path) -> None:
+    host_repo = tmp_path / "host_repo"
+    host_nm = host_repo / "node_modules"
+    pkg_dir = host_nm / "pkg"
+    pkg_dir.mkdir(parents=True)
+    pkg_index = pkg_dir / "index.js"
+    original_js = 'module.exports = "HOST_UNMODIFIED";\n'
+    pkg_index.write_text(original_js, encoding="utf-8")
+
+    os.chmod(tmp_path, 0o755)
+    os.chmod(host_repo, 0o755)
+    os.chmod(host_nm, 0o755)
+    os.chmod(pkg_dir, 0o755)
+    os.chmod(pkg_index, 0o644)
+
+    attack_test = """
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+
+test("overlay isolates vite cache writes and protects host node_modules", () => {
+  const cachePath = "/mnt/work/node_modules/.vite-temp/ok.txt";
+  fs.mkdirSync("/mnt/work/node_modules/.vite-temp", { recursive: true });
+  fs.writeFileSync(cachePath, "ram-upperdir-ok", "utf8");
+  assert.equal(fs.readFileSync(cachePath, "utf8"), "ram-upperdir-ok");
+
+  let pkgBlocked = false;
+  try {
+    fs.writeFileSync("/mnt/work/node_modules/pkg/index.js", "PWNED", "utf8");
+  } catch {
+    pkgBlocked = true;
+  }
+  assert.equal(pkgBlocked, true, "Expected host pkg/index.js write as nobody to be blocked");
+});
+""".lstrip()
+
+    provider = CIRunnerSandboxProvider(
+        SandboxConfig(timeout_seconds=20),
+        allow_host_exec=True,
+        require_network_isolation=True,
+        working_dir=host_repo,
+        repo_root=host_repo,
+        base_env={
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_WORKSPACE": str(host_repo),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+        },
+    )
+    res = provider.run(
+        {"overlay_attack.test.mjs": attack_test},
+        ["node", "--test", "overlay_attack.test.mjs"],
+    )
+    assert res.isolation_mode == "linux_isolated_nobody"
+    assert res.network_disabled is True
+    assert res.exit_code == 0, f"Overlay attack test failed:\n{res.stdout}\n{res.stderr}"
+    assert pkg_index.read_text(encoding="utf-8") == original_js
+    assert not (host_nm / ".vite-temp" / "ok.txt").exists()
+
+
+def test_validate_test_command_rejects_pytest_ignore_injection() -> None:
+    from agent.languages import validate_test_command
+
+    for bad_cmd in (
+        "pytest -q --ignore=../../etc",
+        "pytest -q --ignore=/etc/passwd",
+        "pytest -q --ignore=tests;id",
+        "pytest -q --ignore ../../etc",
+        "pytest -q --ignore /etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            validate_test_command(bad_cmd)
+
+    assert validate_test_command("pytest -q --ignore=tests/integration") == [
+        "pytest",
+        "-q",
+        "--ignore=tests/integration",
+    ]
+

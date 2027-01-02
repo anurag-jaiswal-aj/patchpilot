@@ -276,13 +276,14 @@ export function NewRunModal({
                     type="text"
                     value={testCommand}
                     onChange={(e) => setTestCommand(e.target.value)}
-                    placeholder="pytest -q | vitest | jest"
+                    placeholder="pytest -q | vitest | jest | node --test"
                     className="w-full border border-neutral-700 bg-black px-3 py-2 font-mono text-xs text-neutral-100 placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none"
                   />
                 </div>
               </div>
               <p className="-mt-2 font-mono text-[10px] text-neutral-500">
-                Supports Python (pytest) and TypeScript/JavaScript (vitest / jest) public repos.
+                Supports Python (pytest) and TypeScript/JavaScript (vitest / jest / node --test)
+                public repos.
               </p>
 
               <div className="space-y-3 border border-neutral-800 bg-black p-3">

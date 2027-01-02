@@ -8,6 +8,32 @@ interface InstallActionModalProps {
   onClose: () => void;
 }
 
+const GRADE_PR_SNIPPET = `name: PatchPilot PR Gate
+
+on: [pull_request]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pytest
+      - uses: anurag-jaiswal-aj/patchpilot@v1
+        with:
+          mode: "grade-pr"
+          github-token: \${{ github.token }}
+          test-command: "pytest -q" # or "npx --no-install vitest run"
+          regression-command: "pytest -q"`;
+
 const WORKFLOW_SNIPPET = `name: CI
 
 on: [push, pull_request]
@@ -49,19 +75,28 @@ flaky_check_runs: 2
 enable_cross_model_audit: true
 strict_audit: false`;
 
-type SnippetTab = "workflow" | "policy";
+type SnippetTab = "grade-pr" | "workflow" | "policy";
 
 export function InstallActionModal({ open, onClose }: InstallActionModalProps) {
-  const [tab, setTab] = useState<SnippetTab>("workflow");
+  const [tab, setTab] = useState<SnippetTab>("grade-pr");
   const [copied, setCopied] = useState(false);
 
   if (!open) {
     return null;
   }
 
-  const activeContent = tab === "workflow" ? WORKFLOW_SNIPPET : POLICY_SNIPPET;
+  const activeContent =
+    tab === "grade-pr"
+      ? GRADE_PR_SNIPPET
+      : tab === "workflow"
+        ? WORKFLOW_SNIPPET
+        : POLICY_SNIPPET;
   const activeFilename =
-    tab === "workflow" ? ".github/workflows/patchpilot.yml" : ".patchpilot.yml";
+    tab === "grade-pr"
+      ? ".github/workflows/patchpilot-grade-pr.yml"
+      : tab === "workflow"
+        ? ".github/workflows/patchpilot.yml"
+        : ".patchpilot.yml";
 
   const handleCopy = async () => {
     try {
@@ -100,26 +135,39 @@ export function InstallActionModal({ open, onClose }: InstallActionModalProps) {
 
         <div className="p-5">
           <p className="font-mono text-[11px] leading-relaxed text-neutral-400">
-            Drop PatchPilot into any Python repo on GitHub. LOW-risk verified patches open a
-            Proof-Carrying Draft PR; HIGH-risk patches save a{" "}
-            <span className="text-neutral-200">.patch</span> artifact and post the Proof Card to
-            the Job Summary.
+            Drop PatchPilot into any Python or TypeScript/JS repo on GitHub — either as a
+            deterministic pre-merge PR gate (<span className="text-neutral-200">mode: grade-pr</span>
+            ) or an on-failure Draft PR repair loop.
           </p>
 
           <div className="mt-4 flex border border-neutral-800">
             <button
               type="button"
               onClick={() => {
-                setTab("workflow");
+                setTab("grade-pr");
                 setCopied(false);
               }}
               className={`flex-1 px-3 py-2 font-mono text-[11px] uppercase transition-colors ${
+                tab === "grade-pr"
+                  ? "bg-neutral-100 text-black"
+                  : "bg-black text-neutral-400 hover:text-neutral-200"
+              }`}
+            >
+              PR Gate (grade-pr)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("workflow");
+                setCopied(false);
+              }}
+              className={`flex-1 border-l border-neutral-800 px-3 py-2 font-mono text-[11px] uppercase transition-colors ${
                 tab === "workflow"
                   ? "bg-neutral-100 text-black"
                   : "bg-black text-neutral-400 hover:text-neutral-200"
               }`}
             >
-              .github/workflows/patchpilot.yml
+              Auto-Repair (CI failure)
             </button>
             <button
               type="button"
