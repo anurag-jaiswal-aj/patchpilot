@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent.languages import validate_node_test_command
+from agent.test_reports import (
+    MAX_REPORT_BYTES,
+    ReportFormat,
+    TestReportSummary,
+    inject_report_args,
+    parse_test_report,
+)
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxPathError, SandboxProvider
 from sandbox.docker_impl import _truncate_output, validate_relative_path
 
@@ -114,6 +123,22 @@ def _build_netns_probes(uid: int, gid: int) -> list[tuple[_ProbeKind, tuple[str,
                 "--fork",
                 "--mount-proc",
                 "--",
+                "setpriv",
+                "--no-new-privs",
+                "--",
+            ),
+        ),
+        (
+            "unprivileged_pid_netns",
+            (
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--net",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
             ),
         ),
         (
@@ -131,6 +156,7 @@ def _build_netns_probes(uid: int, gid: int) -> list[tuple[_ProbeKind, tuple[str,
                 f"--reuid={_NOBODY_UID}",
                 f"--regid={_NOBODY_GID}",
                 "--clear-groups",
+                "--no-new-privs",
                 "--",
             ),
         ),
@@ -149,10 +175,35 @@ def _build_netns_probes(uid: int, gid: int) -> list[tuple[_ProbeKind, tuple[str,
                 f"--reuid={uid}",
                 f"--regid={gid}",
                 "--clear-groups",
+                "--no-new-privs",
                 "--",
             ),
         ),
     ]
+
+
+def _read_safe_report_file(
+    report_path: Path, report_format: ReportFormat
+) -> TestReportSummary | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(report_path), flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REPORT_BYTES:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_REPORT_BYTES + 1)
+        if len(raw) > MAX_REPORT_BYTES:
+            return None
+        return parse_test_report(raw.decode("utf-8", errors="replace"), report_format)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 class CIRunnerSandboxProvider(SandboxProvider):
@@ -310,15 +361,25 @@ class CIRunnerSandboxProvider(SandboxProvider):
         exit_code = 1
         stdout_raw: bytes = b""
         stderr_raw: bytes = b""
+        test_report: TestReportSummary | None = None
+        report_format: ReportFormat | None = None
 
-        with tempfile.TemporaryDirectory(
-            prefix="patchpilot-ci-",
-            ignore_cleanup_errors=True,
-        ) as tmpdir:
+        with (
+            tempfile.TemporaryDirectory(
+                prefix="patchpilot-ci-",
+                ignore_cleanup_errors=True,
+            ) as tmpdir,
+            tempfile.TemporaryDirectory(
+                prefix="patchpilot-report-",
+                ignore_cleanup_errors=True,
+            ) as report_dir,
+        ):
             root_path = Path(tmpdir).resolve()
+            report_dir_path = Path(report_dir).resolve()
             is_nobody = netns_kind == "sudo_nobody_pid_netns"
             if is_nobody:
                 os.chmod(root_path, 0o755)
+                os.chmod(report_dir_path, 0o777)
             for raw_path, content in sorted(files.items()):
                 rel_path = validate_relative_path(raw_path)
                 target = (root_path / rel_path).resolve()
@@ -334,6 +395,11 @@ class CIRunnerSandboxProvider(SandboxProvider):
                         parent = parent.parent
                     os.chmod(target, 0o644)
 
+            nonce = secrets.token_hex(12)
+            ext = "json" if any(t == "jest" for t in cmd[:3]) else "xml"
+            report_path = report_dir_path / f"pp-report-{nonce}.{ext}"
+            run_cmd, report_format = inject_report_args(cmd, str(report_path))
+
             extra_env: dict[str, str] = dict(env) if env else {}
             if is_nobody:
                 # Give nobody a private writable temp/home dir without touching host HOME.
@@ -346,7 +412,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 extra_env=extra_env or None,
             )
             exec_cmd = self._wrap_command_with_netns(
-                cmd, scrubbed_env, netns_kind, netns_prefix
+                run_cmd, scrubbed_env, netns_kind, netns_prefix
             )
 
             proc = subprocess.Popen(
@@ -386,7 +452,18 @@ class CIRunnerSandboxProvider(SandboxProvider):
                     "CI runner command timed out after %ds and was killed",
                     effective_timeout,
                 )
+            finally:
+                if report_format is not None and not timed_out:
+                    test_report = _read_safe_report_file(report_path, report_format)
+                with contextlib.suppress(OSError):
+                    report_path.unlink(missing_ok=True)
 
+        report_missing = bool(
+            report_format is not None
+            and exit_code == 0
+            and not timed_out
+            and test_report is None
+        )
         duration = max(0.0, self._clock() - started_at)
         return ExecutionResult(
             command=cmd,
@@ -397,4 +474,6 @@ class CIRunnerSandboxProvider(SandboxProvider):
             duration_seconds=duration,
             network_disabled=network_disabled,
             isolation_mode=isolation_mode,
+            test_report=test_report,
+            report_missing=report_missing,
         )

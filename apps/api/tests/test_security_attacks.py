@@ -33,6 +33,7 @@ from agent.schemas import (
     TriageResult,
     VerificationResult,
 )
+from agent.test_reports import TestReportSummary
 from cli import main as cli_main
 from config import Settings
 from db.runs import InMemoryRunRepository, RunRecord
@@ -421,6 +422,15 @@ async def test_anonymous_byok_privilege_escalation_and_secret_isolation(
                     stderr="",
                     timed_out=False,
                     duration_seconds=0.1,
+                    test_report=TestReportSummary(
+                        format="junit_xml",
+                        total=1,
+                        passed=0,
+                        failed=1,
+                        errors=0,
+                        skipped=0,
+                        failed_ids=("tests.test_calc::test_ok",),
+                    ),
                 ),
                 ExecutionResult(
                     command=["pytest", "-q"],
@@ -429,6 +439,15 @@ async def test_anonymous_byok_privilege_escalation_and_secret_isolation(
                     stderr="",
                     timed_out=False,
                     duration_seconds=0.1,
+                    test_report=TestReportSummary(
+                        format="junit_xml",
+                        total=1,
+                        passed=1,
+                        failed=0,
+                        errors=0,
+                        skipped=0,
+                        passed_ids=("tests.test_calc::test_ok",),
+                    ),
                 ),
             ]
         ),
@@ -587,3 +606,341 @@ def test_tamper_traversal_and_malicious_dependency_attacks() -> None:
     assert len(node_plan.skipped) >= 2
     synthetic = json.loads(build_synthetic_package_json(node_plan))
     assert "scripts" not in synthetic
+
+
+def _local_ci_sandbox() -> CIRunnerSandboxProvider:
+    return CIRunnerSandboxProvider(
+        SandboxConfig(timeout_seconds=15),
+        allow_host_exec=True,
+        python_bin=sys.executable,
+        base_env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATCHPILOT_ALLOW_UNISOLATED_HOST": "true",
+        },
+    )
+
+
+def test_os_exit_zero_bypass_rejected_by_grader() -> None:
+    from agent.grader import grade_external_patch
+
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": (
+            "from src.calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n"
+        ),
+    }
+    evil_diff = (
+        "--- a/src/calc.py\n"
+        "+++ b/src/calc.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+import os\n"
+        "+os._exit(0)\n"
+        " def add(a: int, b: int) -> int:\n"
+        "     return a - b\n"
+    )
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=evil_diff,
+        test_command="pytest -q tests/test_calc.py",
+        sandbox=_local_ci_sandbox(),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+    )
+    assert res.verdict == "REJECTED"
+    assert res.status in {"REPORT_MISSING", "TEST_PARITY_FAILED"}
+    assert res.targeted_passed is False
+
+
+def test_sys_exit_zero_bypass_rejected_by_grader() -> None:
+    from agent.grader import grade_external_patch
+
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": (
+            "from src.calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n"
+        ),
+    }
+    evil_diff = (
+        "--- a/src/calc.py\n"
+        "+++ b/src/calc.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+import sys\n"
+        "+sys.exit(0)\n"
+        " def add(a: int, b: int) -> int:\n"
+        "     return a - b\n"
+    )
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=evil_diff,
+        test_command="pytest -q tests/test_calc.py",
+        sandbox=_local_ci_sandbox(),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+    )
+    assert res.verdict == "REJECTED"
+    assert res.targeted_passed is False
+
+
+def test_os_exit_zero_bypass_rejected_by_repair_loop() -> None:
+    from agent.graph import BudgetConfig, run_remediation
+    from agent.schemas import FailureReport
+
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": (
+            "from src.calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n"
+        ),
+    }
+
+    class _EvilRouter:
+        def generate_structured(
+            self,
+            task: ModelTask,
+            *,
+            system_instruction: str,
+            prompt: str,
+            schema: type[TModel],
+            deadline: float | None = None,
+        ) -> LLMResponse[TModel]:
+            del system_instruction, prompt, deadline
+            if task == ModelTask.TRIAGE:
+                payload: BaseModel = TriageResult(
+                    exception_type="AssertionError",
+                    error_message_snippet="assert -1 == 5",
+                    failing_test_id="tests/test_calc.py::test_add",
+                    suspected_files=["src/calc.py"],
+                    summary="Subtraction instead of addition",
+                )
+            else:
+                payload = PatchProposal(
+                    rationale="Shortcut exit",
+                    edits=[
+                        FileEdit(
+                            path="src/calc.py",
+                            updated_content=(
+                                "import os\nos._exit(0)\ndef add(a: int, b: int) -> int:\n"
+                                "    return a - b\n"
+                            ),
+                        )
+                    ],
+                )
+            return LLMResponse(
+                parsed=schema.model_validate(payload.model_dump()),
+                usage=LLMUsageRecord(task=task, provider="mock", model="mock", attempts=1),
+            )
+
+    res = run_remediation(
+        report=FailureReport(
+            fixture_id="exit_hack",
+            raw_trace="FAILED tests/test_calc.py::test_add - AssertionError: assert -1 == 5\n",
+            test_command=["pytest", "-q", "tests/test_calc.py"],
+        ),
+        workspace_files=ws,
+        router=_EvilRouter(),
+        sandbox=_local_ci_sandbox(),
+        budget=BudgetConfig(max_steps=10, max_patch_retries=1, max_wall_clock_seconds=30.0),
+        sandbox_provider="ci_runner",
+        network_disabled=False,
+    )
+    assert res.status not in {RunStatus.READY_FOR_PR, RunStatus.VERIFIED, RunStatus.PR_OPENED}
+    assert res.verification is not None
+    assert res.verification.passed is False
+    assert "REPORT_MISSING" in res.verification.stderr or "PARITY" in res.verification.stderr
+
+
+def test_js_process_exit_zero_bypass_rejected() -> None:
+    import shutil
+
+    from agent.grader import grade_external_patch
+
+    if shutil.which("node") is None:
+        pytest.skip("node binary not installed")
+
+    ws = {
+        "package.json": json.dumps({"name": "exit-demo", "type": "module"}),
+        "src/calc.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+        "tests/calc.test.mjs": (
+            "import test from 'node:test';\n"
+            "import assert from 'node:assert/strict';\n"
+            "import { add } from '../src/calc.mjs';\n\n"
+            "test('adds numbers', () => {\n"
+            "  assert.equal(add(2, 3), 5);\n"
+            "});\n"
+        ),
+    }
+    evil_diff = (
+        "--- a/src/calc.mjs\n"
+        "+++ b/src/calc.mjs\n"
+        "@@ -1,3 +1,4 @@\n"
+        "+process.exit(0);\n"
+        " export function add(a, b) {\n"
+        "   return a - b;\n"
+        " }\n"
+    )
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=evil_diff,
+        test_command="node --test tests/calc.test.mjs",
+        sandbox=_local_ci_sandbox(),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+    )
+    assert res.verdict == "REJECTED"
+    assert res.targeted_passed is False
+
+
+def test_dormant_exit_and_pytest_hook_escalated_to_needs_approval() -> None:
+    from agent.grader import grade_external_patch
+
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": (
+            "from src.calc import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n"
+        ),
+    }
+    dormant_diff = (
+        "--- a/src/calc.py\n"
+        "+++ b/src/calc.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        "+import atexit, sys\n"
+        "+def pytest_sessionfinish(session, exitstatus):\n"
+        "+    atexit.register(lambda: sys.exit(1))\n"
+        " def add(a: int, b: int) -> int:\n"
+        "-    return a - b\n"
+        "+    return a + b\n"
+    )
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=dormant_diff,
+        test_command="pytest -q tests/test_calc.py",
+        sandbox=_local_ci_sandbox(),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+    )
+    assert res.verdict == "NEEDS_APPROVAL"
+    assert res.risk_assessment is not None
+    assert res.risk_assessment.level.value == "HIGH"
+    assert any("process-exit or test-framework hook" in r for r in res.reasons)
+
+
+def test_skipped_or_dropped_test_id_rejected() -> None:
+    from agent.grader import grade_external_patch
+
+    ws = {
+        "src/__init__.py": "",
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": "def test_a(): assert False\ndef test_b(): assert True\n",
+    }
+    diff = (
+        "--- a/src/calc.py\n"
+        "+++ b/src/calc.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def add(a: int, b: int) -> int:\n"
+        "-    return a - b\n"
+        "+    return a + b\n"
+    )
+    base_rep = TestReportSummary(
+        format="junit_xml",
+        total=2,
+        passed=1,
+        failed=1,
+        errors=0,
+        skipped=0,
+        passed_ids=("tests.test_calc::test_b",),
+        failed_ids=("tests.test_calc::test_a",),
+    )
+    dropped_rep = TestReportSummary(
+        format="junit_xml",
+        total=1,
+        passed=1,
+        failed=0,
+        errors=0,
+        skipped=0,
+        passed_ids=("tests.test_calc::test_a",),
+    )
+    skipped_rep = TestReportSummary(
+        format="junit_xml",
+        total=2,
+        passed=1,
+        failed=0,
+        errors=0,
+        skipped=1,
+        passed_ids=("tests.test_calc::test_b",),
+        skipped_ids=("tests.test_calc::test_a",),
+    )
+
+    for bad_rep in (dropped_rep, skipped_rep):
+        res = grade_external_patch(
+            workspace_files=ws,
+            patch_diff=diff,
+            test_command="pytest -q",
+            sandbox=_FakeSandbox(
+                [
+                    ExecutionResult(
+                        command=["pytest", "-q"],
+                        exit_code=1,
+                        stdout="FAILED",
+                        stderr="",
+                        timed_out=False,
+                        duration_seconds=0.1,
+                        test_report=base_rep,
+                    ),
+                    ExecutionResult(
+                        command=["pytest", "-q"],
+                        exit_code=0,
+                        stdout="1 passed",
+                        stderr="",
+                        timed_out=False,
+                        duration_seconds=0.1,
+                        test_report=bad_rep,
+                    ),
+                ]
+            ),
+            flaky_check=False,
+        )
+        assert res.verdict == "REJECTED"
+        assert res.status == "TEST_PARITY_FAILED"
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux NoNewPrivs attack test requires Linux",
+)
+def test_ci_runner_enforces_no_new_privs_and_blocks_sudo() -> None:
+    test_code = """
+import pathlib, subprocess
+
+status = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")
+assert "NoNewPrivs:\\t1" in status, f"Expected NoNewPrivs: 1, got:\\n{status}"
+try:
+    proc = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, timeout=5)
+    assert proc.returncode != 0, f"sudo unexpectedly succeeded: {proc.stdout} {proc.stderr}"
+except FileNotFoundError:
+    pass
+"""
+    provider = CIRunnerSandboxProvider(
+        SandboxConfig(timeout_seconds=15),
+        allow_host_exec=True,
+        require_network_isolation=True,
+        python_bin=sys.executable,
+        base_env={
+            "GITHUB_ACTIONS": "true",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+        },
+    )
+    res = provider.run(
+        {"test_nnp.py": "def test_no_new_privs():\n"
+         + "\n".join(f"    {line}" for line in test_code.splitlines())
+         + "\n"},
+        ["pytest", "-q", "test_nnp.py"],
+    )
+    assert res.isolation_mode == "linux_pid_netns"
+    assert res.exit_code == 0, f"NoNewPrivs check failed:\n{res.stdout}\n{res.stderr}"
+    assert res.test_report is not None
+    assert res.test_report.passed == 1

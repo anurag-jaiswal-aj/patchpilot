@@ -17,6 +17,7 @@ from agent.schemas import (
     RunStatus,
     TriageResult,
 )
+from agent.test_reports import TestReportSummary
 from integrations.proof_bundle import verify_proof_bundle
 from sandbox.base import ExecutionResult, SandboxProvider
 
@@ -136,6 +137,15 @@ def _repro_failure() -> ExecutionResult:
         stderr="",
         timed_out=False,
         duration_seconds=0.5,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=0,
+            failed=1,
+            errors=0,
+            skipped=0,
+            failed_ids=("tests.test_billing::test_total",),
+        ),
     )
 
 
@@ -147,6 +157,15 @@ def _verify_fail(msg: str = "still failing AssertionError") -> ExecutionResult:
         stderr="",
         timed_out=False,
         duration_seconds=0.5,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=0,
+            failed=1,
+            errors=0,
+            skipped=0,
+            failed_ids=("tests.test_billing::test_total",),
+        ),
     )
 
 
@@ -158,6 +177,15 @@ def _verify_pass() -> ExecutionResult:
         stderr="",
         timed_out=False,
         duration_seconds=0.5,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=1,
+            failed=0,
+            errors=0,
+            skipped=0,
+            passed_ids=("tests.test_billing::test_total",),
+        ),
     )
 
 
@@ -394,6 +422,15 @@ def test_high_risk_verified_patch_pauses_at_awaiting_approval() -> None:
                 stderr="",
                 timed_out=False,
                 duration_seconds=0.1,
+                test_report=TestReportSummary(
+                    format="junit_xml",
+                    total=1,
+                    passed=0,
+                    failed=1,
+                    errors=0,
+                    skipped=0,
+                    failed_ids=("tests.test_billing::test_total",),
+                ),
             ),
             _verify_pass(),
         ]
@@ -610,6 +647,18 @@ def test_stage_2_regression_failure_triggers_retry_and_passes_once_fixed() -> No
         stderr="",
         timed_out=False,
         duration_seconds=0.2,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=10,
+            passed=10,
+            failed=0,
+            errors=0,
+            skipped=0,
+            passed_ids=(
+                "tests.test_billing::test_total",
+                *(f"tests.test_tax::test_{i}" for i in range(9)),
+            ),
+        ),
     )
     router = FakeRouter(
         triage=_sample_triage(),

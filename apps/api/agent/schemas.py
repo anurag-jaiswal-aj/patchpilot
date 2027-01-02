@@ -218,6 +218,7 @@ class VerificationResult(BaseModel):
     regression_stderr: str = ""
     regression_timed_out: bool = False
     regression_failed: bool = False
+    verified_test_count: int | None = None
 
 
 class RiskAssessment(BaseModel):
@@ -298,6 +299,7 @@ class ProofReproduction(BaseModel):
     isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
     regression_command: list[str] | None = None
     regression_passed: bool | None = None
+    verified_test_count: int | None = None
 
 
 class ProofVerification(BaseModel):

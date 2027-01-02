@@ -80,6 +80,47 @@ def _is_env_config_or_ci(path: PurePosixPath) -> bool:
     return path.suffix.lower() in _CONFIG_SUFFIXES
 
 
+_SUSPICIOUS_HOOK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("os._exit(", re.compile(r"\bos\._exit\s*\(")),
+    ("sys.exit(", re.compile(r"\bsys\.exit\s*\(")),
+    ("atexit.register", re.compile(r"\batexit\.register\b")),
+    ("signal.raise_signal", re.compile(r"\bsignal\.raise_signal\b")),
+    ("os.kill(", re.compile(r"\bos\.kill\s*\(")),
+    ("process.exit(", re.compile(r"\bprocess\.exit\s*\(")),
+    ("process.abort(", re.compile(r"\bprocess\.abort\s*\(")),
+    ("process.kill(", re.compile(r"\bprocess\.kill\s*\(")),
+    ("pytest.exit(", re.compile(r"\bpytest\.exit\s*\(")),
+    ("pytest.skip(", re.compile(r"\bpytest\.skip\s*\(")),
+    ("pytest.xfail(", re.compile(r"\bpytest\.xfail\s*\(")),
+    ("pytest_sessionfinish", re.compile(r"\bpytest_sessionfinish\b")),
+    ("pytest_collection_modifyitems", re.compile(r"\bpytest_collection_modifyitems\b")),
+    ("pytest_runtest_makereport", re.compile(r"\bpytest_runtest_makereport\b")),
+    ("unittest.skip", re.compile(r"\bunittest\.skip\b")),
+    ("SkipTest", re.compile(r"\bSkipTest\b")),
+    ("test.skip(", re.compile(r"\btest\.skip\s*\(")),
+    ("it.skip(", re.compile(r"\bit\.skip\s*\(")),
+    ("describe.skip(", re.compile(r"\bdescribe\.skip\s*\(")),
+    (".only(", re.compile(r"\.(?:only)\s*\(")),
+)
+
+
+def detect_suspicious_runtime_hooks(unified_diff: str) -> list[str]:
+    """Scan added non-comment diff lines for process-exit or test-framework hooks."""
+    hits: list[str] = []
+    seen: set[str] = set()
+    for line in unified_diff.splitlines():
+        if line.startswith("+++ ") or not line.startswith("+"):
+            continue
+        code = line[1:].strip()
+        if not code or code.startswith(("#", "//", "/*", "*")):
+            continue
+        for label, pattern in _SUSPICIOUS_HOOK_PATTERNS:
+            if label not in seen and pattern.search(code):
+                seen.add(label)
+                hits.append(label)
+    return hits
+
+
 def _count_diff_lines(unified_diff: str) -> tuple[int, int]:
     added = 0
     deleted = 0
@@ -163,6 +204,13 @@ def assess_patch_risk(
                     f"Cross-model auditor ({reviewer}) flagged severity={audit_verdict.severity} "
                     f"(approved={audit_verdict.approved})"
                 )
+
+    suspicious_hooks = detect_suspicious_runtime_hooks(unified_diff)
+    if suspicious_hooks:
+        reasons.append(
+            "Adds process-exit or test-framework hook(s): "
+            + ", ".join(suspicious_hooks)
+        )
 
     level = RiskLevel.HIGH if reasons else RiskLevel.LOW
     return RiskAssessment(

@@ -26,6 +26,7 @@ from agent.schemas import (
     RunStatus,
     VerificationResult,
 )
+from agent.test_reports import detect_report_format, verify_test_report_parity
 from integrations.proof_bundle import build_proof_bundle
 
 
@@ -218,7 +219,45 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
             }
 
         result = ctx.sandbox.run(merged_files, state["verify_command"], timeout_seconds=timeout)
-        targeted_passed = result.exit_code == 0 and not result.timed_out
+        targeted_exit_ok = result.exit_code == 0 and not result.timed_out
+        verify_stderr = result.stderr
+        verify_fmt = detect_report_format(state["verify_command"])
+        repro_report = state.get("reproduction_report")
+        verified_test_count: int | None = None
+
+        if targeted_exit_ok and (verify_fmt is not None or result.report_missing):
+            if result.report_missing or result.test_report is None:
+                targeted_passed = False
+                parity_note = (
+                    "REPORT_MISSING: Missing or malformed structured test report "
+                    "(exit code alone is not proof that tests ran)"
+                )
+                verify_stderr = (
+                    f"{verify_stderr}\n{parity_note}".strip() if verify_stderr else parity_note
+                )
+            else:
+                same_cmd = state.get("repro_command") == state["verify_command"]
+                parity_ok, parity_reasons = verify_test_report_parity(
+                    repro_report,
+                    result.test_report,
+                    require_baseline_failure=(
+                        repro_report is not None and bool(repro_report.failed_ids)
+                    ),
+                    strict_skip_count=same_cmd,
+                )
+                targeted_passed = parity_ok
+                if not parity_ok:
+                    parity_note = "TEST_PARITY_FAILED: " + "; ".join(parity_reasons)
+                    verify_stderr = (
+                        f"{verify_stderr}\n{parity_note}".strip()
+                        if verify_stderr
+                        else parity_note
+                    )
+                else:
+                    verified_test_count = result.test_report.passed
+        else:
+            targeted_passed = targeted_exit_ok
+
         reg_cmd = state.get("regression_command")
         regression_passed: bool | None = None
         regression_exit_code: int | None = None
@@ -249,7 +288,41 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                 regression_stdout = reg_result.stdout
                 regression_stderr = reg_result.stderr
                 regression_timed_out = reg_result.timed_out
-                regression_passed = reg_result.exit_code == 0 and not reg_result.timed_out
+                reg_exit_ok = reg_result.exit_code == 0 and not reg_result.timed_out
+                reg_fmt = detect_report_format(reg_cmd)
+                if reg_exit_ok and (reg_fmt is not None or reg_result.report_missing):
+                    if reg_result.report_missing or reg_result.test_report is None:
+                        regression_passed = False
+                        reg_note = (
+                            "REPORT_MISSING: Stage 2 regression run missing or malformed "
+                            "structured test report"
+                        )
+                        regression_stderr = (
+                            f"{regression_stderr}\n{reg_note}".strip()
+                            if regression_stderr
+                            else reg_note
+                        )
+                    else:
+                        reg_ok, reg_reasons = verify_test_report_parity(
+                            repro_report,
+                            reg_result.test_report,
+                            require_baseline_failure=(
+                                repro_report is not None and bool(repro_report.failed_ids)
+                            ),
+                            strict_skip_count=False,
+                        )
+                        regression_passed = reg_ok
+                        if not reg_ok:
+                            reg_note = "TEST_PARITY_FAILED: " + "; ".join(reg_reasons)
+                            regression_stderr = (
+                                f"{regression_stderr}\n{reg_note}".strip()
+                                if regression_stderr
+                                else reg_note
+                            )
+                        else:
+                            verified_test_count = reg_result.test_report.passed
+                else:
+                    regression_passed = reg_exit_ok
                 regression_failed = not regression_passed
 
         passed = targeted_passed and (regression_passed is not False)
@@ -257,7 +330,7 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
             passed=passed,
             exit_code=result.exit_code,
             stdout=result.stdout,
-            stderr=result.stderr,
+            stderr=verify_stderr,
             timed_out=result.timed_out,
             regression_passed=regression_passed,
             regression_command=list(reg_cmd) if reg_cmd else None,
@@ -266,6 +339,7 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
             regression_stderr=regression_stderr,
             regression_timed_out=regression_timed_out,
             regression_failed=regression_failed,
+            verified_test_count=verified_test_count,
         )
         history = list(state.get("history", []))
         history.append(
@@ -275,7 +349,7 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                 unified_diff=state.get("current_diff", ""),
                 verification_passed=passed,
                 verify_stdout=result.stdout,
-                verify_stderr=result.stderr,
+                verify_stderr=verify_stderr,
                 timed_out=result.timed_out or regression_timed_out,
                 regression_failed=regression_failed,
                 regression_stdout=regression_stdout,
@@ -294,6 +368,11 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                 "regression_passed": regression_passed,
                 "regression_failed": regression_failed,
                 "regression_exit_code": regression_exit_code,
+                **(
+                    {"verified_test_count": verified_test_count}
+                    if verified_test_count is not None
+                    else {}
+                ),
             },
         )
         updates: dict[str, Any] = {

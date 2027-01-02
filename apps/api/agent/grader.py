@@ -36,6 +36,11 @@ from agent.schemas import (
     RiskLevel,
     VerificationResult,
 )
+from agent.test_reports import (
+    TestReportSummary,
+    detect_report_format,
+    verify_test_report_parity,
+)
 from integrations.proof_bundle import build_proof_bundle
 from sandbox.base import SandboxPathError, SandboxProvider
 from sandbox.docker_impl import validate_relative_path
@@ -451,8 +456,41 @@ def grade_external_patch(
     # 3. Verify targeted test + optional full-suite regression command on patched workspace.
     merged_workspace = dict(workspace_files)
     merged_workspace.update(patched_files)
+    base_report = repro_1.test_report
+    targeted_format = detect_report_format(test_cmd)
+    reg_format = detect_report_format(reg_cmd) if reg_cmd is not None else None
+
+    base_reg_report: TestReportSummary | None = None
+    if allow_passing_baseline and reg_cmd is not None and reg_cmd != test_cmd:
+        base_reg_res = sandbox.run(workspace_files, reg_cmd, timeout_seconds=timeout_seconds)
+        base_reg_report = base_reg_res.test_report
+
     verify_res = sandbox.run(merged_workspace, test_cmd, timeout_seconds=timeout_seconds)
-    targeted_passed = verify_res.exit_code == 0 and not verify_res.timed_out
+    targeted_exit_ok = verify_res.exit_code == 0 and not verify_res.timed_out
+    parity_status: str | None = None
+    parity_reasons: list[str] = []
+
+    if targeted_exit_ok and (targeted_format is not None or verify_res.report_missing):
+        if verify_res.report_missing or verify_res.test_report is None:
+            targeted_passed = False
+            parity_status = "REPORT_MISSING"
+            parity_reasons = [
+                "Missing or malformed structured test report "
+                "(exit code alone is not proof that tests ran)"
+            ]
+        else:
+            parity_ok, p_reasons = verify_test_report_parity(
+                base_report,
+                verify_res.test_report,
+                require_baseline_failure=not allow_passing_baseline,
+                strict_skip_count=True,
+            )
+            targeted_passed = parity_ok
+            if not parity_ok:
+                parity_status = "TEST_PARITY_FAILED"
+                parity_reasons = p_reasons
+    else:
+        targeted_passed = targeted_exit_ok
 
     regression_passed: bool | None = None
     reg_exit: int | None = None
@@ -460,6 +498,13 @@ def grade_external_patch(
     reg_stderr = ""
     reg_timed_out = False
     regression_failed = False
+    reg_parity_status: str | None = None
+    reg_parity_reasons: list[str] = []
+    verified_test_count: int | None = (
+        verify_res.test_report.passed
+        if (targeted_passed and verify_res.test_report is not None)
+        else None
+    )
 
     if targeted_passed and reg_cmd is not None:
         if reg_cmd == test_cmd:
@@ -471,7 +516,31 @@ def grade_external_patch(
             reg_stdout = reg_res.stdout
             reg_stderr = reg_res.stderr
             reg_timed_out = reg_res.timed_out
-            regression_passed = reg_res.exit_code == 0 and not reg_res.timed_out
+            reg_exit_ok = reg_res.exit_code == 0 and not reg_res.timed_out
+            if reg_exit_ok and (reg_format is not None or reg_res.report_missing):
+                if reg_res.report_missing or reg_res.test_report is None:
+                    regression_passed = False
+                    reg_parity_status = "REPORT_MISSING"
+                    reg_parity_reasons = [
+                        "Stage 2 regression run missing or malformed structured test report"
+                    ]
+                else:
+                    reg_ok, r_reasons = verify_test_report_parity(
+                        base_reg_report if base_reg_report is not None else base_report,
+                        reg_res.test_report,
+                        require_baseline_failure=(
+                            base_reg_report is None and not allow_passing_baseline
+                        ),
+                        strict_skip_count=(base_reg_report is not None),
+                    )
+                    regression_passed = reg_ok
+                    if not reg_ok:
+                        reg_parity_status = "TEST_PARITY_FAILED"
+                        reg_parity_reasons = r_reasons
+                    else:
+                        verified_test_count = reg_res.test_report.passed
+            else:
+                regression_passed = reg_exit_ok
             regression_failed = not regression_passed
 
     overall_passed = targeted_passed and (regression_passed is not False)
@@ -488,6 +557,7 @@ def grade_external_patch(
         regression_stderr=reg_stderr,
         regression_timed_out=reg_timed_out,
         regression_failed=regression_failed,
+        verified_test_count=verified_test_count,
     )
 
     # 4. Optional independent cross-model audit + deterministic risk gate.
@@ -552,6 +622,18 @@ def grade_external_patch(
     )
 
     if not targeted_passed:
+        if parity_status is not None:
+            return GradeResult(
+                verdict="REJECTED",
+                status=parity_status,
+                reasons=parity_reasons,
+                targeted_passed=False,
+                regression_passed=None,
+                files_touched=files_touched,
+                risk_assessment=risk,
+                audit_verdict=audit_verdict,
+                proof_bundle=bundle,
+            )
         return GradeResult(
             verdict="REJECTED",
             status="VERIFICATION_FAILED",
@@ -568,6 +650,18 @@ def grade_external_patch(
         )
 
     if regression_failed:
+        if reg_parity_status is not None:
+            return GradeResult(
+                verdict="REJECTED",
+                status=reg_parity_status,
+                reasons=reg_parity_reasons,
+                targeted_passed=True,
+                regression_passed=False,
+                files_touched=files_touched,
+                risk_assessment=risk,
+                audit_verdict=audit_verdict,
+                proof_bundle=bundle,
+            )
         return GradeResult(
             verdict="REJECTED",
             status="REGRESSION_FAILED",

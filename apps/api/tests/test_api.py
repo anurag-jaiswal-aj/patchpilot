@@ -21,6 +21,7 @@ from agent.schemas import (
     RunStatus,
     TriageResult,
 )
+from agent.test_reports import TestReportSummary
 from agent.workspace import LoadedWorkspace
 from config import Settings
 from db.runs import InMemoryRunRepository, RunRecord
@@ -136,6 +137,15 @@ def _repro_and_pass() -> list[ExecutionResult]:
             stderr="",
             timed_out=False,
             duration_seconds=0.1,
+            test_report=TestReportSummary(
+                format="junit_xml",
+                total=1,
+                passed=0,
+                failed=1,
+                errors=0,
+                skipped=0,
+                failed_ids=("tests.test_mod::test_ok",),
+            ),
         ),
         ExecutionResult(
             command=["pytest", "-q"],
@@ -144,6 +154,15 @@ def _repro_and_pass() -> list[ExecutionResult]:
             stderr="",
             timed_out=False,
             duration_seconds=0.1,
+            test_report=TestReportSummary(
+                format="junit_xml",
+                total=1,
+                passed=1,
+                failed=0,
+                errors=0,
+                skipped=0,
+                passed_ids=("tests.test_mod::test_ok",),
+            ),
         ),
     ]
 
@@ -468,6 +487,15 @@ async def test_public_repo_run_no_failure_and_verified_proof_bundle() -> None:
         stderr="",
         timed_out=False,
         duration_seconds=0.1,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=0,
+            failed=1,
+            errors=0,
+            skipped=0,
+            failed_ids=("tests.test_mod::test_ok",),
+        ),
     )
     app_fix = create_app(
         Settings(_env_file=None),  # type: ignore[call-arg]

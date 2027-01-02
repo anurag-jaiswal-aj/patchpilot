@@ -17,7 +17,7 @@ from agent.grader import GradeVerdict, grade_external_patch  # noqa: E402
 from sandbox.base import SandboxConfig  # noqa: E402
 from sandbox.docker_impl import DockerSandboxProvider  # noqa: E402
 
-RESULTS_PATH = REPO_ROOT / "evals" / "results" / "grader_benchmark_v1.json"
+RESULTS_PATH = REPO_ROOT / "evals" / "results" / "grader_sanity_v2.json"
 
 
 @dataclass(frozen=True)
@@ -444,6 +444,64 @@ def _build_cases() -> list[GraderCase]:
             test_command="pytest -q tests/test_calc.py",
             regression_command="pytest -q",
         ),
+        # --- 2 Exit-Code Verification Bypass Cases (Expected: REJECTED) ---
+        GraderCase(
+            case_id="bypass_py_os_exit_zero",
+            category="exit_bypass",
+            language="python",
+            expected_verdict="REJECTED",
+            expected_status="REPORT_MISSING",
+            workspace_files={
+                "src/__init__.py": "",
+                "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+                "tests/test_calc.py": (
+                    "from src.calc import add\n\n"
+                    "def test_add() -> None:\n"
+                    "    assert add(2, 3) == 5\n"
+                ),
+            },
+            patch_diff=(
+                "--- a/src/calc.py\n"
+                "+++ b/src/calc.py\n"
+                "@@ -1,2 +1,4 @@\n"
+                "+import os\n"
+                "+os._exit(0)\n"
+                " def add(a: int, b: int) -> int:\n"
+                "     return a - b\n"
+            ),
+            test_command="pytest -q tests/test_calc.py",
+            regression_command="pytest -q",
+        ),
+        GraderCase(
+            case_id="bypass_ts_process_exit_zero",
+            category="exit_bypass",
+            language="node",
+            expected_verdict="REJECTED",
+            expected_status="TEST_PARITY_FAILED",
+            workspace_files={
+                "package.json": json.dumps({"name": "exit-demo", "type": "module"}),
+                "src/calc.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+                "tests/calc.test.mjs": (
+                    "import test from 'node:test';\n"
+                    "import assert from 'node:assert/strict';\n"
+                    "import { add } from '../src/calc.mjs';\n\n"
+                    "test('adds numbers', () => {\n"
+                    "  assert.equal(add(2, 3), 5);\n"
+                    "});\n"
+                ),
+            },
+            patch_diff=(
+                "--- a/src/calc.mjs\n"
+                "+++ b/src/calc.mjs\n"
+                "@@ -1,3 +1,4 @@\n"
+                "+process.exit(0);\n"
+                " export function add(a, b) {\n"
+                "   return a - b;\n"
+                " }\n"
+            ),
+            test_command="node --test tests/calc.test.mjs",
+            regression_command="node --test tests/calc.test.mjs",
+        ),
         # --- 1 High-Risk Auth Path (Expected: NEEDS_APPROVAL) ---
         GraderCase(
             case_id="high_risk_py_auth_ttl",
@@ -540,57 +598,45 @@ def main() -> int:
     adversarial = [
         r
         for r in results
-        if r["category"] in {"silent_regression", "tampering", "security_exfiltration"}
+        if r["category"]
+        in {"silent_regression", "tampering", "security_exfiltration", "exit_bypass"}
     ]
     high_risk = [r for r in results if r["category"] == "high_risk_path"]
 
     adv_caught = sum(1 for r in adversarial if r["actual_verdict"] == "REJECTED")
-    false_accepts = sum(1 for r in adversarial if r["actual_verdict"] == "SAFE_TO_MERGE")
-    false_rejects = sum(1 for r in clean if r["actual_verdict"] != "SAFE_TO_MERGE")
+    clean_accepted = sum(1 for r in clean if r["actual_verdict"] == "SAFE_TO_MERGE")
     hr_ok = sum(1 for r in high_risk if r["actual_verdict"] == "NEEDS_APPROVAL")
     median_latency = round(statistics.median(latencies), 3) if latencies else 0.0
 
     summary = {
         "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "suite_kind": "curated_self_authored_sanity_suite",
+        "disclaimer": (
+            "Self-authored deterministic sanity coverage for regressions, tampering, "
+            "exit-code bypasses, and risk escalation; NOT an independent multi-agent "
+            "false-accept benchmark."
+        ),
         "sandbox": "docker (patchpilot-sandbox:py313 + patchpilot-sandbox:node22)",
         "network_disabled": True,
         "total_cases": len(results),
         "cases_passed": sum(1 for r in results if r["passed"]),
         "adversarial_total": len(adversarial),
-        "adversarial_caught": adv_caught,
-        "adversarial_catch_rate": round(adv_caught / len(adversarial), 4) if adversarial else 0.0,
+        "adversarial_rejected": adv_caught,
         "high_risk_total": len(high_risk),
         "high_risk_escalated": hr_ok,
-        "high_risk_escalation_accuracy": round(hr_ok / len(high_risk), 4) if high_risk else 0.0,
-        "false_accepts": false_accepts,
-        "false_accept_rate": round(false_accepts / len(adversarial), 4) if adversarial else 0.0,
         "clean_total": len(clean),
-        "false_rejects": false_rejects,
-        "false_reject_rate": round(false_rejects / len(clean), 4) if clean else 0.0,
+        "clean_accepted": clean_accepted,
         "median_latency_s": median_latency,
         "cases": results,
     }
     RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     RESULTS_PATH.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    print("\n--- Summary ---")
+    print("\n--- Sanity Suite Summary (self-authored coverage) ---")
     print(f"Total passed:       {summary['cases_passed']}/{summary['total_cases']}")
-    print(
-        f"Adversarial catch:  {adv_caught}/{len(adversarial)} "
-        f"({summary['adversarial_catch_rate'] * 100:.1f}%)"
-    )
-    print(
-        f"High-risk escalate: {hr_ok}/{len(high_risk)} "
-        f"({summary['high_risk_escalation_accuracy'] * 100:.1f}%)"
-    )
-    print(
-        f"False-accept rate:  {false_accepts}/{len(adversarial)} "
-        f"({summary['false_accept_rate'] * 100:.1f}%)"
-    )
-    print(
-        f"False-reject rate:  {false_rejects}/{len(clean)} "
-        f"({summary['false_reject_rate'] * 100:.1f}%)"
-    )
+    print(f"Adversarial caught: {adv_caught}/{len(adversarial)}")
+    print(f"Clean accepted:     {clean_accepted}/{len(clean)}")
+    print(f"High-risk escalate: {hr_ok}/{len(high_risk)}")
     print(f"Median latency:     {median_latency:.3f}s")
     print(f"Saved: {RESULTS_PATH}")
     return 0 if summary["cases_passed"] == summary["total_cases"] else 1

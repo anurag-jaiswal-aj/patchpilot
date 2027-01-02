@@ -265,6 +265,7 @@ def test_ci_runner_probe_b_sudo_nobody_and_probe_c_sudo_user_pid_netns(
     assert "--reuid=65534" in wrapped
     assert "--regid=65534" in wrapped
     assert "--clear-groups" in wrapped
+    assert "--no-new-privs" in wrapped
     assert "env" in wrapped and "-i" in wrapped
     assert not any("gh-secret" in tok or "gem-secret" in tok for tok in wrapped)
     assert "GITHUB_TOKEN" not in popen_calls[0][1]
@@ -297,6 +298,7 @@ def test_ci_runner_probe_b_sudo_nobody_and_probe_c_sudo_user_pid_netns(
     wrapped_c = popen_calls[0][0]
     assert f"--reuid={os.getuid()}" in wrapped_c
     assert f"--regid={os.getgid()}" in wrapped_c
+    assert "--no-new-privs" in wrapped_c
     assert "--pid" in wrapped_c and "--fork" in wrapped_c and "--mount-proc" in wrapped_c
 
 

@@ -11,6 +11,7 @@ import pytest
 from agent.grader import grade_external_patch
 from agent.policy import RepoPolicy
 from agent.schemas import ProofBundle
+from agent.test_reports import TestReportSummary
 from cli import main as cli_main
 from integrations.proof_bundle import (
     derive_public_key_info,
@@ -50,6 +51,15 @@ def _exec_fail(cmd: list[str], out: str = "FAILED test_a") -> ExecutionResult:
         timed_out=False,
         duration_seconds=0.1,
         network_disabled=True,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=0,
+            failed=1,
+            errors=0,
+            skipped=0,
+            failed_ids=("test_suite::test_a",),
+        ),
     )
 
 
@@ -62,6 +72,15 @@ def _exec_pass(cmd: list[str], out: str = "1 passed") -> ExecutionResult:
         timed_out=False,
         duration_seconds=0.1,
         network_disabled=True,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=1,
+            failed=0,
+            errors=0,
+            skipped=0,
+            passed_ids=("test_suite::test_a",),
+        ),
     )
 
 
@@ -337,6 +356,7 @@ def test_grade_allow_passing_baseline_for_normal_prs() -> None:
     sb_pr = _ScriptedSandbox(
         [
             _exec_pass(["pytest", "-q", "tests/test_calc.py"]),
+            _exec_pass(["pytest", "-q"]),
             _exec_pass(["pytest", "-q", "tests/test_calc.py"]),
             _exec_pass(["pytest", "-q"]),
         ]

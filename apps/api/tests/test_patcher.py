@@ -190,6 +190,8 @@ def test_graph_retries_on_retryable_anchor_mismatch_and_self_corrects() -> None:
             del files, command, timeout_seconds, env
             self._calls += 1
             if self._calls == 1:
+                from agent.test_reports import TestReportSummary
+
                 return ExecutionResult(
                     command=["pytest", "-q"],
                     exit_code=1,
@@ -197,7 +199,18 @@ def test_graph_retries_on_retryable_anchor_mismatch_and_self_corrects() -> None:
                     stderr="",
                     timed_out=False,
                     duration_seconds=0.05,
+                    test_report=TestReportSummary(
+                        format="junit_xml",
+                        total=1,
+                        passed=0,
+                        failed=1,
+                        errors=0,
+                        skipped=0,
+                        failed_ids=("tests.test_app::test_val",),
+                    ),
                 )
+            from agent.test_reports import TestReportSummary
+
             return ExecutionResult(
                 command=["pytest", "-q"],
                 exit_code=0,
@@ -205,6 +218,15 @@ def test_graph_retries_on_retryable_anchor_mismatch_and_self_corrects() -> None:
                 stderr="",
                 timed_out=False,
                 duration_seconds=0.05,
+                test_report=TestReportSummary(
+                    format="junit_xml",
+                    total=1,
+                    passed=1,
+                    failed=0,
+                    errors=0,
+                    skipped=0,
+                    passed_ids=("tests.test_app::test_val",),
+                ),
             )
 
     router = _AnchorRetryRouter()

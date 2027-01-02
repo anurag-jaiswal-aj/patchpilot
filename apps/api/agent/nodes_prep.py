@@ -31,6 +31,7 @@ from agent.schemas import (
     TriageResult,
     VerificationResult,
 )
+from agent.test_reports import TestReportSummary
 from config import Settings
 from db.runs import FingerprintCheckResult
 from observability.langfuse_tracer import RunTracer
@@ -75,6 +76,7 @@ class GraphState(TypedDict, total=False):
     retrieval_diagnostics: RetrievalDiagnostics | None
     investigation: InvestigationResult | None
     reproduction: ReproductionResult | None
+    reproduction_report: TestReportSummary | None
     repro_command: list[str]
     verify_command: list[str]
     regression_command: list[str] | None
@@ -549,10 +551,16 @@ def make_reproduce_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, An
                     "steps": steps,
                     "repro_command": repro_cmd,
                     "reproduction": repro,
+                    "reproduction_report": result.test_report,
                     "status": RunStatus.DEDUPLICATED,
                     "abort_reason": reason,
                 }
-        return {"steps": steps, "repro_command": repro_cmd, "reproduction": repro}
+        return {
+            "steps": steps,
+            "repro_command": repro_cmd,
+            "reproduction": repro,
+            "reproduction_report": result.test_report,
+        }
 
     return reproduce_node
 

@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent.test_reports import TestReportSummary
+
 
 class SandboxPathError(ValueError):
     """Raised when a file path supplied to a sandbox is unsafe."""
@@ -41,6 +43,8 @@ class ExecutionResult(BaseModel):
     language: Literal["python", "node"] | None = None
     network_disabled: bool | None = None
     isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
+    test_report: TestReportSummary | None = None
+    report_missing: bool = False
 
 
 def normalize_python_command(command: Sequence[str]) -> list[str]:

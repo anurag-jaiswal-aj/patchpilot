@@ -439,6 +439,8 @@ def test_extract_failure_tail_strips_boilerplate_and_graph_runs_investigate_on_l
             del files, command, timeout_seconds, env
             self.calls += 1
             if self.calls == 1:
+                from agent.test_reports import TestReportSummary
+
                 return ExecutionResult(
                     command=["pytest", "-q"],
                     exit_code=1,
@@ -449,7 +451,18 @@ def test_extract_failure_tail_strips_boilerplate_and_graph_runs_investigate_on_l
                     stderr="",
                     timed_out=False,
                     duration_seconds=0.05,
+                    test_report=TestReportSummary(
+                        format="junit_xml",
+                        total=1,
+                        passed=0,
+                        failed=1,
+                        errors=0,
+                        skipped=0,
+                        failed_ids=("tests.test_target::test_target",),
+                    ),
                 )
+            from agent.test_reports import TestReportSummary
+
             return ExecutionResult(
                 command=["pytest", "-q"],
                 exit_code=0,
@@ -457,6 +470,15 @@ def test_extract_failure_tail_strips_boilerplate_and_graph_runs_investigate_on_l
                 stderr="",
                 timed_out=False,
                 duration_seconds=0.05,
+                test_report=TestReportSummary(
+                    format="junit_xml",
+                    total=1,
+                    passed=1,
+                    failed=0,
+                    errors=0,
+                    skipped=0,
+                    passed_ids=("tests.test_target::test_target",),
+                ),
             )
 
     events: list[tuple[str, dict[str, Any]]] = []

@@ -24,6 +24,7 @@ from agent.schemas import (
     RunStatus,
     TriageResult,
 )
+from agent.test_reports import TestReportSummary
 from db.runs import InMemoryRunRepository, RepositoryRateLimiter
 from sandbox.base import ExecutionResult, SandboxProvider
 
@@ -104,6 +105,15 @@ def _fail_exec() -> ExecutionResult:
         stderr="",
         timed_out=False,
         duration_seconds=0.1,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=0,
+            failed=1,
+            errors=0,
+            skipped=0,
+            failed_ids=("tests.test_app::test_val",),
+        ),
     )
 
 
@@ -115,6 +125,15 @@ def _pass_exec() -> ExecutionResult:
         stderr="",
         timed_out=False,
         duration_seconds=0.1,
+        test_report=TestReportSummary(
+            format="junit_xml",
+            total=1,
+            passed=1,
+            failed=0,
+            errors=0,
+            skipped=0,
+            passed_ids=("tests.test_app::test_val",),
+        ),
     )
 
 

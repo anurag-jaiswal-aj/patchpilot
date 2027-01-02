@@ -48,6 +48,7 @@ _OPTIONAL_REPRO_KEYS = (
     "isolation_mode",
     "regression_command",
     "regression_passed",
+    "verified_test_count",
 )
 _EXCLUDED_HASH_KEYS = frozenset({"bundle_sha256", "signature"})
 
@@ -243,6 +244,7 @@ def build_proof_bundle(
         isolation_mode=reproduction.isolation_mode,
         regression_command=verification.regression_command,
         regression_passed=verification.regression_passed,
+        verified_test_count=getattr(verification, "verified_test_count", None),
     )
     proof_verify = ProofVerification(
         command=list(verify_command),

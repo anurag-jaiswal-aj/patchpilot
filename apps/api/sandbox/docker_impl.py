@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import secrets
 import tarfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +16,14 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout
 
 from agent.languages import detect_language, validate_node_test_command
+from agent.test_reports import (
+    MAX_REPORT_BYTES,
+    ReportFormat,
+    TestReportSummary,
+    detect_report_format,
+    inject_report_args,
+    parse_test_report,
+)
 from sandbox.base import ExecutionResult, SandboxConfig, SandboxPathError, SandboxProvider
 from sandbox.deps import (
     DependencyPlan,
@@ -82,6 +91,41 @@ def _is_timeout_error(exc: BaseException) -> bool:
     if isinstance(exc, RequestsConnectionError):
         return "timed out" in str(exc).lower()
     return False
+
+
+def _read_container_report(
+    container: Any,
+    report_path: str,
+    report_format: ReportFormat,
+) -> TestReportSummary | None:
+    if not hasattr(container, "get_archive"):
+        return None
+    try:
+        stream, _stat = container.get_archive(report_path)
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in stream:
+            total += len(chunk)
+            if total > MAX_REPORT_BYTES + 65_536:
+                return None
+            chunks.append(chunk)
+        raw_tar = b"".join(chunks)
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as archive:
+            members = archive.getmembers()
+            if len(members) != 1:
+                return None
+            member = members[0]
+            if not member.isreg() or member.size > MAX_REPORT_BYTES:
+                return None
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                return None
+            payload = extracted.read(MAX_REPORT_BYTES + 1)
+            if len(payload) > MAX_REPORT_BYTES:
+                return None
+            return parse_test_report(payload.decode("utf-8", errors="replace"), report_format)
+    except (NotFound, APIError, DockerException, tarfile.TarError, OSError, ValueError):
+        return None
 
 
 class DockerSandboxProvider(SandboxProvider):
@@ -228,8 +272,14 @@ class DockerSandboxProvider(SandboxProvider):
         if env:
             container_env.update(env)
 
+        nonce = secrets.token_hex(12)
+        fmt_hint = detect_report_format(cmd)
+        ext = "json" if fmt_hint == "jest_json" else "xml"
+        report_path = f"{self._config.workdir}/.pp-report-{nonce}.{ext}"
+        run_cmd, report_format = inject_report_args(cmd, report_path)
+
         volumes: dict[str, dict[str, str]] | None = None
-        exec_cmd = cmd
+        exec_cmd = run_cmd
         if volume_name is not None:
             volumes = {
                 volume_name: {
@@ -255,7 +305,7 @@ class DockerSandboxProvider(SandboxProvider):
                     'done; exec "$@"'
                 ),
                 "--",
-                *cmd,
+                *run_cmd,
             ]
 
         started_at = self._clock()
@@ -264,6 +314,7 @@ class DockerSandboxProvider(SandboxProvider):
         exit_code = 1
         stdout_raw: bytes | str = b""
         stderr_raw: bytes | str = b""
+        test_report: TestReportSummary | None = None
 
         try:
             create_kwargs: dict[str, Any] = {
@@ -304,6 +355,8 @@ class DockerSandboxProvider(SandboxProvider):
 
             stdout_raw = container.logs(stdout=True, stderr=False)
             stderr_raw = container.logs(stdout=False, stderr=True)
+            if report_format is not None and not timed_out:
+                test_report = _read_container_report(container, report_path, report_format)
         except ImageNotFound as exc:
             raise RuntimeError(
                 f"Docker Node sandbox image {self._node_image!r} not found. Build it with: "
@@ -314,6 +367,12 @@ class DockerSandboxProvider(SandboxProvider):
             if container is not None:
                 self._remove_container(container)
 
+        report_missing = bool(
+            report_format is not None
+            and exit_code == 0
+            and not timed_out
+            and test_report is None
+        )
         duration = max(0.0, self._clock() - started_at)
         stdout_text = _truncate_output(stdout_raw, self._config.max_output_bytes)
         stderr_text = _truncate_output(stderr_raw, self._config.max_output_bytes)
@@ -332,6 +391,8 @@ class DockerSandboxProvider(SandboxProvider):
             deps_warning=deps_warning,
             language="node",
             network_disabled=True,
+            test_report=test_report,
+            report_missing=report_missing,
         )
 
     def run(
@@ -362,17 +423,22 @@ class DockerSandboxProvider(SandboxProvider):
         if env:
             container_env.update(env)
 
+        nonce = secrets.token_hex(12)
+        report_path = f"{self._config.workdir}/.pp-report-{nonce}.xml"
+        run_cmd, report_format = inject_report_args(cmd, report_path)
+
         started_at = self._clock()
         container: Any | None = None
         timed_out = False
         exit_code = 1
         stdout_raw: bytes | str = b""
         stderr_raw: bytes | str = b""
+        test_report: TestReportSummary | None = None
 
         try:
             container = self._client().containers.create(
                 image=self._config.image,
-                command=cmd,
+                command=run_cmd,
                 working_dir=self._config.workdir,
                 user=self._config.user,
                 network_disabled=True,
@@ -401,10 +467,18 @@ class DockerSandboxProvider(SandboxProvider):
 
             stdout_raw = container.logs(stdout=True, stderr=False)
             stderr_raw = container.logs(stdout=False, stderr=True)
+            if report_format is not None and not timed_out:
+                test_report = _read_container_report(container, report_path, report_format)
         finally:
             if container is not None:
                 self._remove_container(container)
 
+        report_missing = bool(
+            report_format is not None
+            and exit_code == 0
+            and not timed_out
+            and test_report is None
+        )
         duration = max(0.0, self._clock() - started_at)
         return ExecutionResult(
             command=cmd,
@@ -415,6 +489,8 @@ class DockerSandboxProvider(SandboxProvider):
             duration_seconds=duration,
             language="python",
             network_disabled=True,
+            test_report=test_report,
+            report_missing=report_missing,
         )
 
     @staticmethod

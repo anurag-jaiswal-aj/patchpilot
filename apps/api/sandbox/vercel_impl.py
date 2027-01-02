@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
 from agent.languages import detect_language
+from agent.test_reports import (
+    MAX_REPORT_BYTES,
+    ReportFormat,
+    TestReportSummary,
+    detect_report_format,
+    inject_report_args,
+    parse_test_report,
+)
 from sandbox.base import (
     ExecutionResult,
     SandboxConfig,
@@ -309,6 +319,8 @@ class VercelSandboxProvider(SandboxProvider):
         deps_installed: tuple[str, ...] = ()
         deps_binary_only: bool | None = None
         deps_warning: str | None = None
+        test_report: TestReportSummary | None = None
+        report_format: ReportFormat | None = None
 
         client = self._client_factory(
             token=self._token,
@@ -363,10 +375,16 @@ class VercelSandboxProvider(SandboxProvider):
                 if env:
                     sandbox_env.update(env)
 
+                nonce = secrets.token_hex(12)
+                fmt_hint = detect_report_format(cmd)
+                ext = "json" if fmt_hint == "jest_json" else "xml"
+                report_path = f"{workdir}/.pp-report-{nonce}.{ext}"
+                run_cmd, report_format = inject_report_args(cmd, report_path)
+
                 try:
                     completed = sandbox.run_command(
-                        cmd[0],
-                        cmd[1:],
+                        run_cmd[0],
+                        run_cmd[1:],
                         cwd=workdir,
                         env=sandbox_env,
                         kill_after=effective_timeout,
@@ -382,6 +400,23 @@ class VercelSandboxProvider(SandboxProvider):
                         stderr_raw = f"Command timed out after {effective_timeout}s"
                     else:
                         raise
+                finally:
+                    if report_format is not None and not timed_out and hasattr(
+                        sandbox.fs, "read_text"
+                    ):
+                        try:
+                            raw_report = sandbox.fs.read_text(report_path)
+                            if (
+                                isinstance(raw_report, str)
+                                and len(raw_report.encode("utf-8", errors="replace"))
+                                <= MAX_REPORT_BYTES
+                            ):
+                                test_report = parse_test_report(raw_report, report_format)
+                        except Exception:
+                            test_report = None
+                        if hasattr(sandbox.fs, "remove"):
+                            with contextlib.suppress(Exception):
+                                sandbox.fs.remove(report_path)
         finally:
             close_fn = getattr(client, "close", None)
             if callable(close_fn):
@@ -390,6 +425,12 @@ class VercelSandboxProvider(SandboxProvider):
                 except Exception as exc:
                     logger.warning("Vercel Sandbox client close failed: %s", exc)
 
+        report_missing = bool(
+            report_format is not None
+            and exit_code == 0
+            and not timed_out
+            and test_report is None
+        )
         duration = max(0.0, self._clock() - started_at)
         stdout_text = _truncate_output(stdout_raw, self._config.max_output_bytes)
         stderr_text = _truncate_output(stderr_raw, self._config.max_output_bytes)
@@ -408,4 +449,6 @@ class VercelSandboxProvider(SandboxProvider):
             deps_warning=deps_warning,
             language=language,
             network_disabled=True,
+            test_report=test_report,
+            report_missing=report_missing,
         )

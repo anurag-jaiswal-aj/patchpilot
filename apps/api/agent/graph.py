@@ -361,6 +361,7 @@ def run_remediation(
         "retrieval_diagnostics": None,
         "investigation": None,
         "reproduction": None,
+        "reproduction_report": None,
         "repro_command": list(report.test_command),
         "verify_command": effective_verify_command,
         "regression_command": effective_regression_command,
