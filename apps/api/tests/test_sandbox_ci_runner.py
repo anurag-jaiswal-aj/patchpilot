@@ -95,7 +95,7 @@ def test_ci_runner_rejects_path_traversal() -> None:
 
 def test_ci_runner_timeout_kills_process_group_and_cleans_up() -> None:
     provider = CIRunnerSandboxProvider(
-        SandboxConfig(timeout_seconds=1),
+        SandboxConfig(timeout_seconds=3),
         allow_host_exec=True,
     )
     script = (
@@ -104,12 +104,12 @@ def test_ci_runner_timeout_kills_process_group_and_cleans_up() -> None:
         "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
         "time.sleep(30)"
     )
-    res = provider.run({"noop.py": "x = 1\n"}, [sys.executable, "-c", script], timeout_seconds=1)
+    res = provider.run({"noop.py": "x = 1\n"}, [sys.executable, "-c", script], timeout_seconds=3)
     assert res.timed_out is True
     assert res.exit_code == 124
-    workdir = res.stdout.strip().splitlines()[0]
-    from pathlib import Path
-
+    lines = [line for line in res.stdout.strip().splitlines() if line]
+    assert lines, f"Expected child cwd output before timeout; stderr={res.stderr!r}"
+    workdir = lines[0]
     assert not Path(workdir).exists()
 
 
