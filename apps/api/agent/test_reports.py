@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import stat
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -294,6 +298,38 @@ def parse_test_report(raw: str, report_format: ReportFormat) -> TestReportSummar
     return parse_junit_xml(raw)
 
 
+def read_safe_report_file(
+    report_path: Path, report_format: ReportFormat
+) -> TestReportSummary | None:
+    """Safely read a regular report file without blocking on FIFOs or following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(report_path), flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REPORT_BYTES:
+            return None
+        chunks: list[bytes] = []
+        remaining = MAX_REPORT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > MAX_REPORT_BYTES:
+            return None
+        return parse_test_report(raw.decode("utf-8", errors="replace"), report_format)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def verify_test_report_parity(
     base: TestReportSummary | None,
     patched: TestReportSummary | None,
@@ -330,23 +366,21 @@ def verify_test_report_parity(
         )
 
     if base is not None:
-        patched_passed_set = set(patched.passed_ids)
+        expected_passed = Counter(base.passed_ids) + Counter(base.failed_ids)
+        patched_passed = Counter(patched.passed_ids)
         patched_skipped_set = set(patched.skipped_ids)
-        missing_failed = [tid for tid in base.failed_ids if tid not in patched_passed_set]
-        if missing_failed:
+        shortfalls: list[str] = []
+        for tid, exp_count in expected_passed.items():
+            got_count = patched_passed.get(tid, 0)
+            if got_count < exp_count:
+                skip_note = " (skipped)" if tid in patched_skipped_set else ""
+                shortfalls.append(
+                    f"{tid} (expected >= {exp_count}, got {got_count}){skip_note}"
+                )
+        if shortfalls:
             reasons.append(
-                "Baseline failing test IDs did not run and pass: "
-                f"{', '.join(missing_failed[:5])}"
-            )
-        missing_passed = [tid for tid in base.passed_ids if tid not in patched_passed_set]
-        if missing_passed:
-            newly_skipped = [tid for tid in missing_passed if tid in patched_skipped_set]
-            detail = (
-                f" (skipped: {', '.join(newly_skipped[:5])})" if newly_skipped else ""
-            )
-            reasons.append(
-                "Baseline passing test IDs no longer passed: "
-                f"{', '.join(missing_passed[:5])}{detail}"
+                "Baseline test ID pass counts not preserved in patched report: "
+                + ", ".join(shortfalls[:5])
             )
         if strict_skip_count and patched.skipped > base.skipped:
             reasons.append(

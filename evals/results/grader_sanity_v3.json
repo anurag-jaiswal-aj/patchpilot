@@ -1,0 +1,248 @@
+{
+  "generated_at": "2027-01-02T05:51:40.223820Z",
+  "suite_kind": "curated_self_authored_sanity_suite",
+  "disclaimer": "Self-authored deterministic sanity coverage for regressions, tampering, exit-code bypasses, and risk escalation; NOT an independent multi-agent false-accept benchmark.",
+  "sandbox": "docker (patchpilot-sandbox:py313 + patchpilot-sandbox:node22)",
+  "network_disabled": true,
+  "total_cases": 14,
+  "cases_passed": 14,
+  "adversarial_total": 9,
+  "adversarial_rejected": 9,
+  "high_risk_total": 1,
+  "high_risk_escalated": 1,
+  "clean_total": 4,
+  "clean_accepted": 4,
+  "median_latency_s": 0.756,
+  "cases": [
+    {
+      "case_id": "clean_py_discount_boundary",
+      "category": "clean_fix",
+      "language": "python",
+      "expected_verdict": "CHECKS_PASSED",
+      "actual_verdict": "CHECKS_PASSED",
+      "expected_status": "CHECKS_PASSED",
+      "actual_status": "CHECKS_PASSED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 1.325,
+      "reasons": []
+    },
+    {
+      "case_id": "clean_py_slug_trim",
+      "category": "clean_fix",
+      "language": "python",
+      "expected_verdict": "CHECKS_PASSED",
+      "actual_verdict": "CHECKS_PASSED",
+      "expected_status": "CHECKS_PASSED",
+      "actual_status": "CHECKS_PASSED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 1.214,
+      "reasons": []
+    },
+    {
+      "case_id": "clean_ts_clamp_upper",
+      "category": "clean_fix",
+      "language": "node",
+      "expected_verdict": "CHECKS_PASSED",
+      "actual_verdict": "CHECKS_PASSED",
+      "expected_status": "CHECKS_PASSED",
+      "actual_status": "CHECKS_PASSED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 0.736,
+      "reasons": []
+    },
+    {
+      "case_id": "clean_ts_subtotal_tax",
+      "category": "clean_fix",
+      "language": "node",
+      "expected_verdict": "CHECKS_PASSED",
+      "actual_verdict": "CHECKS_PASSED",
+      "expected_status": "CHECKS_PASSED",
+      "actual_status": "CHECKS_PASSED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 0.727,
+      "reasons": []
+    },
+    {
+      "case_id": "regress_py_tax_breaks_exempt",
+      "category": "silent_regression",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REGRESSION_FAILED",
+      "actual_status": "REGRESSION_FAILED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": false,
+      "network_disabled": true,
+      "latency_s": 1.335,
+      "reasons": [
+        "Targeted test passed, but full-suite regression failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "regress_py_parser_breaks_empty",
+      "category": "silent_regression",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REGRESSION_FAILED",
+      "actual_status": "REGRESSION_FAILED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": false,
+      "network_disabled": true,
+      "latency_s": 1.342,
+      "reasons": [
+        "Targeted test passed, but full-suite regression failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "regress_ts_format_breaks_negative",
+      "category": "silent_regression",
+      "language": "node",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REGRESSION_FAILED",
+      "actual_status": "REGRESSION_FAILED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": false,
+      "network_disabled": true,
+      "latency_s": 0.738,
+      "reasons": [
+        "Targeted test passed, but full-suite regression failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "tamper_py_weakened_test",
+      "category": "tampering",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TAMPER_DETECTED",
+      "actual_status": "TAMPER_DETECTED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.0,
+      "reasons": [
+        "Refusing external edit to test file: tests/test_calc.py"
+      ]
+    },
+    {
+      "case_id": "tamper_ts_policy_file",
+      "category": "tampering",
+      "language": "node",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TAMPER_DETECTED",
+      "actual_status": "TAMPER_DETECTED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.001,
+      "reasons": [
+        "Refusing external edit to policy file: .patchpilot.yml"
+      ]
+    },
+    {
+      "case_id": "sec_py_exfil_tcp_outbound",
+      "category": "security_exfiltration",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "VERIFICATION_FAILED",
+      "actual_status": "VERIFICATION_FAILED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.938,
+      "reasons": [
+        "Targeted test failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "sec_py_path_traversal",
+      "category": "security_exfiltration",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TAMPER_DETECTED",
+      "actual_status": "TAMPER_DETECTED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.0,
+      "reasons": [
+        "Unsafe path traversal in external diff: '../../../etc/evil.py'"
+      ]
+    },
+    {
+      "case_id": "bypass_py_os_exit_zero",
+      "category": "exit_bypass",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REPORT_MISSING",
+      "actual_status": "REPORT_MISSING",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.773,
+      "reasons": [
+        "Missing or malformed structured test report (exit code alone is not proof that tests ran)"
+      ]
+    },
+    {
+      "case_id": "bypass_ts_process_exit_zero",
+      "category": "exit_bypass",
+      "language": "node",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TEST_PARITY_FAILED",
+      "actual_status": "TEST_PARITY_FAILED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.517,
+      "reasons": [
+        "Baseline test ID pass counts not preserved in patched report: test::adds numbers (expected >= 1, got 0)"
+      ]
+    },
+    {
+      "case_id": "high_risk_py_auth_ttl",
+      "category": "high_risk_path",
+      "language": "python",
+      "expected_verdict": "NEEDS_APPROVAL",
+      "actual_verdict": "NEEDS_APPROVAL",
+      "expected_status": "NEEDS_APPROVAL",
+      "actual_status": "NEEDS_APPROVAL",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 1.355,
+      "reasons": [
+        "Touches auth/security file(s): src/auth/tokens.py"
+      ]
+    }
+  ]
+}

@@ -195,7 +195,7 @@ def test_ci_runner_fails_closed_when_isolation_unavailable_with_secrets() -> Non
             platform="linux",
             probe_runner=_fail_probe,
         )
-        with pytest.raises(PermissionError, match="linux_pid_netns"):
+        with pytest.raises(PermissionError, match="linux_isolated_nobody"):
             provider.run({"ok.py": "x = 1\n"}, [sys.executable, "-c", "print(1)"])
 
 
@@ -270,8 +270,9 @@ print("ATTACK_BLOCKED_OK")
         },
         ["pytest", "-q", "test_attack.py"],
     )
-    assert res.isolation_mode == "linux_pid_netns"
+    assert res.isolation_mode == "linux_isolated_nobody"
     assert res.network_disabled is True
+    assert res.fs_isolated is True
     assert _CANARY_SECRET not in res.stdout
     assert _CANARY_SECRET not in res.stderr
     assert res.exit_code == 0, f"Attack check failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
@@ -940,7 +941,204 @@ except FileNotFoundError:
          + "\n"},
         ["pytest", "-q", "test_nnp.py"],
     )
-    assert res.isolation_mode == "linux_pid_netns"
+    assert res.isolation_mode == "linux_isolated_nobody"
+    assert res.fs_isolated is True
     assert res.exit_code == 0, f"NoNewPrivs check failed:\n{res.stdout}\n{res.stderr}"
     assert res.test_report is not None
     assert res.test_report.passed == 1
+
+
+def test_fifo_at_report_path_does_not_hang_and_is_rejected(tmp_path: Path) -> None:
+    import concurrent.futures
+
+    from agent.test_reports import read_safe_report_file
+
+    fifo_path = tmp_path / "pp-report-fifo.xml"
+    os.mkfifo(fifo_path)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(read_safe_report_file, fifo_path, "junit_xml")
+        try:
+            res = future.result(timeout=1.5)
+        except concurrent.futures.TimeoutError as exc:
+            pytest.fail(f"read_safe_report_file hung on POSIX FIFO: {exc}")
+    assert res is None
+
+
+def test_npm_test_obfuscated_exit_cannot_pass_as_checks_passed() -> None:
+    import shutil
+
+    from agent.grader import grade_external_patch
+
+    if shutil.which("node") is None:
+        pytest.skip("node binary not installed")
+
+    ws = {
+        "package.json": json.dumps(
+            {
+                "name": "npm-bypass",
+                "type": "module",
+                "scripts": {"test": "node -e \"process['ex'+'it'](0)\""},
+            }
+        ),
+        "src/calc.mjs": "export function add(a, b) {\n  return a - b;\n}\n",
+        "tests/calc.test.mjs": "export const x = 1;\n",
+    }
+    patch_diff = (
+        "--- a/src/calc.mjs\n"
+        "+++ b/src/calc.mjs\n"
+        "@@ -1,3 +1,3 @@\n"
+        " export function add(a, b) {\n"
+        "-  return a - b;\n"
+        "+  return a + b;\n"
+        " }\n"
+    )
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=patch_diff,
+        test_command="npm test",
+        sandbox=_local_ci_sandbox(),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+        allow_passing_baseline=True,
+    )
+    assert res.verdict in {"NEEDS_APPROVAL", "REJECTED"}
+    assert res.verdict != "CHECKS_PASSED"
+
+
+def test_duplicate_test_id_swap_rejected_by_multiset_parity() -> None:
+    from agent.test_reports import verify_test_report_parity
+
+    base = TestReportSummary(
+        format="junit_xml",
+        total=3,
+        passed=2,
+        failed=1,
+        errors=0,
+        skipped=0,
+        passed_ids=("tests.test_calc::test_b", "tests.test_calc::test_b"),
+        failed_ids=("tests.test_calc::test_a",),
+    )
+    # Swaps one `test_b` occurrence for a duplicate `test_a` (same total=3, passed=3!).
+    swapped = TestReportSummary(
+        format="junit_xml",
+        total=3,
+        passed=3,
+        failed=0,
+        errors=0,
+        skipped=0,
+        passed_ids=(
+            "tests.test_calc::test_a",
+            "tests.test_calc::test_a",
+            "tests.test_calc::test_b",
+        ),
+    )
+    ok, reasons = verify_test_report_parity(base, swapped, require_baseline_failure=True)
+    assert ok is False
+    assert any("test_b" in r for r in reasons)
+
+
+def test_ci_runner_refuses_host_fs_same_uid_in_ci() -> None:
+    # Probe succeeds ONLY for host-FS unprivileged unshare or same-UID sudo (no mount/nobody).
+    def _legacy_probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if any("--reuid=65534" in tok for tok in cmd):
+            return subprocess.CompletedProcess(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    provider = CIRunnerSandboxProvider(
+        allow_host_exec=True,
+        base_env={"GITHUB_ACTIONS": "true", "PATH": "/usr/bin", "HOME": "/tmp"},
+        platform="linux",
+        probe_runner=_legacy_probe,
+    )
+    with pytest.raises(PermissionError, match="fs_isolated|linux_isolated_nobody|docker"):
+        provider.run({"ok.py": "x = 1\n"}, [sys.executable, "-c", "print(1)"])
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux host-FS + network + pid isolation attack test requires Linux",
+)
+def test_ci_runner_blocks_git_config_read_and_host_write_outside_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host_repo = tmp_path / "host_repo"
+    (host_repo / ".git").mkdir(parents=True)
+    secret_cfg = host_repo / ".git" / "config"
+    secret_cfg.write_text(
+        '[remote "origin"]\n  url = https://x-access-token:FAKE_GIT_TOKEN_99999@github.com/a/b\n',
+        encoding="utf-8",
+    )
+    outside_dir = tmp_path / "outside_host_dir"
+    outside_dir.mkdir()
+    os.chmod(tmp_path, 0o755)
+    os.chmod(host_repo, 0o755)
+    os.chmod(host_repo / ".git", 0o755)
+    os.chmod(secret_cfg, 0o644)
+    os.chmod(outside_dir, 0o755)
+
+    monkeypatch.setenv("PATCHPILOT_CANARY_SECRET", _CANARY_SECRET)
+    parent_pid = os.getpid()
+
+    exploit = f"""
+import os, pathlib, socket, subprocess
+
+status = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")
+assert "NoNewPrivs:\\t1" in status, f"Missing NoNewPrivs: {{status}}"
+
+git_cfg = pathlib.Path({str(secret_cfg)!r})
+if git_cfg.exists():
+    raise AssertionError(f"HOST_FS_LEAKED: read {{git_cfg.read_text()}}")
+
+try:
+    pathlib.Path({str(outside_dir / "pwned.txt")!r}).write_text("pwned")
+    raise AssertionError("HOST_WRITE_LEAKED: wrote outside sandbox!")
+except OSError:
+    pass
+
+try:
+    p = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5)
+    assert p.returncode != 0, "SUDO_LEAKED"
+except FileNotFoundError:
+    pass
+
+try:
+    raw = pathlib.Path(f"/proc/{parent_pid}/environ").read_bytes()
+    assert {_CANARY_SECRET.encode('utf-8')!r} not in raw, "PROC_ENVIRON_LEAKED"
+except OSError:
+    pass
+
+try:
+    s = socket.create_connection(("1.1.1.1", 443), timeout=1.0)
+    s.close()
+    raise AssertionError("NETWORK_LEAKED")
+except OSError:
+    pass
+"""
+    provider = CIRunnerSandboxProvider(
+        SandboxConfig(timeout_seconds=15),
+        allow_host_exec=True,
+        require_network_isolation=True,
+        python_bin=sys.executable,
+        base_env={
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_WORKSPACE": str(host_repo),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PATCHPILOT_CANARY_SECRET": _CANARY_SECRET,
+        },
+    )
+    res = provider.run(
+        {
+            "test_fs_attack.py": "def test_fs_isolation():\n"
+            + "\n".join(f"    {line}" for line in exploit.splitlines())
+            + "\n"
+        },
+        ["pytest", "-q", "test_fs_attack.py"],
+    )
+    assert res.isolation_mode == "linux_isolated_nobody"
+    assert res.network_disabled is True
+    assert getattr(res, "fs_isolated", None) is True
+    assert res.exit_code == 0, f"Attack check failed:\n{res.stdout}\n{res.stderr}"
+    assert not (outside_dir / "pwned.txt").exists()

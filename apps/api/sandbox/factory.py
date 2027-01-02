@@ -16,6 +16,7 @@ def build_sandbox_provider(
     require_network_isolation: bool = False,
     python_bin: str | None = None,
     base_env: Mapping[str, str] | None = None,
+    auto_build_docker: bool = False,
 ) -> SandboxProvider:
     config = SandboxConfig(
         image=settings.sandbox_image,
@@ -46,4 +47,8 @@ def build_sandbox_provider(
             python_bin=python_bin,
             base_env=base_env,
         )
-    return DockerSandboxProvider(config, node_image=settings.docker_node_sandbox_image)
+    return DockerSandboxProvider(
+        config,
+        node_image=settings.docker_node_sandbox_image,
+        auto_build_images=auto_build_docker,
+    )

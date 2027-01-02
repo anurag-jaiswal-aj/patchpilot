@@ -141,6 +141,7 @@ def assess_patch_risk(
     policy: RepoPolicy | None = None,
     policy_warnings: Sequence[str] = (),
     audit_verdict: AuditVerdict | None = None,
+    unverified_report: bool = False,
 ) -> RiskAssessment:
     active_policy = policy or RepoPolicy()
     unique_files = sorted({normalize_policy_path(p) for p in file_paths if p})
@@ -210,6 +211,12 @@ def assess_patch_risk(
         reasons.append(
             "Adds process-exit or test-framework hook(s): "
             + ", ".join(suspicious_hooks)
+        )
+
+    if unverified_report:
+        reasons.append(
+            "NO_STRUCTURED_REPORT: Test command does not emit a verified structured "
+            "report; exit code alone is insufficient"
         )
 
     level = RiskLevel.HIGH if reasons else RiskLevel.LOW

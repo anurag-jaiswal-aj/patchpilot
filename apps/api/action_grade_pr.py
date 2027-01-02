@@ -239,8 +239,8 @@ def extract_pr_context(
 
 
 def _verdict_badge(verdict: str) -> str:
-    if verdict == "SAFE_TO_MERGE":
-        return "✅ `SAFE_TO_MERGE`"
+    if verdict == "CHECKS_PASSED":
+        return "✅ `CHECKS_PASSED`"
     if verdict == "NEEDS_APPROVAL":
         return "⚠️ `NEEDS_APPROVAL`"
     return "❌ `REJECTED`"
@@ -268,7 +268,14 @@ def render_grade_card_markdown(
     if bundle is not None:
         net_label = "network=off" if bundle.reproduction.network_disabled else "network=on"
         iso_label = bundle.reproduction.isolation_mode or "default"
-        isolation_cell = f"`{bundle.reproduction.sandbox_provider}` ({iso_label}, {net_label})"
+        iso_parts = [iso_label, net_label]
+        if bundle.reproduction.fs_isolated is True:
+            iso_parts.append("fs=isolated")
+        elif bundle.reproduction.fs_isolated is False:
+            iso_parts.append("fs=shared")
+        isolation_cell = (
+            f"`{bundle.reproduction.sandbox_provider}` ({', '.join(iso_parts)})"
+        )
     else:
         isolation_cell = "Rejected prior to sandbox execution"
 
@@ -464,7 +471,7 @@ def execute_grade_pr(
         f"risk={risk_level or 'N/A'} network_disabled={repro_net} "
         f"isolation_mode={repro_iso or 'default'} proof={proof_sha[:12] or 'none'}"
     )
-    if result.verdict == "SAFE_TO_MERGE":
+    if result.verdict == "CHECKS_PASSED":
         return 0
     if result.verdict == "NEEDS_APPROVAL":
         reason_text = "; ".join(result.reasons) or "High-risk change requires human approval"

@@ -5,7 +5,7 @@ from typing import Any
 
 from agent.auditor import audit_patch
 from agent.dedup import normalize_repo_key
-from agent.languages import LanguageId, get_language_adapter
+from agent.languages import LanguageId, get_language_adapter, resolve_npm_test_command
 from agent.nodes_prep import (
     MIN_STEPS_FOR_PATCH_CYCLE,
     GraphState,
@@ -218,10 +218,11 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                 "abort_reason": str(exc),
             }
 
-        result = ctx.sandbox.run(merged_files, state["verify_command"], timeout_seconds=timeout)
+        verify_cmd = resolve_npm_test_command(state["verify_command"], merged_files)
+        result = ctx.sandbox.run(merged_files, verify_cmd, timeout_seconds=timeout)
         targeted_exit_ok = result.exit_code == 0 and not result.timed_out
         verify_stderr = result.stderr
-        verify_fmt = detect_report_format(state["verify_command"])
+        verify_fmt = detect_report_format(verify_cmd)
         repro_report = state.get("reproduction_report")
         verified_test_count: int | None = None
 
@@ -236,7 +237,7 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                     f"{verify_stderr}\n{parity_note}".strip() if verify_stderr else parity_note
                 )
             else:
-                same_cmd = state.get("repro_command") == state["verify_command"]
+                same_cmd = state.get("repro_command") == verify_cmd
                 parity_ok, parity_reasons = verify_test_report_parity(
                     repro_report,
                     result.test_report,
@@ -258,7 +259,9 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
         else:
             targeted_passed = targeted_exit_ok
 
-        reg_cmd = state.get("regression_command")
+        raw_reg_cmd = state.get("regression_command")
+        reg_cmd = resolve_npm_test_command(raw_reg_cmd, merged_files) if raw_reg_cmd else None
+        reg_fmt = detect_report_format(reg_cmd) if reg_cmd else None
         regression_passed: bool | None = None
         regression_exit_code: int | None = None
         regression_stdout = ""
@@ -267,7 +270,7 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
         regression_failed = False
 
         if targeted_passed and reg_cmd:
-            if reg_cmd == state["verify_command"]:
+            if reg_cmd == verify_cmd:
                 regression_passed = True
                 regression_exit_code = 0
             else:
@@ -289,7 +292,6 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                 regression_stderr = reg_result.stderr
                 regression_timed_out = reg_result.timed_out
                 reg_exit_ok = reg_result.exit_code == 0 and not reg_result.timed_out
-                reg_fmt = detect_report_format(reg_cmd)
                 if reg_exit_ok and (reg_fmt is not None or reg_result.report_missing):
                     if reg_result.report_missing or reg_result.test_report is None:
                         regression_passed = False
@@ -325,6 +327,9 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
                     regression_passed = reg_exit_ok
                 regression_failed = not regression_passed
 
+        unverified_report = (verify_fmt is None) or (
+            reg_cmd is not None and reg_cmd != verify_cmd and reg_fmt is None
+        )
         passed = targeted_passed and (regression_passed is not False)
         verification = VerificationResult(
             passed=passed,
@@ -340,6 +345,7 @@ def make_verify_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, Any]]
             regression_timed_out=regression_timed_out,
             regression_failed=regression_failed,
             verified_test_count=verified_test_count,
+            unverified_report=unverified_report,
         )
         history = list(state.get("history", []))
         history.append(
@@ -467,12 +473,16 @@ def make_risk_gate_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, An
         loaded_policy = state["loaded_policy"]
         audit_verdict = state.get("audit_verdict")
         current_diff = state.get("current_diff", "")
+        verification = state.get("verification")
         assessment = assess_patch_risk(
             current_diff,
             list(patched_files.keys()),
             policy=loaded_policy.policy,
             policy_warnings=loaded_policy.warnings,
             audit_verdict=audit_verdict,
+            unverified_report=(
+                verification.unverified_report if verification is not None else False
+            ),
         )
         if ctx.recent_pr_count_fn is not None:
             effective_repo_key = normalize_repo_key(ctx.repo_key or state["report"].fixture_id)
@@ -497,7 +507,6 @@ def make_risk_gate_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, An
 
         proof_bundle: ProofBundle | None = None
         reproduction = state.get("reproduction")
-        verification = state.get("verification")
         if reproduction is not None and verification is not None:
             effective_verdict = audit_verdict or AuditVerdict(
                 approved=True,

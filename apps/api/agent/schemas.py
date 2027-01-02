@@ -8,6 +8,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from agent.policy import PolicySource
 from retrieval.schemas import RetrievalDiagnostics
 
+IsolationMode = Literal[
+    "linux_isolated_nobody",
+    "docker_container",
+    "vercel_microvm",
+    "linux_pid_netns",
+    "linux_netns",
+    "host_process",
+]
+
 
 class ModelTask(StrEnum):
     TRIAGE = "triage"
@@ -135,7 +144,8 @@ class ReproductionResult(BaseModel):
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
     network_disabled: bool | None = None
-    isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
+    fs_isolated: bool | None = None
+    isolation_mode: IsolationMode | None = None
 
 
 class FileEdit(BaseModel):
@@ -219,6 +229,7 @@ class VerificationResult(BaseModel):
     regression_timed_out: bool = False
     regression_failed: bool = False
     verified_test_count: int | None = None
+    unverified_report: bool = False
 
 
 class RiskAssessment(BaseModel):
@@ -296,7 +307,8 @@ class ProofReproduction(BaseModel):
     deps_skipped: list[str] | None = None
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
-    isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
+    fs_isolated: bool | None = None
+    isolation_mode: IsolationMode | None = None
     regression_command: list[str] | None = None
     regression_passed: bool | None = None
     verified_test_count: int | None = None

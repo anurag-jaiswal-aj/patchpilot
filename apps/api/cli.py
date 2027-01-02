@@ -416,7 +416,7 @@ def _run_grade_patch(argv: Sequence[str]) -> int:
         if result.proof_bundle is not None:
             print(f"ProofSHA: {result.proof_bundle.bundle_sha256}")
 
-    if result.verdict == "SAFE_TO_MERGE":
+    if result.verdict == "CHECKS_PASSED":
         return 0
     if result.verdict == "NEEDS_APPROVAL":
         return 2

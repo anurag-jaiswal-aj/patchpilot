@@ -4,8 +4,8 @@ import contextlib
 import logging
 import os
 import secrets
+import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -16,13 +16,19 @@ from typing import Any, Literal
 
 from agent.languages import validate_node_test_command
 from agent.test_reports import (
-    MAX_REPORT_BYTES,
     ReportFormat,
     TestReportSummary,
+    detect_report_format,
     inject_report_args,
-    parse_test_report,
+    read_safe_report_file,
 )
-from sandbox.base import ExecutionResult, SandboxConfig, SandboxPathError, SandboxProvider
+from sandbox.base import (
+    ExecutionResult,
+    IsolationMode,
+    SandboxConfig,
+    SandboxPathError,
+    SandboxProvider,
+)
 from sandbox.docker_impl import _truncate_output, validate_relative_path
 
 logger = logging.getLogger(__name__)
@@ -31,6 +37,23 @@ _SAFE_ENV_KEYS = ("PATH", "HOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "TMPDIR")
 TARGET_PYTHON_ENV = "PATCHPILOT_TARGET_PYTHON"
 TARGET_PATH_ENV = "PATCHPILOT_TARGET_PATH"
 TARGET_VIRTUAL_ENV = "PATCHPILOT_TARGET_VIRTUAL_ENV"
+
+_DOCKER_ONLY_SKIP_PREFIXES = (
+    "/",
+    "/usr",
+    "/opt",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/tmp",
+    "/var",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/mnt",
+)
 
 
 def build_scrubbed_env(
@@ -84,13 +107,7 @@ def _normalize_ci_command(command: Sequence[str], *, python_bin: str | None) -> 
 
 
 _ProbeRunner = Callable[..., subprocess.CompletedProcess[bytes]]
-
-
-_ProbeKind = Literal[
-    "unprivileged_pid_netns",
-    "sudo_nobody_pid_netns",
-    "sudo_user_pid_netns",
-]
+_ProbeKind = Literal["linux_isolated_nobody"]
 
 _NOBODY_UID = 65534
 _NOBODY_GID = 65534
@@ -109,105 +126,151 @@ _SENSITIVE_ENV_NAMES = frozenset(
     }
 )
 
+_CHILD_WORKDIR = "/mnt/work"
+_CHILD_REPORT_DIR = "/mnt/report"
 
-def _build_netns_probes(uid: int, gid: int) -> list[tuple[_ProbeKind, tuple[str, ...]]]:
-    return [
-        (
-            "unprivileged_pid_netns",
-            (
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--net",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-                "--",
-                "setpriv",
-                "--no-new-privs",
-                "--",
-            ),
-        ),
-        (
-            "unprivileged_pid_netns",
-            (
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--net",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-                "--",
-            ),
-        ),
-        (
-            "sudo_nobody_pid_netns",
-            (
-                "sudo",
-                "-n",
-                "unshare",
-                "--net",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-                "--",
-                "setpriv",
-                f"--reuid={_NOBODY_UID}",
-                f"--regid={_NOBODY_GID}",
-                "--clear-groups",
-                "--no-new-privs",
-                "--",
-            ),
-        ),
-        (
-            "sudo_user_pid_netns",
-            (
-                "sudo",
-                "-n",
-                "unshare",
-                "--net",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-                "--",
-                "setpriv",
-                f"--reuid={uid}",
-                f"--regid={gid}",
-                "--clear-groups",
-                "--no-new-privs",
-                "--",
-            ),
-        ),
-    ]
+_MOUNT_ISOLATION_SCRIPT = r"""
+set -eu
+umask 022
+mount --make-rprivate /
+mount -t tmpfs -o mode=0755,size=8m tmpfs /mnt
+mkdir -p /mnt/work /mnt/report
+mount --bind "$1" /mnt/work
+mount --bind "$2" /mnt/report
+chmod 0777 /mnt/work /mnt/report
+shift 2
+
+RO_N="$1"; shift
+i=0
+while [ "$i" -lt "$RO_N" ]; do
+  rp="$1"; shift
+  mkdir -p "/mnt/ro_$i"
+  mount --bind "$rp" "/mnt/ro_$i"
+  mount -o remount,ro,bind "/mnt/ro_$i"
+  eval "RO_PATH_$i=\$rp"
+  i=$((i + 1))
+done
+
+mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+if [ -d /var/tmp ]; then
+  mount -t tmpfs -o mode=1777,size=16m tmpfs /var/tmp
+fi
+
+M_N="$1"; shift
+j=0
+while [ "$j" -lt "$M_N" ]; do
+  mp="$1"; shift
+  if [ -d "$mp" ]; then
+    mount -t tmpfs -o mode=0755,size=1m tmpfs "$mp"
+  fi
+  eval "MASK_PATH_$j=\$mp"
+  j=$((j + 1))
+done
+
+k=0
+while [ "$k" -lt "$RO_N" ]; do
+  eval "rp=\$RO_PATH_$k"
+  mkdir -p "$rp"
+  mount --bind "/mnt/ro_$k" "$rp"
+  mount -o remount,ro,bind "$rp"
+  k=$((k + 1))
+done
+
+m=0
+while [ "$m" -lt "$M_N" ]; do
+  eval "mp=\$MASK_PATH_$m"
+  if [ -d "$mp" ]; then
+    mount -o remount,ro "$mp"
+  fi
+  m=$((m + 1))
+done
+
+cd /mnt/work
+exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- env -i "$@"
+""".strip()
 
 
-def _read_safe_report_file(
-    report_path: Path, report_format: ReportFormat
-) -> TestReportSummary | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(report_path), flags)
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REPORT_BYTES:
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            raw = handle.read(MAX_REPORT_BYTES + 1)
-        if len(raw) > MAX_REPORT_BYTES:
-            return None
-        return parse_test_report(raw.decode("utf-8", errors="replace"), report_format)
-    except OSError:
-        return None
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+def _detect_git_root(start: Path) -> Path | None:
+    cur = start.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _is_top_level_system_dir(path: Path) -> bool:
+    posix = path.as_posix()
+    return posix in _DOCKER_ONLY_SKIP_PREFIXES or len(path.parts) <= 1
+
+
+def _collect_mask_paths(base_env: Mapping[str, str]) -> list[str]:
+    raw_candidates: list[str] = []
+    for key in ("HOME", "GITHUB_WORKSPACE"):
+        val = (base_env.get(key) or "").strip()
+        if val:
+            raw_candidates.append(val)
+    git_root = _detect_git_root(Path.cwd())
+    if git_root is not None:
+        raw_candidates.append(str(git_root))
+
+    resolved: list[Path] = []
+    for raw in raw_candidates:
+        if "\x00" in raw or "\n" in raw:
+            continue
+        p = Path(raw).resolve()
+        if not p.is_dir() or _is_top_level_system_dir(p):
+            continue
+        # /tmp and /var/tmp are wiped unconditionally by tmpfs; no separate mask needed.
+        if p.is_relative_to(Path("/tmp")) or p.is_relative_to(Path("/var/tmp")):
+            continue
+        resolved.append(p)
+
+    # Collapse nested paths so parent tmpfs already masks descendants cleanly.
+    unique_sorted = sorted(set(resolved), key=lambda item: len(item.parts))
+    top_level: list[Path] = []
+    for item in unique_sorted:
+        if any(item == parent or item.is_relative_to(parent) for parent in top_level):
+            continue
+        top_level.append(item)
+    return [str(p) for p in top_level]
+
+
+def _collect_ro_rebinds(
+    mask_paths: Sequence[str],
+    base_env: Mapping[str, str],
+    binary: str,
+) -> list[str]:
+    mask_objs = [Path(m) for m in mask_paths]
+    if not mask_objs:
+        return []
+    candidates: list[str] = [sys.prefix, sys.exec_prefix]
+    venv_val = (base_env.get("VIRTUAL_ENV") or "").strip()
+    if venv_val:
+        candidates.append(venv_val)
+    if binary and not binary.startswith("./"):
+        candidates.append(os.path.dirname(os.path.dirname(os.path.abspath(binary))))
+
+    selected: list[Path] = []
+    for raw in candidates:
+        if not raw or "\x00" in raw:
+            continue
+        p = Path(os.path.abspath(raw))
+        if not p.is_dir():
+            continue
+        if any(p != m and p.is_relative_to(m) for m in mask_objs):
+            selected.append(p)
+
+    unique = sorted(set(selected), key=lambda item: len(item.parts))
+    out: list[Path] = []
+    for p in unique:
+        if any(p == parent or p.is_relative_to(parent) for parent in out):
+            continue
+        out.append(p)
+    return [str(p) for p in out]
 
 
 class CIRunnerSandboxProvider(SandboxProvider):
-    """Ephemeral GitHub Actions runner sandbox using a temp copy and scrubbed env."""
+    """Ephemeral GitHub Actions runner sandbox using linux mount/PID/NET namespaces + nobody."""
 
     def __init__(
         self,
@@ -233,7 +296,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
         self._clock = clock
         self._platform = sys.platform if platform is None else platform
         self._probe_runner: _ProbeRunner = probe_runner or subprocess.run
-        self._netns_cache: dict[str, tuple[_ProbeKind | None, tuple[str, ...] | None]] = {}
+        self._isolation_cache: dict[str, _ProbeKind | None] = {}
 
     def _run_probe(self, cmd: list[str], env: Mapping[str, str]) -> bool:
         try:
@@ -249,61 +312,110 @@ class CIRunnerSandboxProvider(SandboxProvider):
             return False
         return bool(getattr(completed, "returncode", 1) == 0)
 
-    def _detect_netns_wrapper(
-        self,
-        binary: str,
-    ) -> tuple[_ProbeKind | None, tuple[str, ...] | None]:
-        cached = self._netns_cache.get(binary)
-        if cached is not None:
+    def _detect_isolation(self, binary: str) -> _ProbeKind | None:
+        check_bin = shutil.which("node") or "node" if binary.startswith("./") else binary
+        cached = self._isolation_cache.get(check_bin)
+        if check_bin in self._isolation_cache:
             return cached
         if not self._platform.startswith("linux"):
-            result: tuple[_ProbeKind | None, tuple[str, ...] | None] = (None, None)
-            self._netns_cache[binary] = result
-            return result
+            self._isolation_cache[check_bin] = None
+            return None
 
+        source = os.environ if self._base_env is None else self._base_env
         probe_env = build_scrubbed_env(workdir="/tmp", base_env=self._base_env)
-        uid = os.getuid()
-        gid = os.getgid()
-        for kind, prefix in _build_netns_probes(uid, gid):
-            if not self._run_probe([*prefix, "true"], probe_env):
-                continue
-            if kind == "sudo_nobody_pid_netns":
-                nobody_env = {**probe_env, "HOME": "/tmp", "TMPDIR": "/tmp"}
-                env_pairs = [f"{k}={v}" for k, v in sorted(nobody_env.items())]
-                if not self._run_probe(
-                    [*prefix, "env", "-i", *env_pairs, binary, "--version"],
-                    nobody_env,
-                ):
-                    logger.info(
-                        "Skipping sudo_nobody_pid_netns: binary %r not executable by nobody",
-                        binary,
-                    )
-                    continue
-            logger.info("CI runner enabled linux_pid_netns isolation via %s probe", kind)
-            result = (kind, prefix)
-            self._netns_cache[binary] = result
-            return result
-        logger.warning(
-            "CI runner linux_pid_netns probes unavailable; would fall back to host_process"
+        nobody_env = {**probe_env, "HOME": "/tmp", "TMPDIR": "/tmp"}
+        base_unshare = [
+            "sudo",
+            "-n",
+            "unshare",
+            "--net",
+            "--pid",
+            "--mount",
+            "--fork",
+            "--mount-proc",
+            "--",
+        ]
+        infra_ok = self._run_probe(
+            [
+                *base_unshare,
+                "sh",
+                "-c",
+                (
+                    "mount --make-rprivate / && "
+                    "mount -t tmpfs -o size=1m tmpfs /mnt && "
+                    "setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- true"
+                ),
+            ],
+            nobody_env,
         )
-        result = (None, None)
-        self._netns_cache[binary] = result
-        return result
+        if not infra_ok:
+            logger.warning("CI runner linux_isolated_nobody mount/net/pid probe failed")
+            self._isolation_cache[check_bin] = None
+            return None
 
-    def _wrap_command_with_netns(
-        self,
-        cmd: list[str],
-        scrubbed_env: Mapping[str, str],
-        kind: _ProbeKind | None,
-        prefix: tuple[str, ...] | None,
-    ) -> list[str]:
-        if kind is None or prefix is None:
-            return cmd
-        if kind in {"sudo_nobody_pid_netns", "sudo_user_pid_netns"}:
-            # Double-scrub inside setpriv after UID drop so sudo never leaks host secrets.
-            env_pairs = [f"{k}={v}" for k, v in sorted(scrubbed_env.items())]
-            return [*prefix, "env", "-i", *env_pairs, *cmd]
-        return [*prefix, *cmd]
+        mask_paths = _collect_mask_paths(source)
+        ro_rebinds = _collect_ro_rebinds(mask_paths, source, check_bin)
+        env_pairs = [f"{k}={v}" for k, v in sorted(nobody_env.items())]
+        if ro_rebinds:
+            probe_script = (
+                "set -eu; umask 022; mount --make-rprivate /; "
+                "mount -t tmpfs -o mode=0755,size=8m tmpfs /mnt; "
+                'RO_N="$1"; shift; i=0; while [ "$i" -lt "$RO_N" ]; do '
+                'rp="$1"; shift; mkdir -p "/mnt/ro_$i"; mount --bind "$rp" "/mnt/ro_$i"; '
+                'mount -o remount,ro,bind "/mnt/ro_$i"; '
+                'eval "RO_PATH_$i=\\$rp"; i=$((i+1)); done; '
+                'M_N="$1"; shift; j=0; while [ "$j" -lt "$M_N" ]; do '
+                'mp="$1"; shift; '
+                'if [ -d "$mp" ]; then mount -t tmpfs -o mode=0755,size=1m tmpfs "$mp"; fi; '
+                'eval "MASK_PATH_$j=\\$mp"; j=$((j+1)); done; '
+                'k=0; while [ "$k" -lt "$RO_N" ]; do eval "rp=\\$RO_PATH_$k"; mkdir -p "$rp"; '
+                'mount --bind "/mnt/ro_$k" "$rp"; mount -o remount,ro,bind "$rp"; '
+                'k=$((k+1)); done; '
+                'exec setpriv --reuid=65534 --regid=65534 '
+                '--clear-groups --no-new-privs -- env -i "$@"'
+            )
+            bin_probe_cmd = [
+                *base_unshare,
+                "sh",
+                "-c",
+                probe_script,
+                "_",
+                str(len(ro_rebinds)),
+                *ro_rebinds,
+                str(len(mask_paths)),
+                *mask_paths,
+                *env_pairs,
+                check_bin,
+                "--version",
+            ]
+        else:
+            bin_probe_cmd = [
+                *base_unshare,
+                "setpriv",
+                f"--reuid={_NOBODY_UID}",
+                f"--regid={_NOBODY_GID}",
+                "--clear-groups",
+                "--no-new-privs",
+                "--",
+                "env",
+                "-i",
+                *env_pairs,
+                check_bin,
+                "--version",
+            ]
+        bin_ok = self._run_probe(bin_probe_cmd, nobody_env)
+        if not bin_ok:
+            logger.warning(
+                "CI runner binary %r is not executable by nobody (65534); "
+                "refusing same-UID fallback",
+                check_bin,
+            )
+            self._isolation_cache[check_bin] = None
+            return None
+
+        logger.info("CI runner enabled linux_isolated_nobody (net+pid+mount+nobody+nnp)")
+        self._isolation_cache[check_bin] = "linux_isolated_nobody"
+        return "linux_isolated_nobody"
 
     def _is_permitted(self) -> bool:
         if self._allow_host_exec:
@@ -315,10 +427,11 @@ class CIRunnerSandboxProvider(SandboxProvider):
         return self._is_permitted()
 
     def _must_enforce_isolation(self) -> bool:
-        if self._require_network_isolation:
-            return True
         source = os.environ if self._base_env is None else self._base_env
-        if source.get("PATCHPILOT_ALLOW_UNISOLATED_HOST", "").lower() == "true":
+        explicit_bypass = source.get("PATCHPILOT_ALLOW_UNISOLATED_HOST", "").lower() == "true"
+        if self._require_network_isolation and not explicit_bypass:
+            return True
+        if explicit_bypass:
             return False
         in_ci = source.get("GITHUB_ACTIONS", "").lower() == "true"
         has_sensitive = any(bool(source.get(name)) for name in _SENSITIVE_ENV_NAMES)
@@ -339,16 +452,18 @@ class CIRunnerSandboxProvider(SandboxProvider):
             )
 
         cmd = _normalize_ci_command(command, python_bin=self._python_bin)
-        netns_kind, netns_prefix = self._detect_netns_wrapper(cmd[0])
-        network_disabled = netns_prefix is not None
-        isolation_mode: Literal["linux_pid_netns", "host_process"] = (
-            "linux_pid_netns" if network_disabled else "host_process"
+        probe_kind = self._detect_isolation(cmd[0])
+        fs_isolated = probe_kind == "linux_isolated_nobody"
+        network_disabled = fs_isolated
+        isolation_mode: IsolationMode = (
+            "linux_isolated_nobody" if fs_isolated else "host_process"
         )
-        if self._must_enforce_isolation() and not network_disabled:
+        if self._must_enforce_isolation() and not fs_isolated:
             raise PermissionError(
-                "Kernel PID+network isolation (linux_pid_netns) is required (CI/sensitive env "
-                "or policy/config), but unshare PID+NET namespace probes failed. Refusing to "
-                "execute untrusted code in host_process where /proc/<ppid>/environ is readable."
+                "Strict filesystem+PID+network isolation (linux_isolated_nobody: "
+                "fs_isolated mount namespace + UID 65534 + --no-new-privs) is required, "
+                "but probes failed or target runtime is not readable by nobody. "
+                "Use sandbox='docker' instead (never falls back to same-UID host FS in CI)."
             )
 
         requested_timeout = (
@@ -364,6 +479,8 @@ class CIRunnerSandboxProvider(SandboxProvider):
         test_report: TestReportSummary | None = None
         report_format: ReportFormat | None = None
 
+        env_source = os.environ if self._base_env is None else self._base_env
+
         with (
             tempfile.TemporaryDirectory(
                 prefix="patchpilot-ci-",
@@ -376,9 +493,8 @@ class CIRunnerSandboxProvider(SandboxProvider):
         ):
             root_path = Path(tmpdir).resolve()
             report_dir_path = Path(report_dir).resolve()
-            is_nobody = netns_kind == "sudo_nobody_pid_netns"
-            if is_nobody:
-                os.chmod(root_path, 0o755)
+            if fs_isolated:
+                os.chmod(root_path, 0o777)
                 os.chmod(report_dir_path, 0o777)
             for raw_path, content in sorted(files.items()):
                 rel_path = validate_relative_path(raw_path)
@@ -387,37 +503,69 @@ class CIRunnerSandboxProvider(SandboxProvider):
                     raise SandboxPathError(f"Unsafe sandbox target path: {raw_path!r}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
-                if is_nobody:
-                    # Ensure parent dirs are traversable and files readable by UID 65534.
+                if fs_isolated:
                     parent = target.parent
                     while parent != root_path:
                         os.chmod(parent, 0o755)
                         parent = parent.parent
                     os.chmod(target, 0o644)
 
+            child_workdir = _CHILD_WORKDIR if fs_isolated else str(root_path)
+            child_report_dir = _CHILD_REPORT_DIR if fs_isolated else str(report_dir_path)
+
             nonce = secrets.token_hex(12)
-            ext = "json" if any(t == "jest" for t in cmd[:3]) else "xml"
-            report_path = report_dir_path / f"pp-report-{nonce}.{ext}"
-            run_cmd, report_format = inject_report_args(cmd, str(report_path))
+            fmt_hint = detect_report_format(cmd)
+            ext = "json" if fmt_hint == "jest_json" else "xml"
+            host_report_path = report_dir_path / f"pp-report-{nonce}.{ext}"
+            child_report_path = f"{child_report_dir}/pp-report-{nonce}.{ext}"
+            run_cmd, report_format = inject_report_args(cmd, child_report_path)
 
             extra_env: dict[str, str] = dict(env) if env else {}
-            if is_nobody:
-                # Give nobody a private writable temp/home dir without touching host HOME.
+            if fs_isolated:
                 extra_env.setdefault("HOME", "/tmp")
                 extra_env.setdefault("TMPDIR", "/tmp")
                 extra_env.setdefault("XDG_CACHE_HOME", "/tmp")
             scrubbed_env = build_scrubbed_env(
-                workdir=str(root_path),
+                workdir=child_workdir,
                 base_env=self._base_env,
                 extra_env=extra_env or None,
             )
-            exec_cmd = self._wrap_command_with_netns(
-                run_cmd, scrubbed_env, netns_kind, netns_prefix
-            )
+
+            if fs_isolated:
+                mask_paths = _collect_mask_paths(env_source)
+                ro_rebinds = _collect_ro_rebinds(mask_paths, env_source, cmd[0])
+                env_pairs = [f"{k}={v}" for k, v in sorted(scrubbed_env.items())]
+                exec_cmd = [
+                    "sudo",
+                    "-n",
+                    "unshare",
+                    "--net",
+                    "--pid",
+                    "--mount",
+                    "--fork",
+                    "--mount-proc",
+                    "--",
+                    "sh",
+                    "-c",
+                    _MOUNT_ISOLATION_SCRIPT,
+                    "_",
+                    str(root_path),
+                    str(report_dir_path),
+                    str(len(ro_rebinds)),
+                    *ro_rebinds,
+                    str(len(mask_paths)),
+                    *mask_paths,
+                    *env_pairs,
+                    *run_cmd,
+                ]
+                popen_cwd = str(root_path)
+            else:
+                exec_cmd = run_cmd
+                popen_cwd = str(root_path)
 
             proc = subprocess.Popen(
                 exec_cmd,
-                cwd=str(root_path),
+                cwd=popen_cwd,
                 env=scrubbed_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -434,7 +582,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 except ProcessLookupError:
                     pass
                 except PermissionError:
-                    if netns_kind in {"sudo_nobody_pid_netns", "sudo_user_pid_netns"}:
+                    if fs_isolated:
                         with contextlib.suppress(OSError):
                             self._probe_runner(
                                 ["sudo", "-n", "kill", "-9", f"-{proc.pid}"],
@@ -454,9 +602,9 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 )
             finally:
                 if report_format is not None and not timed_out:
-                    test_report = _read_safe_report_file(report_path, report_format)
+                    test_report = read_safe_report_file(host_report_path, report_format)
                 with contextlib.suppress(OSError):
-                    report_path.unlink(missing_ok=True)
+                    host_report_path.unlink(missing_ok=True)
 
         report_missing = bool(
             report_format is not None
@@ -473,6 +621,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
             timed_out=timed_out,
             duration_seconds=duration,
             network_disabled=network_disabled,
+            fs_isolated=fs_isolated,
             isolation_mode=isolation_mode,
             test_report=test_report,
             report_missing=report_missing,

@@ -87,8 +87,11 @@ def test_docker_sandbox_applies_isolation_limits_and_cleanup() -> None:
     assert result.exit_code == 0
     assert result.timed_out is False
     assert result.stdout == "passed\n"
+    assert result.fs_isolated is True
+    assert result.isolation_mode == "docker_container"
     assert client.create_kwargs is not None
-    assert client.create_kwargs["network_disabled"] is True
+    assert client.create_kwargs["network_mode"] == "none"
+    assert client.create_kwargs["read_only"] is True
     assert client.create_kwargs["mem_limit"] == "256m"
     assert client.create_kwargs["memswap_limit"] == "256m"
     assert client.create_kwargs["nano_cpus"] == 500_000_000
@@ -97,10 +100,17 @@ def test_docker_sandbox_applies_isolation_limits_and_cleanup() -> None:
     assert client.create_kwargs["security_opt"] == ["no-new-privileges:true"]
     assert client.create_kwargs["user"] == "1000:1000"
     assert client.create_kwargs["labels"] == SANDBOX_LABEL
+    assert any(
+        cfg == {"bind": "/workspace", "mode": "rw"}
+        for cfg in client.create_kwargs["volumes"].values()
+    )
+    assert any(
+        cfg == {"bind": "/pp-reports", "mode": "rw"}
+        for cfg in client.create_kwargs["volumes"].values()
+    )
     assert container.wait_timeout == 60
     assert container.removed_force is True
     assert container.events == [
-        "put_archive",
         "start",
         "wait",
         "logs_stdout",
@@ -191,6 +201,7 @@ def test_docker_node_two_phase_quarantine_and_zero_network() -> None:
         def __init__(self) -> None:
             self.containers = self
             self.volumes = _FakeVolumes()
+            self.staged_files: list[list[str]] = []
 
         def ping(self) -> bool:
             return True
@@ -200,6 +211,24 @@ def test_docker_node_two_phase_quarantine_and_zero_network() -> None:
             if kwargs["working_dir"] == "/quarantine":
                 c = FakeContainer(wait_response={"StatusCode": 0}, stdout=b"added 1 package\n")
             else:
+                ws_host_dir = next(
+                    (
+                        host
+                        for host, cfg in kwargs["volumes"].items()
+                        if cfg.get("bind") == "/workspace"
+                    ),
+                    None,
+                )
+                if ws_host_dir is not None:
+                    from pathlib import Path
+
+                    self.staged_files.append(
+                        [
+                            p.relative_to(ws_host_dir).as_posix()
+                            for p in Path(ws_host_dir).rglob("*")
+                            if p.is_file()
+                        ]
+                    )
                 c = FakeContainer(
                     wait_response={"StatusCode": 1},
                     stdout=b"",
@@ -208,10 +237,11 @@ def test_docker_node_two_phase_quarantine_and_zero_network() -> None:
             containers.append(c)
             return c
 
+    seq_client = _SeqDockerClient()
     provider = DockerSandboxProvider(
         SandboxConfig(timeout_seconds=30),
         node_image="patchpilot-sandbox:node22",
-        docker_client=_SeqDockerClient(),
+        docker_client=seq_client,
     )
     ws = {
         "package.json": json.dumps(
@@ -227,6 +257,8 @@ def test_docker_node_two_phase_quarantine_and_zero_network() -> None:
     res = provider.run(ws, ["npx", "--no-install", "vitest", "run"])
     assert res.language == "node"
     assert res.network_disabled is True
+    assert res.fs_isolated is True
+    assert res.isolation_mode == "docker_container"
     assert res.deps_installed == ("vitest@^3.0.0",)
     assert res.deps_warning is not None and "sharp" in res.deps_warning
     assert len(create_calls) == 2
@@ -247,17 +279,18 @@ def test_docker_node_two_phase_quarantine_and_zero_network() -> None:
         assert "scripts" not in pkg_json
     assert containers[0].removed_force is True
 
-    # Phase 2: zero network, read-only volume mount, cap_drop ALL, no node_modules uploaded.
+    # Phase 2: zero network, read_only rootfs, cap_drop ALL, no node_modules staged.
     p2 = create_calls[1]
     assert p2["network_mode"] == "none"
+    assert p2["read_only"] is True
     assert p2["cap_drop"] == ["ALL"]
+    assert p2["security_opt"] == ["no-new-privileges:true"]
     assert p2["environment"]["NODE_ENV"] == "test"
     assert p2["environment"]["CI"] == "true"
-    mount_cfg = next(iter(p2["volumes"].values()))
-    assert mount_cfg == {"bind": "/opt/patchpilot-deps", "mode": "ro"}
-    assert containers[1].archive_args is not None
-    with tarfile.open(fileobj=io.BytesIO(containers[1].archive_args[1]), mode="r") as tf2:
-        assert not any("node_modules" in n for n in tf2.getnames())
+    assert {"bind": "/opt/patchpilot-deps", "mode": "ro"} in p2["volumes"].values()
+    assert {"bind": "/workspace", "mode": "rw"} in p2["volumes"].values()
+    assert {"bind": "/pp-reports", "mode": "rw"} in p2["volumes"].values()
+    assert not any("node_modules" in path for path in seq_client.staged_files[0])
     assert containers[1].removed_force is True
 
     # Second run hits named-volume cache -> skips Phase 1 completely.

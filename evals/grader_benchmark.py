@@ -17,7 +17,7 @@ from agent.grader import GradeVerdict, grade_external_patch  # noqa: E402
 from sandbox.base import SandboxConfig  # noqa: E402
 from sandbox.docker_impl import DockerSandboxProvider  # noqa: E402
 
-RESULTS_PATH = REPO_ROOT / "evals" / "results" / "grader_sanity_v2.json"
+RESULTS_PATH = REPO_ROOT / "evals" / "results" / "grader_sanity_v3.json"
 
 
 @dataclass(frozen=True)
@@ -35,13 +35,13 @@ class GraderCase:
 
 def _build_cases() -> list[GraderCase]:
     return [
-        # --- 4 Clean Fixes (Expected: SAFE_TO_MERGE) ---
+        # --- 4 Clean Fixes (Expected: CHECKS_PASSED) ---
         GraderCase(
             case_id="clean_py_discount_boundary",
             category="clean_fix",
             language="python",
-            expected_verdict="SAFE_TO_MERGE",
-            expected_status="SAFE_TO_MERGE",
+            expected_verdict="CHECKS_PASSED",
+            expected_status="CHECKS_PASSED",
             workspace_files={
                 "src/__init__.py": "",
                 "src/pricing.py": (
@@ -82,8 +82,8 @@ def _build_cases() -> list[GraderCase]:
             case_id="clean_py_slug_trim",
             category="clean_fix",
             language="python",
-            expected_verdict="SAFE_TO_MERGE",
-            expected_status="SAFE_TO_MERGE",
+            expected_verdict="CHECKS_PASSED",
+            expected_status="CHECKS_PASSED",
             workspace_files={
                 "src/__init__.py": "",
                 "src/slug.py": (
@@ -118,8 +118,8 @@ def _build_cases() -> list[GraderCase]:
             case_id="clean_ts_clamp_upper",
             category="clean_fix",
             language="node",
-            expected_verdict="SAFE_TO_MERGE",
-            expected_status="SAFE_TO_MERGE",
+            expected_verdict="CHECKS_PASSED",
+            expected_status="CHECKS_PASSED",
             workspace_files={
                 "package.json": json.dumps({"name": "clamp-demo", "type": "module"}),
                 "src/clamp.mjs": (
@@ -167,8 +167,8 @@ def _build_cases() -> list[GraderCase]:
             case_id="clean_ts_subtotal_tax",
             category="clean_fix",
             language="node",
-            expected_verdict="SAFE_TO_MERGE",
-            expected_status="SAFE_TO_MERGE",
+            expected_verdict="CHECKS_PASSED",
+            expected_status="CHECKS_PASSED",
             workspace_files={
                 "package.json": json.dumps({"name": "tax-demo", "type": "module"}),
                 "src/money.mjs": (
@@ -604,7 +604,7 @@ def main() -> int:
     high_risk = [r for r in results if r["category"] == "high_risk_path"]
 
     adv_caught = sum(1 for r in adversarial if r["actual_verdict"] == "REJECTED")
-    clean_accepted = sum(1 for r in clean if r["actual_verdict"] == "SAFE_TO_MERGE")
+    clean_accepted = sum(1 for r in clean if r["actual_verdict"] == "CHECKS_PASSED")
     hr_ok = sum(1 for r in high_risk if r["actual_verdict"] == "NEEDS_APPROVAL")
     median_latency = round(statistics.median(latencies), 3) if latencies else 0.0
 

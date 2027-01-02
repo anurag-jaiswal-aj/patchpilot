@@ -54,9 +54,9 @@ inputs:
     required: false
     default: "true"
   sandbox:
-    description: "Sandbox provider (ci_runner, docker, or vercel)."
+    description: "Sandbox provider (auto, docker, ci_runner, or vercel). Defaults to auto (Docker when available for zero-dep Python or Node repos, else fail-closed ci_runner)."
     required: false
-    default: "ci_runner"
+    default: "auto"
   require-network-isolation:
     description: "Fail closed if Linux kernel PID+network namespace isolation (unshare --net --pid --fork --mount-proc) is unavailable. Auto-enforced when GITHUB_ACTIONS=true."
     required: false
@@ -80,10 +80,10 @@ inputs:
 
 outputs:
   status:
-    description: "Final status (repair: NO_FAILURE, PR_OPENED, READY_FOR_PR, AWAITING_APPROVAL, FLAKY_TEST, or abort; grade-pr: SAFE_TO_MERGE, NEEDS_APPROVAL, or failure code)."
+    description: "Final status (repair: NO_FAILURE, PR_OPENED, READY_FOR_PR, AWAITING_APPROVAL, FLAKY_TEST, or abort; grade-pr: CHECKS_PASSED, NEEDS_APPROVAL, or failure code)."
     value: ${{ steps.run_patchpilot.outputs.status }}
   verdict:
-    description: "PR grading verdict in 'grade-pr' mode (SAFE_TO_MERGE, NEEDS_APPROVAL, or REJECTED)."
+    description: "PR grading verdict in 'grade-pr' mode (CHECKS_PASSED, NEEDS_APPROVAL, or REJECTED)."
     value: ${{ steps.run_patchpilot.outputs.verdict }}
   risk_level:
     description: "Evaluated risk level (LOW or HIGH)."

@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent.schemas import IsolationMode as IsolationMode
 from agent.test_reports import TestReportSummary
 
 
@@ -42,7 +43,8 @@ class ExecutionResult(BaseModel):
     deps_warning: str | None = None
     language: Literal["python", "node"] | None = None
     network_disabled: bool | None = None
-    isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
+    fs_isolated: bool | None = None
+    isolation_mode: IsolationMode | None = None
     test_report: TestReportSummary | None = None
     report_missing: bool = False
 

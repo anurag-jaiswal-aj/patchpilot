@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 from action_grade_pr import execute_grade_pr
 from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
-from agent.languages import validate_test_command
+from agent.languages import detect_language, resolve_npm_test_command, validate_test_command
 from agent.policy import load_policy_from_workspace
 from agent.router import LLMRouter, StructuredLLMClient
 from agent.schemas import AgentRunResult, FailureReport, ProofBundle, RunStatus
@@ -27,6 +27,8 @@ from integrations.proof_bundle import render_proof_card_markdown
 from observability.langfuse_tracer import build_tracer
 from sandbox.base import SandboxProvider
 from sandbox.ci_runner_impl import TARGET_PYTHON_ENV
+from sandbox.deps import extract_dependency_plan
+from sandbox.docker_impl import DockerSandboxProvider
 from sandbox.factory import build_sandbox_provider
 
 _DIFF_PREVIEW_MAX_CHARS = 16_000
@@ -60,7 +62,7 @@ class ActionInputs(BaseModel):
     require_network_isolation: bool = False
     control_plane_url: str = ""
     control_plane_token: SecretStr | None = None
-    sandbox: Literal["docker", "vercel", "ci_runner"] = "ci_runner"
+    sandbox: Literal["auto", "docker", "vercel", "ci_runner"] = "auto"
     working_directory: str = "."
     python_bin: str = ""
     github_repository: str = ""
@@ -108,13 +110,17 @@ def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
     mode_literal: Literal["repair", "grade-pr"] = (
         "grade-pr" if raw_mode == "grade-pr" else "repair"
     )
-    raw_sandbox = (source.get("INPUT_SANDBOX") or "ci_runner").strip().lower()
-    if raw_sandbox not in {"docker", "vercel", "ci_runner"}:
+    raw_sandbox = (source.get("INPUT_SANDBOX") or "auto").strip().lower()
+    if raw_sandbox not in {"auto", "docker", "vercel", "ci_runner"}:
         raise ValueError(f"Unsupported sandbox input: {raw_sandbox!r}")
-    sandbox_literal: Literal["docker", "vercel", "ci_runner"] = (
-        "docker"
-        if raw_sandbox == "docker"
-        else ("vercel" if raw_sandbox == "vercel" else "ci_runner")
+    sandbox_literal: Literal["auto", "docker", "vercel", "ci_runner"] = (
+        "auto"
+        if raw_sandbox == "auto"
+        else (
+            "docker"
+            if raw_sandbox == "docker"
+            else ("vercel" if raw_sandbox == "vercel" else "ci_runner")
+        )
     )
 
     gemini_key = source.get("INPUT_GEMINI_API_KEY") or source.get("GEMINI_API_KEY") or ""
@@ -381,6 +387,29 @@ def _post_action_telemetry(
         return False
 
 
+def _resolve_sandbox_provider_name(
+    requested: Literal["auto", "docker", "vercel", "ci_runner"],
+    workspace_files: Mapping[str, str],
+    test_command: Sequence[str],
+    *,
+    docker_available: bool | None = None,
+) -> Literal["docker", "vercel", "ci_runner"]:
+    """Prefer zero-host-FS Docker when available for Node or zero-dep Python repos."""
+    if requested != "auto":
+        return requested
+    lang = detect_language(workspace_files, test_command)
+    if lang != "node":
+        py_plan = extract_dependency_plan(workspace_files)
+        if py_plan.packages or py_plan.skipped:
+            return "ci_runner"
+    is_docker_up = (
+        docker_available
+        if docker_available is not None
+        else DockerSandboxProvider(auto_build_images=True).is_available()
+    )
+    return "docker" if is_docker_up else "ci_runner"
+
+
 def run_action(
     *,
     env: Mapping[str, str] | None = None,
@@ -414,10 +443,23 @@ def run_action(
         settings_overrides["github_token"] = inputs.github_token
 
     workspace = load_workspace(working_dir, repo_id=inputs.github_repository or working_dir.name)
+    test_command = resolve_npm_test_command(test_command, workspace.files)
+    if regression_command is not None:
+        regression_command = resolve_npm_test_command(regression_command, workspace.files)
     loaded_policy = load_policy_from_workspace(workspace.files)
     require_netns = (
         inputs.require_network_isolation or loaded_policy.policy.require_network_isolation
     )
+    effective_sandbox: Literal["docker", "vercel", "ci_runner"] = (
+        inputs.sandbox
+        if inputs.sandbox != "auto"
+        else (
+            "ci_runner"
+            if sandbox is not None
+            else _resolve_sandbox_provider_name(inputs.sandbox, workspace.files, test_command)
+        )
+    )
+    settings_overrides["sandbox_provider"] = effective_sandbox
 
     settings = Settings(_env_file=None, **settings_overrides)  # type: ignore[call-arg,arg-type]
     active_sandbox = sandbox or build_sandbox_provider(
@@ -426,10 +468,11 @@ def run_action(
         require_network_isolation=require_netns,
         python_bin=inputs.python_bin or None,
         base_env=source,
+        auto_build_docker=True,
     )
     if not active_sandbox.is_available():
         raise RuntimeError(
-            f"Sandbox provider '{inputs.sandbox}' is unavailable in this environment."
+            f"Sandbox provider '{effective_sandbox}' is unavailable in this environment."
         )
 
     if inputs.mode == "grade-pr":
@@ -443,7 +486,7 @@ def run_action(
             test_command=test_command,
             regression_command=regression_command,
             sandbox=active_sandbox,
-            sandbox_provider_name=inputs.sandbox,
+            sandbox_provider_name=effective_sandbox,
             flaky_check=inputs.flaky_check,
             fail_on_needs_approval=inputs.fail_on_needs_approval,
             pr_number_override=inputs.pr_number,
@@ -522,8 +565,8 @@ def run_action(
         tracer=tracer,
         run_id=run_id,
         flaky_check=inputs.flaky_check,
-        sandbox_provider=inputs.sandbox,
-        network_disabled=(inputs.sandbox != "ci_runner"),
+        sandbox_provider=effective_sandbox,
+        network_disabled=(effective_sandbox != "ci_runner"),
         verify_command=test_command,
         regression_command=regression_command,
         signing_private_key=(

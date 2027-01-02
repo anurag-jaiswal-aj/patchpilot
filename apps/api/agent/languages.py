@@ -299,6 +299,33 @@ def validate_test_command(raw: str) -> list[str]:
     return tokens
 
 
+def resolve_npm_test_command(
+    command: Sequence[str],
+    workspace_files: Mapping[str, str],
+) -> list[str]:
+    """Resolve `npm [run] test` into a validated direct runner argv when safe & possible."""
+    cmd = list(command)
+    if cmd not in (["npm", "test"], ["npm", "run", "test"]):
+        return cmd
+    parsed = _parse_package_json_dict(workspace_files)
+    scripts = parsed.get("scripts")
+    if not isinstance(scripts, Mapping):
+        return cmd
+    raw_script = scripts.get("test")
+    if not isinstance(raw_script, str) or not raw_script.strip():
+        return cmd
+    script_text = raw_script.strip()
+    if any(tok in script_text for tok in ("&&", "||", "$(", ";", "|", "`", "<", ">", "\n", "\r")):
+        return cmd
+    try:
+        resolved = validate_test_command(script_text)
+    except ValueError:
+        return cmd
+    if resolved in (["npm", "test"], ["npm", "run", "test"]):
+        return cmd
+    return resolved
+
+
 validate_pytest_command = validate_test_command
 
 

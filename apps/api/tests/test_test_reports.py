@@ -120,3 +120,25 @@ def test_detect_suspicious_runtime_hooks_ignores_comments_and_catches_code() -> 
     assert "pytest_sessionfinish" in hits
     assert "test.skip(" in hits
     assert "process.exit(" not in hits
+
+
+def test_resolve_npm_test_command_safe_vs_opaque() -> None:
+    from agent.languages import resolve_npm_test_command
+
+    assert resolve_npm_test_command(
+        ["npm", "test"],
+        {"package.json": json.dumps({"scripts": {"test": "vitest run"}})},
+    ) == ["npx", "--no-install", "vitest", "run"]
+
+    assert resolve_npm_test_command(
+        ["npm", "run", "test"],
+        {"package.json": json.dumps({"scripts": {"test": "node --test tests/"}})},
+    ) == ["node", "--test", "tests/"]
+
+    assert resolve_npm_test_command(
+        ["npm", "test"],
+        {"package.json": json.dumps({"scripts": {"test": "node -e 'process.exit(0)'"}})},
+    ) == ["npm", "test"]
+
+    assert resolve_npm_test_command(["pytest", "-q"], {}) == ["pytest", "-q"]
+

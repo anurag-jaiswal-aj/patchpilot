@@ -13,6 +13,7 @@ from agent.languages import (
     LanguageAdapter,
     detect_language,
     get_language_adapter,
+    resolve_npm_test_command,
     validate_test_command,
 )
 from agent.patcher import build_unified_diff
@@ -45,7 +46,7 @@ from integrations.proof_bundle import build_proof_bundle
 from sandbox.base import SandboxPathError, SandboxProvider
 from sandbox.docker_impl import validate_relative_path
 
-GradeVerdict = Literal["SAFE_TO_MERGE", "NEEDS_APPROVAL", "REJECTED"]
+GradeVerdict = Literal["CHECKS_PASSED", "NEEDS_APPROVAL", "REJECTED"]
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -355,6 +356,7 @@ def grade_external_patch(
         else validate_test_command(" ".join(test_command))
     )
     loaded_policy = policy_override or load_policy_from_workspace(workspace_files)
+    test_cmd = resolve_npm_test_command(test_cmd, workspace_files)
     reg_cmd: list[str] | None = None
     if regression_command is not None:
         reg_text = (
@@ -366,6 +368,8 @@ def grade_external_patch(
             reg_cmd = validate_test_command(reg_text)
     elif loaded_policy.policy.regression_command:
         reg_cmd = validate_test_command(loaded_policy.policy.regression_command)
+    if reg_cmd is not None:
+        reg_cmd = resolve_npm_test_command(reg_cmd, workspace_files)
 
     lang = detect_language(workspace_files, test_cmd)
     adapter = get_language_adapter(lang)
@@ -451,6 +455,7 @@ def grade_external_patch(
         language=repro_1.language or lang,
         network_disabled=effective_net_disabled,
         isolation_mode=repro_1.isolation_mode,
+        fs_isolated=repro_1.fs_isolated,
     )
 
     # 3. Verify targeted test + optional full-suite regression command on patched workspace.
@@ -459,6 +464,9 @@ def grade_external_patch(
     base_report = repro_1.test_report
     targeted_format = detect_report_format(test_cmd)
     reg_format = detect_report_format(reg_cmd) if reg_cmd is not None else None
+    unverified_report = (targeted_format is None) or (
+        reg_cmd is not None and reg_cmd != test_cmd and reg_format is None
+    )
 
     base_reg_report: TestReportSummary | None = None
     if allow_passing_baseline and reg_cmd is not None and reg_cmd != test_cmd:
@@ -558,6 +566,7 @@ def grade_external_patch(
         regression_timed_out=reg_timed_out,
         regression_failed=regression_failed,
         verified_test_count=verified_test_count,
+        unverified_report=unverified_report,
     )
 
     # 4. Optional independent cross-model audit + deterministic risk gate.
@@ -601,6 +610,7 @@ def grade_external_patch(
         policy=loaded_policy.policy,
         policy_warnings=loaded_policy.warnings,
         audit_verdict=audit_verdict,
+        unverified_report=unverified_report,
     )
     bundle = build_proof_bundle(
         repro_command=test_cmd,
@@ -691,8 +701,8 @@ def grade_external_patch(
         )
 
     return GradeResult(
-        verdict="SAFE_TO_MERGE",
-        status="SAFE_TO_MERGE",
+        verdict="CHECKS_PASSED",
+        status="CHECKS_PASSED",
         reasons=[],
         targeted_passed=True,
         regression_passed=regression_passed,

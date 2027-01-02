@@ -647,7 +647,7 @@ def test_action_grade_pr_passing_baseline_sticky_comment_and_exit_codes(
         "INPUT_FAIL_ON_NEEDS_APPROVAL": "false",
     }
 
-    # First run creates sticky comment (POST); base already passes -> SAFE_TO_MERGE.
+    # First run creates sticky comment (POST); base already passes -> CHECKS_PASSED.
     with httpx.Client(transport=httpx.MockTransport(_gh_handler)) as gh_client:
         rc1 = run_action(
             env=env,
@@ -655,7 +655,7 @@ def test_action_grade_pr_passing_baseline_sticky_comment_and_exit_codes(
             github_client=gh_client,
         )
     assert rc1 == 0
-    assert _parse_outputs(gh_out)["verdict"] == "SAFE_TO_MERGE"
+    assert _parse_outputs(gh_out)["verdict"] == "CHECKS_PASSED"
     assert posted_methods[1][0] == "POST"
     assert GRADE_CARD_MARKER in comments_store[0]["body"]
     assert "ghp_secret_grade_token" not in comments_store[0]["body"]
@@ -717,3 +717,51 @@ def test_action_grade_pr_passing_baseline_sticky_comment_and_exit_codes(
             github_client=gh_client,
         )
     assert rc_strict == 1
+
+
+def test_action_auto_sandbox_selection() -> None:
+    from action_entrypoint import _resolve_sandbox_provider_name, parse_action_inputs
+
+    parsed = parse_action_inputs({"GITHUB_ACTIONS": "true"})
+    assert parsed.sandbox == "auto"
+
+    # Zero-dep Python repo prefers Docker when Docker is available.
+    assert (
+        _resolve_sandbox_provider_name(
+            "auto",
+            {"src/app.py": "x = 1\n", "pyproject.toml": '[project]\nname = "a"\n'},
+            ["pytest", "-q"],
+            docker_available=True,
+        )
+        == "docker"
+    )
+    # Python repo with third-party runtime deps falls back to ci_runner.
+    assert (
+        _resolve_sandbox_provider_name(
+            "auto",
+            {"requirements.txt": "requests>=2.31\n"},
+            ["pytest", "-q"],
+            docker_available=True,
+        )
+        == "ci_runner"
+    )
+    # Node repo prefers Docker when available, else ci_runner.
+    assert (
+        _resolve_sandbox_provider_name(
+            "auto",
+            {"package.json": '{"name":"x"}'},
+            ["npm", "test"],
+            docker_available=True,
+        )
+        == "docker"
+    )
+    assert (
+        _resolve_sandbox_provider_name(
+            "auto",
+            {"src/app.py": "x = 1\n"},
+            ["pytest", "-q"],
+            docker_available=False,
+        )
+        == "ci_runner"
+    )
+

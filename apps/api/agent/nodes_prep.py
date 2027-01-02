@@ -12,7 +12,7 @@ from agent.dedup import (
     normalize_repo_key,
 )
 from agent.investigator import InvestigationResult, run_investigation
-from agent.languages import LanguageId, get_language_adapter
+from agent.languages import LanguageId, get_language_adapter, resolve_npm_test_command
 from agent.policy import LoadedPolicy
 from agent.prompts import TRIAGE_SYSTEM
 from agent.router import BudgetExceededError, RouterError, StructuredLLMClient
@@ -331,6 +331,7 @@ def make_reproduce_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, An
 
         lang: LanguageId = state.get("language", "python")
         repro_cmd = build_repro_command(report, triage, language=lang)
+        repro_cmd = resolve_npm_test_command(repro_cmd, state["workspace_files"])
         result = ctx.sandbox.run(state["workspace_files"], repro_cmd, timeout_seconds=timeout)
         combined = f"{result.stdout}\n{result.stderr}"
         matched_exception, matched_test_id, expected_exception = signature_matches(
@@ -482,6 +483,7 @@ def make_reproduce_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, An
             language=result.language or lang,
             network_disabled=result.network_disabled,
             isolation_mode=result.isolation_mode,
+            fs_isolated=result.fs_isolated,
         )
         ctx.emit(
             "node.completed",
@@ -499,6 +501,11 @@ def make_reproduce_node(ctx: NodeContext) -> Callable[[GraphState], dict[str, An
                 **(
                     {"isolation_mode": result.isolation_mode}
                     if result.isolation_mode is not None
+                    else {}
+                ),
+                **(
+                    {"fs_isolated": result.fs_isolated}
+                    if result.fs_isolated is not None
                     else {}
                 ),
                 **(

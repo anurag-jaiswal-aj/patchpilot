@@ -140,8 +140,8 @@ def test_grade_good_external_patch_safe_to_merge_with_signed_proof() -> None:
         flaky_check=True,
         signing_private_key=seed,
     )
-    assert res.verdict == "SAFE_TO_MERGE"
-    assert res.status == "SAFE_TO_MERGE"
+    assert res.verdict == "CHECKS_PASSED"
+    assert res.status == "CHECKS_PASSED"
     assert res.targeted_passed is True
     assert res.regression_passed is True
     assert res.files_touched == ["src/calc.py"]
@@ -369,7 +369,7 @@ def test_grade_allow_passing_baseline_for_normal_prs() -> None:
         sandbox=sb_pr,
         allow_passing_baseline=True,
     )
-    assert res_pr.verdict == "SAFE_TO_MERGE"
+    assert res_pr.verdict == "CHECKS_PASSED"
     assert res_pr.targeted_passed is True
     assert res_pr.regression_passed is True
     assert res_pr.proof_bundle is not None

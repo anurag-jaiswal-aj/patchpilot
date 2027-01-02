@@ -449,6 +449,8 @@ class VercelSandboxProvider(SandboxProvider):
             deps_warning=deps_warning,
             language=language,
             network_disabled=True,
+            fs_isolated=True,
+            isolation_mode="vercel_microvm",
             test_report=test_report,
             report_missing=report_missing,
         )
