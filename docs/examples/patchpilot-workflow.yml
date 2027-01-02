@@ -1,3 +1,10 @@
+# Trust-boundary notice:
+# 1. Any step running `pip install`, `npm ci`, or `pytest` on PR code *before*
+#    `patchpilot@v1` executes untrusted PR code directly on the runner with this
+#    job's permissions before PatchPilot's sandbox starts.
+# 2. On `pull_request`, a PR can edit `.github/workflows/*.yml` itself; enforce
+#    branch protection / CODEOWNERS / required status checks rather than relying
+#    on the PR's own workflow file as a security boundary.
 name: CI
 
 on: [push, pull_request]
@@ -11,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

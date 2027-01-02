@@ -18,6 +18,7 @@ from agent.languages import (
     is_node_protected_config,
     is_runner_shadowing_path,
     resolve_npm_test_command,
+    shadowed_stdlib_or_package_name,
     validate_test_command,
 )
 from agent.patcher import build_unified_diff
@@ -875,6 +876,17 @@ def grade_external_patch(
 
     merged_workspace = dict(workspace_files)
     merged_workspace.update(patched_files)
+    combined_extra = list(extra_risk_reasons)
+    for rel_path in files_touched:
+        if rel_path not in workspace_files:
+            shadowed_mod = shadowed_stdlib_or_package_name(rel_path)
+            if shadowed_mod is not None:
+                reason = (
+                    f"SHADOWS_STDLIB_OR_PACKAGE: New module '{rel_path}' shadows "
+                    f"stdlib or installed package '{shadowed_mod}'"
+                )
+                if reason not in combined_extra:
+                    combined_extra.append(reason)
     return _run_grade_checks(
         started=started,
         workspace_files=workspace_files,
@@ -894,5 +906,5 @@ def grade_external_patch(
         timeout_seconds=timeout_seconds,
         max_steps=max_steps,
         network_disabled=network_disabled,
-        extra_risk_reasons=extra_risk_reasons,
+        extra_risk_reasons=combined_extra,
     )

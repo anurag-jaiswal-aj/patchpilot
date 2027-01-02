@@ -4,6 +4,7 @@ import re
 from collections.abc import Sequence
 from pathlib import PurePosixPath
 
+from agent.languages import shadowed_stdlib_or_package_name
 from agent.policy import RepoPolicy, matches_any_glob, normalize_policy_path
 from agent.schemas import AuditVerdict, RiskAssessment, RiskLevel
 
@@ -153,6 +154,19 @@ def detect_suspicious_runtime_hooks(unified_diff: str) -> list[str]:
     return hits
 
 
+def _extract_new_file_paths(unified_diff: str) -> list[str]:
+    lines = unified_diff.replace("\r\n", "\n").splitlines()
+    added_paths: list[str] = []
+    for idx in range(len(lines) - 1):
+        if lines[idx].strip() == "--- /dev/null" and lines[idx + 1].startswith("+++ "):
+            raw_new = lines[idx + 1][4:].split("\t", 1)[0].strip()
+            if raw_new.startswith("b/"):
+                raw_new = raw_new[2:]
+            if raw_new and raw_new != "/dev/null":
+                added_paths.append(normalize_policy_path(raw_new))
+    return added_paths
+
+
 def _count_diff_lines(unified_diff: str) -> tuple[int, int]:
     added = 0
     deleted = 0
@@ -257,6 +271,16 @@ def assess_patch_risk(
             "Adds process-exit or test-framework hook(s): "
             + ", ".join(suspicious_hooks)
         )
+
+    for new_path in _extract_new_file_paths(unified_diff):
+        shadowed_mod = shadowed_stdlib_or_package_name(new_path)
+        if shadowed_mod is not None:
+            shadow_reason = (
+                f"SHADOWS_STDLIB_OR_PACKAGE: New module '{new_path}' shadows "
+                f"stdlib or installed package '{shadowed_mod}'"
+            )
+            if shadow_reason not in reasons:
+                reasons.append(shadow_reason)
 
     if unverified_report:
         reasons.append(

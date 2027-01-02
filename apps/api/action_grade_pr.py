@@ -17,7 +17,12 @@ import httpx
 
 from agent.dedup import normalize_repo_key
 from agent.grader import GradeResult, grade_baseline_only, grade_external_patch
-from agent.languages import is_any_test_path, is_node_protected_config, is_runner_shadowing_path
+from agent.languages import (
+    is_any_test_path,
+    is_node_protected_config,
+    is_runner_shadowing_path,
+    shadowed_stdlib_or_package_name,
+)
 from agent.policy import (
     RepoPolicy,
     is_policy_file,
@@ -41,6 +46,12 @@ from sandbox.docker_impl import validate_relative_path
 GRADE_CARD_MARKER = "<!-- patchpilot-grade-card -->"
 _DEFAULT_PROOF_REL_PATH = ".patchpilot/proof-bundle.json"
 _MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_SHALLOW_DEEPEN_ATTEMPTS = 3
+_SHALLOW_DEEPEN_STEP = 50
+_SHALLOW_MERGE_BASE_REASON = (
+    "SHALLOW_MERGE_BASE_MISSING: Shallow clone cannot resolve merge-base between "
+    "base and head; configure actions/checkout with fetch-depth: 0"
+)
 
 
 @dataclass(frozen=True)
@@ -69,6 +80,7 @@ class PRGradeContext:
     uninspectable_paths: tuple[str, ...] = ()
     uninspectable_reasons: tuple[str, ...] = ()
     raw_tamper: tuple[str, str] | None = None
+    shallow_merge_base_missing: bool = False
     repo_root: Path | None = None
     has_base: bool = False
 
@@ -627,7 +639,16 @@ def _inspect_raw_git_changes(
 ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, str] | None]:
     """Build diff directly from git raw entries + blob objects (immune to .gitattributes)."""
     raw_res = _run_git(
-        ["diff", "--raw", "-z", "--no-renames", "--no-ext-diff", diff_base, head_sha],
+        [
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            diff_base,
+            head_sha,
+        ],
         cwd=repo_root,
         check=True,
         timeout=20,
@@ -658,6 +679,15 @@ def _inspect_raw_git_changes(
         tamper, risk_reasons = _check_raw_path_tamper_and_risk(norm, policy)
         if tamper is not None and first_tamper is None:
             first_tamper = tamper
+        if change.old_mode == "000000" and change.new_mode != "000000":
+            shadowed_mod = shadowed_stdlib_or_package_name(norm)
+            if shadowed_mod is not None:
+                shadow_reason = (
+                    f"SHADOWS_STDLIB_OR_PACKAGE: New module '{norm}' shadows "
+                    f"stdlib or installed package '{shadowed_mod}'"
+                )
+                if shadow_reason not in uninspectable_reasons:
+                    uninspectable_reasons.append(shadow_reason)
 
         is_surrogate_name = any(0xDC80 <= ord(ch) <= 0xDCFF for ch in change.path)
         is_submodule = "160000" in (change.old_mode, change.new_mode)
@@ -735,13 +765,73 @@ def _inspect_raw_git_changes(
     )
 
 
-def _resolve_merge_base(base_sha: str, head_sha: str, *, cwd: Path) -> str:
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _is_shallow_repo(cwd: Path) -> bool:
+    res = _run_git(["rev-parse", "--is-shallow-repository"], cwd=cwd, check=False, timeout=10)
+    return res.returncode == 0 and res.stdout.decode("utf-8", errors="ignore").strip() == "true"
+
+
+def _query_merge_base(base_sha: str, head_sha: str, *, cwd: Path) -> str | None:
     res = _run_git(["merge-base", base_sha, head_sha], cwd=cwd, check=False, timeout=20)
     if res.returncode == 0:
         mb = res.stdout.decode("utf-8", errors="ignore").strip()
         if mb and _git_commit_exists(mb, cwd=cwd):
             return mb
-    return base_sha
+    return None
+
+
+def _resolve_merge_base(base_sha: str, head_sha: str, *, cwd: Path) -> tuple[str | None, bool]:
+    mb = _query_merge_base(base_sha, head_sha, cwd=cwd)
+    if mb is not None:
+        return mb, False
+    if not _is_shallow_repo(cwd):
+        return base_sha, False
+
+    for _attempt in range(_SHALLOW_DEEPEN_ATTEMPTS):
+        progressed = False
+        r_origin = _run_git(
+            ["fetch", "--no-tags", f"--deepen={_SHALLOW_DEEPEN_STEP}", "origin"],
+            cwd=cwd,
+            check=False,
+            timeout=30,
+        )
+        if r_origin.returncode == 0:
+            progressed = True
+            mb = _query_merge_base(base_sha, head_sha, cwd=cwd)
+            if mb is not None:
+                return mb, False
+        if (
+            _is_shallow_repo(cwd)
+            and _HEX_SHA_RE.match(base_sha)
+            and _HEX_SHA_RE.match(head_sha)
+        ):
+            r_shas = _run_git(
+                [
+                    "fetch",
+                    "--no-tags",
+                    f"--deepen={_SHALLOW_DEEPEN_STEP}",
+                    "origin",
+                    base_sha,
+                    head_sha,
+                ],
+                cwd=cwd,
+                check=False,
+                timeout=30,
+            )
+            if r_shas.returncode == 0:
+                progressed = True
+                mb = _query_merge_base(base_sha, head_sha, cwd=cwd)
+                if mb is not None:
+                    return mb, False
+        if not progressed or not _is_shallow_repo(cwd):
+            break
+
+    mb = _query_merge_base(base_sha, head_sha, cwd=cwd)
+    if mb is not None:
+        return mb, False
+    return None, True
 
 
 def extract_pr_context(
@@ -788,10 +878,15 @@ def extract_pr_context(
 
     repo_id = repo_slug or working_dir.name
     diff_base = base_sha
+    shallow_merge_base_missing = False
     if has_base and has_head:
-        diff_base = _resolve_merge_base(base_sha, head_sha, cwd=repo_root)
+        resolved_mb, shallow_merge_base_missing = _resolve_merge_base(
+            base_sha, head_sha, cwd=repo_root
+        )
+        if resolved_mb is not None:
+            diff_base = resolved_mb
 
-    if has_base:
+    if has_base and not shallow_merge_base_missing:
         base_files = _load_base_workspace_from_git(diff_base, working_dir, repo_id)
     else:
         base_files = load_workspace(working_dir, repo_id=repo_id).files
@@ -803,7 +898,9 @@ def extract_pr_context(
     raw_tamper: tuple[str, str] | None = None
     diff_text = ""
 
-    if has_base and has_head:
+    if shallow_merge_base_missing:
+        uninspectable_reasons = (_SHALLOW_MERGE_BASE_REASON,)
+    elif has_base and has_head:
         (
             diff_text,
             all_changed_paths,
@@ -827,21 +924,28 @@ def extract_pr_context(
             has_base = _git_commit_exists(base_sha, cwd=repo_root)
             has_head = _git_commit_exists(head_sha, cwd=repo_root)
         if has_base and has_head:
-            diff_base = _resolve_merge_base(base_sha, head_sha, cwd=repo_root)
-            base_files = _load_base_workspace_from_git(diff_base, working_dir, repo_id)
-            loaded_policy = load_policy_from_workspace(base_files)
-            (
-                diff_text,
-                all_changed_paths,
-                uninspectable_paths,
-                uninspectable_reasons,
-                raw_tamper,
-            ) = _inspect_raw_git_changes(
-                diff_base=diff_base,
-                head_sha=head_sha,
-                repo_root=repo_root,
-                policy=loaded_policy.policy,
+            resolved_mb, shallow_merge_base_missing = _resolve_merge_base(
+                base_sha, head_sha, cwd=repo_root
             )
+            if shallow_merge_base_missing:
+                uninspectable_reasons = (_SHALLOW_MERGE_BASE_REASON,)
+            else:
+                if resolved_mb is not None:
+                    diff_base = resolved_mb
+                base_files = _load_base_workspace_from_git(diff_base, working_dir, repo_id)
+                loaded_policy = load_policy_from_workspace(base_files)
+                (
+                    diff_text,
+                    all_changed_paths,
+                    uninspectable_paths,
+                    uninspectable_reasons,
+                    raw_tamper,
+                ) = _inspect_raw_git_changes(
+                    diff_base=diff_base,
+                    head_sha=head_sha,
+                    repo_root=repo_root,
+                    policy=loaded_policy.policy,
+                )
         else:
             diff_text = _fetch_pr_diff_api(
                 repo_slug, pr_number, github_token, client=github_client
@@ -890,6 +994,7 @@ def extract_pr_context(
         uninspectable_paths=uninspectable_paths,
         uninspectable_reasons=uninspectable_reasons,
         raw_tamper=raw_tamper,
+        shallow_merge_base_missing=shallow_merge_base_missing,
         repo_root=repo_root,
         has_base=has_base,
     )
@@ -901,6 +1006,19 @@ def _verdict_badge(verdict: str) -> str:
     if verdict == "NEEDS_APPROVAL":
         return "⚠️ `NEEDS_APPROVAL`"
     return "❌ `REJECTED`"
+
+
+def _format_inline_code(raw: str) -> str:
+    cleaned = raw.replace("\r", "\\r").replace("\n", "\\n")
+    if "`" not in cleaned:
+        return f"`{cleaned}`"
+    fence = "`" * (max(len(m.group(0)) for m in re.finditer(r"`+", cleaned)) + 1)
+    pad = " " if cleaned.startswith("`") or cleaned.endswith("`") else ""
+    return f"{fence}{pad}{cleaned}{pad}{fence}"
+
+
+def _escape_markdown_line(raw: str) -> str:
+    return raw.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def render_grade_card_markdown(
@@ -950,16 +1068,16 @@ def render_grade_card_markdown(
         f"- **Tests:** targeted=`{targeted_label}`, regression=`{reg_label}`",
     ]
     if result.files_touched:
-        lines.append(f"- **Files Touched:** `{'`, `'.join(result.files_touched)}`")
+        formatted_touched = ", ".join(_format_inline_code(p) for p in result.files_touched)
+        lines.append(f"- **Files Touched:** {formatted_touched}")
     extra_changed = [p for p in all_changed_paths if p not in set(result.files_touched)]
     if extra_changed:
-        lines.append(
-            f"- **Additional Changed Paths (tree delta):** `{'`, `'.join(extra_changed)}`"
-        )
+        formatted_extra = ", ".join(_format_inline_code(p) for p in extra_changed)
+        lines.append(f"- **Additional Changed Paths (tree delta):** {formatted_extra}")
     if result.reasons:
         lines.extend(["", "### Reasons / Findings"])
         for reason in result.reasons:
-            lines.append(f"- {reason}")
+            lines.append(f"- {_escape_markdown_line(reason)}")
     if bundle is not None:
         lines.extend(["", render_proof_card_markdown(bundle)])
         if bundle.signature is not None:
@@ -1097,7 +1215,15 @@ def execute_grade_pr(
         *pr_ctx.uninspectable_reasons,
     )
     try:
-        if pr_ctx.raw_tamper is not None:
+        if pr_ctx.shallow_merge_base_missing:
+            result = GradeResult(
+                verdict="NEEDS_APPROVAL",
+                status="SHALLOW_MERGE_BASE_MISSING",
+                reasons=[_SHALLOW_MERGE_BASE_REASON],
+                targeted_passed=False,
+                regression_passed=None,
+            )
+        elif pr_ctx.raw_tamper is not None:
             tamper_code, tamper_reason = pr_ctx.raw_tamper
             result = GradeResult(
                 verdict="REJECTED",
@@ -1119,7 +1245,7 @@ def execute_grade_pr(
             )
         elif not pr_ctx.diff.strip():
             if (pr_ctx.rel_workdir and (pr_ctx.raw_diff.strip() or pr_ctx.all_changed_paths)) or (
-                pr_ctx.uninspectable_paths
+                pr_ctx.uninspectable_paths or pr_ctx.uninspectable_reasons
             ):
                 result = grade_baseline_only(
                     workspace_files=pr_ctx.base_workspace_files,

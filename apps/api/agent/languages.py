@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import contextlib
+import importlib.metadata
 import json
 import re
 import shlex
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -430,6 +434,41 @@ def is_runner_shadowing_path(rel_path: str) -> bool:
     if any(part in ("_pytest", "node_modules") for part in parts):
         return True
     return len(parts) >= 2 and parts[-2] == "pytest" and name == "__init__.py"
+
+
+_EXPLICIT_RUNNER_DEPS = frozenset({"iniconfig", "pluggy", "packaging", "py", "pytest", "_pytest"})
+
+
+@lru_cache(maxsize=1)
+def _shadowed_python_module_names() -> frozenset[str]:
+    names: set[str] = set(sys.stdlib_module_names)
+    names.update(_EXPLICIT_RUNNER_DEPS)
+    with contextlib.suppress(Exception):
+        names.update(importlib.metadata.packages_distributions().keys())
+    return frozenset(names)
+
+
+def shadowed_stdlib_or_package_name(rel_path: str) -> str | None:
+    """Return shadowed stdlib/installed module name for a top-level Python module."""
+    posix = PurePosixPath(normalize_policy_path(rel_path))
+    parts = posix.parts
+    if len(parts) == 1 and parts[0].endswith(".py"):
+        mod_name = parts[0][:-3]
+    elif len(parts) == 2 and parts[1] == "__init__.py":
+        mod_name = parts[0]
+    else:
+        return None
+    if not mod_name or not mod_name.isidentifier():
+        return None
+    shadowed = _shadowed_python_module_names()
+    if mod_name in shadowed or mod_name.lower() in _EXPLICIT_RUNNER_DEPS:
+        return mod_name
+    return None
+
+
+def is_stdlib_or_installed_shadowing_path(rel_path: str) -> bool:
+    """Return True if path is a top-level module shadowing stdlib or an installed package."""
+    return shadowed_stdlib_or_package_name(rel_path) is not None
 
 
 def is_node_protected_config(rel_path: str) -> bool:

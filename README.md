@@ -53,19 +53,19 @@ Full per-commit, per-model, and per-patch breakdowns (plus `v1` archived raw run
 ## Quickstart: `mode: grade-pr` GitHub Action
 
 ```yaml
-permissions:
-  contents: read
-  pull-requests: write
-
-- uses: anurag-jaiswal-aj/patchpilot@v1
-  with:
-    mode: "grade-pr"
-    github-token: ${{ github.token }}
-    test-command: "pytest -q" # or "npx --no-install vitest run"
-    regression-command: "pytest -q"
+permissions: { contents: read, pull-requests: write }
+steps:
+  - uses: actions/checkout@v4
+    with: { fetch-depth: 0 } # required to resolve merge-base accurately
+  - uses: anurag-jaiswal-aj/patchpilot@v1
+    with:
+      mode: "grade-pr"
+      github-token: ${{ github.token }}
+      test-command: "pytest -q" # or "npx --no-install vitest run"
+      regression-command: "pytest -q"
 ```
 
-- Uses `sandbox: "auto"` by default (Docker `read_only=True` + `network_mode="none"` for zero-dep Python/npm repos; fail-closed `ci_runner` `linux_isolated_nobody` for repos with third-party Python deps, `pnpm`, or native Node addons) and supports monorepo `working-directory` and default `actions/checkout@v4`.
+- Uses `sandbox: "auto"` by default (Docker `read_only=True` + `network_mode="none"` for zero-dep Python/npm repos; fail-closed `ci_runner` `linux_isolated_nobody` for repos with third-party Python deps, `pnpm`, or native Node addons) and supports monorepo `working-directory`. Shallow clones attempt bounded deepening; unresolved merge-base escalates to `NEEDS_APPROVAL`.
 
 Verify a downloaded proof bundle against a pinned Ed25519 public key (embedded keys are rejected by default):
 

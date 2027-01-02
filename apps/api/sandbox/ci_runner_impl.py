@@ -175,6 +175,9 @@ mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
 if [ -d /var/tmp ]; then
   mount -t tmpfs -o mode=1777,size=16m tmpfs /var/tmp
 fi
+if [ -d /dev/shm ]; then
+  mount -t tmpfs -o mode=1777,size=16m tmpfs /dev/shm
+fi
 
 M_N="$1"; shift
 j=0
