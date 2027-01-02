@@ -68,6 +68,8 @@ export interface ProofReproduction {
   deps_binary_only?: boolean | null;
   language?: "python" | "node" | null;
   isolation_mode?: "linux_pid_netns" | "linux_netns" | "host_process" | null;
+  regression_command?: string[] | null;
+  regression_passed?: boolean | null;
 }
 
 export interface ProofVerification {

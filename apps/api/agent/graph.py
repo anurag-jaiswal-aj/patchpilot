@@ -21,6 +21,7 @@ from agent.languages import (
     detect_language,
     get_language_adapter,
     is_any_test_path,
+    validate_test_command,
 )
 from agent.patcher import (
     AnchorTier,
@@ -160,6 +161,7 @@ class GraphState(TypedDict, total=False):
     reproduction: ReproductionResult | None
     repro_command: list[str]
     verify_command: list[str]
+    regression_command: list[str] | None
     current_patch: PatchProposal | None
     current_diff: str
     patched_files: dict[str, str]
@@ -416,6 +418,16 @@ def _format_patch_prompt(
             fail_tail = _extract_failure_tail(record.verify_stdout, record.verify_stderr)
             if fail_tail:
                 sections.extend(["Verification failure tail:", wrap_untrusted(fail_tail)])
+            if record.regression_failed:
+                reg_tail = _extract_failure_tail(
+                    record.regression_stdout, record.regression_stderr
+                )
+                sections.append(
+                    "Full-suite regression verification FAILED (targeted test passed, "
+                    "but another test broke)."
+                )
+                if reg_tail:
+                    sections.extend(["Regression failure tail:", wrap_untrusted(reg_tail)])
 
     return "\n".join(sections)
 
@@ -1131,13 +1143,52 @@ def build_graph(
             }
 
         result = sandbox.run(merged_files, state["verify_command"], timeout_seconds=timeout)
-        passed = result.exit_code == 0 and not result.timed_out
+        targeted_passed = result.exit_code == 0 and not result.timed_out
+        reg_cmd = state.get("regression_command")
+        regression_passed: bool | None = None
+        regression_exit_code: int | None = None
+        regression_stdout = ""
+        regression_stderr = ""
+        regression_timed_out = False
+        regression_failed = False
+
+        if targeted_passed and reg_cmd:
+            if reg_cmd == state["verify_command"]:
+                regression_passed = True
+                regression_exit_code = 0
+            else:
+                try:
+                    reg_timeout = _remaining_sandbox_timeout(
+                        state["deadline"], clock, cfg.sandbox_timeout_seconds
+                    )
+                except BudgetExceededError as exc:
+                    return {
+                        "steps": steps,
+                        "status": RunStatus.BUDGET_EXCEEDED,
+                        "abort_reason": str(exc),
+                    }
+                reg_result = sandbox.run(merged_files, reg_cmd, timeout_seconds=reg_timeout)
+                regression_exit_code = reg_result.exit_code
+                regression_stdout = reg_result.stdout
+                regression_stderr = reg_result.stderr
+                regression_timed_out = reg_result.timed_out
+                regression_passed = reg_result.exit_code == 0 and not reg_result.timed_out
+                regression_failed = not regression_passed
+
+        passed = targeted_passed and (regression_passed is not False)
         verification = VerificationResult(
             passed=passed,
             exit_code=result.exit_code,
             stdout=result.stdout,
             stderr=result.stderr,
             timed_out=result.timed_out,
+            regression_passed=regression_passed,
+            regression_command=list(reg_cmd) if reg_cmd else None,
+            regression_exit_code=regression_exit_code,
+            regression_stdout=regression_stdout,
+            regression_stderr=regression_stderr,
+            regression_timed_out=regression_timed_out,
+            regression_failed=regression_failed,
         )
         history = list(state.get("history", []))
         history.append(
@@ -1148,7 +1199,10 @@ def build_graph(
                 verification_passed=passed,
                 verify_stdout=result.stdout,
                 verify_stderr=result.stderr,
-                timed_out=result.timed_out,
+                timed_out=result.timed_out or regression_timed_out,
+                regression_failed=regression_failed,
+                regression_stdout=regression_stdout,
+                regression_stderr=regression_stderr,
             )
         )
         _emit(
@@ -1157,8 +1211,12 @@ def build_graph(
                 "node": "verify",
                 "step": steps,
                 "passed": passed,
+                "targeted_passed": targeted_passed,
                 "exit_code": result.exit_code,
-                "timed_out": result.timed_out,
+                "timed_out": result.timed_out or regression_timed_out,
+                "regression_passed": regression_passed,
+                "regression_failed": regression_failed,
+                "regression_exit_code": regression_exit_code,
             },
         )
         updates: dict[str, Any] = {
@@ -1478,6 +1536,7 @@ def run_remediation(
     sandbox_provider: str = "docker",
     network_disabled: bool = True,
     verify_command: Sequence[str] | None = None,
+    regression_command: Sequence[str] | None = None,
     signing_private_key: str | None = None,
     audit_skip_reason: str | None = None,
     dedup_check: DedupCheckCallback | None = None,
@@ -1491,6 +1550,13 @@ def run_remediation(
         list(verify_command) if verify_command else list(report.test_command)
     )
     loaded_policy = load_policy_from_workspace(workspace_files)
+    effective_regression_command: list[str] | None = None
+    if regression_command:
+        effective_regression_command = list(regression_command)
+    elif loaded_policy.policy.regression_command:
+        effective_regression_command = validate_test_command(
+            loaded_policy.policy.regression_command
+        )
     effective_max_retries = min(cfg.max_patch_retries, loaded_policy.policy.max_retries)
     active_tracer: RunTracer = tracer or NoOpTracer()
     started_at = clock()
@@ -1530,6 +1596,7 @@ def run_remediation(
         "reproduction": None,
         "repro_command": list(report.test_command),
         "verify_command": effective_verify_command,
+        "regression_command": effective_regression_command,
         "current_patch": None,
         "current_diff": "",
         "patched_files": {},

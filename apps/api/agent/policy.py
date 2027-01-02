@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 POLICY_FILENAMES: tuple[Literal[".patchpilot.yml", ".patchpilot.yaml"], ...] = (
     ".patchpilot.yml",
@@ -32,6 +32,20 @@ class RepoPolicy(BaseModel):
     dedup_window_minutes: int = Field(default=60, ge=0, le=1440)
     max_prs_per_day: int = Field(default=5, ge=1, le=50)
     require_network_isolation: bool = False
+    regression_command: str | None = None
+
+    @field_validator("regression_command")
+    @classmethod
+    def _validate_regression_command(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        from agent.languages import validate_test_command
+
+        validate_test_command(cleaned)
+        return cleaned
 
 
 class LoadedPolicy(BaseModel):

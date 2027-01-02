@@ -77,7 +77,7 @@ permissions:
 - `LOW`-risk verified patches open a Draft PR carrying a Proof Card. `HIGH`-risk patches save `.patchpilot/remediation.patch` and render the Proof Card inside `$GITHUB_STEP_SUMMARY` without opening a PR.
 - Add optional `.patchpilot.yml` (or `.patchpilot.yaml`) at repo root to configure `max_files_touched`, `max_lines_changed`, `max_lines_deleted`, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, `strict_audit`, and `require_network_isolation`.
 - Pass optional `control-plane-url` and `control-plane-token` to ingest sanitized `ProofBundle` telemetry into `POST /api/runs/ingest-action` (best-effort, `10s` timeout).
-- Example workflow: [docs/examples/patchpilot-workflow.yml](docs/examples/patchpilot-workflow.yml). Release tags: `@v1` (floating), `@v1.8.0`.
+- Example workflow: [docs/examples/patchpilot-workflow.yml](docs/examples/patchpilot-workflow.yml). Release tags: `@v1` (floating), `@v1.9.0`.
 
 ---
 
@@ -92,6 +92,15 @@ cd apps/api && uv sync
 uv run python -m cli --fixture ../../evals/dataset/sample_bug_01
 uv run python -m cli --repo /path/to/repo --test-command "pytest -q" --flaky-check
 
+# Verify an external AI-generated or human patch (Copilot, Claude Code, Cursor, Codex)
+# Exit codes: 0 = SAFE_TO_MERGE, 2 = NEEDS_APPROVAL, 1 = REJECTED
+uv run python -m cli grade-patch \
+  --repo /path/to/repo \
+  --diff candidate.patch \
+  --test-cmd "pytest -q tests/test_target.py" \
+  --regression-cmd "pytest -q" \
+  --out-proof proof.json
+
 # Verify a signed ProofBundle against a pinned public key (refuses embedded keys by default)
 uv run python -m cli verify-proof proof.json --public-key "<base64-ed25519-pubkey>"
 # Or fetch from a trusted control plane:
@@ -104,9 +113,46 @@ cd apps/web && npm ci && npm run dev
 
 ---
 
-## Benchmark Results (Development Evaluations)
+## Benchmark Results
 
-### Real Open-Source Python Benchmark (10 Upstream Bugs)
+### Held-Out Real OSS Evaluation: PatchPilot vs. Single-Shot Baseline (15 Unseen Commits, Full-Suite Verified)
+
+`evals/oss_heldout_manifest.json` pins **15 brand-new real upstream bug-fix commits** across **10 previously unseen repositories** (**10 Python + 5 TypeScript/JavaScript**, zero repo/commit overlap with earlier development manifests). Commit dates: **1× `2025-10`, 12× `2026`, 2× `2027-01-01`** (**15/15 post-2025-10-01**).
+
+Every entry passed a mandatory zero-network Docker pre-validation gate (`evals/heldout_benchmark.py --validate`): `base_commit` + upstream test fails targeted `test_command` (`exit != 0`), and applying the upstream `fix_commit` passes **both** targeted `test_command` **and** `regression_command` (`exit == 0`). Both arms ran **once** on the **exact shipped code** with **no tuning**, pinned to the **exact same model (`gemini/gemini-3.5-flash-lite`)** with no fallback mismatch (`evals/results/heldout_benchmark_v1.json`).
+
+| Arm (Pinned `gemini-3.5-flash-lite`) | Full-Suite Solved | 95% Wilson CI | Targeted Passed | Regressions Caught | Median Latency | Avg Tokens | Avg Cost (ref.) |
+| --- | :---: | :---: | :---: | :---: | ---: | ---: | ---: |
+| **Single-Shot Baseline** (oracle primary file, no retries/tools) | **`8/15 (53.3%)`** | `[30.1%, 75.2%]` | `8/15 (53.3%)` | `0` | **`4.53s`** | **`3,531`** | **`$0.000454`** |
+| **Full PatchPilot** (retrieve → investigate → anchored patch + Stage 2 regression) | `6/15 (40.0%)` | `[19.8%, 64.3%]` | `6/15 (40.0%)` | `0` | `28.49s` | `17,918` | `$0.002144` |
+
+| ID | Repo | Lang | Date | Regression Scope | Single-Shot | PatchPilot | PatchPilot Reason (if failed) |
+| --- | --- | :---: | :---: | --- | :---: | :---: | --- |
+| `ho_py_01_iniconfig_newlines` | `pytest-dev/iniconfig` | Py | `2026-11-11` | `full_suite` | ✗ (`48.96s`) | ✗ (`3` att, `56.66s`) | `MAX_RETRIES_EXCEEDED` |
+| `ho_py_02_idna_codec` | `kjd/idna` | Py | `2026-11-27` | `all_stdlib_tests` | **✓** (`9.18s`) | ✗ (`3` att, `59.07s`) | `MAX_RETRIES_EXCEEDED` |
+| `ho_py_03_schema_custom_err` | `keleshev/schema` | Py | `2026-06-15` | `full_suite` | ✗ (`2.16s`) | ✗ (`3` att, `61.82s`) | `MAX_RETRIES_EXCEEDED` |
+| `ho_py_04_schema_typeerr` | `keleshev/schema` | Py | `2026-06-13` | `full_suite` | ✗ (`5.11s`) | **✓** (`1` att, `15.09s`) | — |
+| `ho_py_05_tabulate_esc` | `astanin/python-tabulate` | Py | `2026-12-31` | `full_suite_minus_2_osc_wrap` | ✗ (`patch_apply_error`) | ✗ (`3` att, `36.05s`) | `MAX_RETRIES_EXCEEDED` |
+| `ho_py_06_tabulate_floatfmt` | `astanin/python-tabulate` | Py | `2026-12-31` | `full_suite_minus_2_osc_wrap` | ✗ (`patch_apply_error`) | ✗ (`3` att, `28.02s`) | `PATCH_FAILED` (anchor not found) |
+| `ho_py_07_pycparser_octal` | `eliben/pycparser` | Py | `2027-01-01` | `full_suite_minus_8_cpp_tests` | ✗ (`patch_apply_error`) | ✗ (`3` att, `56.74s`) | `PATCH_FAILED` (anchor not found) |
+| `ho_py_08_pycparser_alignas` | `eliben/pycparser` | Py | `2027-01-01` | `full_suite_minus_8_cpp_tests` | ✗ (`patch_apply_error`) | ✗ (`3` att, `26.17s`) | `PATCH_FAILED` (anchor not found) |
+| `ho_py_09_validators_iban` | `python-validators/validators` | Py | `2026-10-22` | `full_tests_dir_minus_eth_address` | **✓** (`4.18s`) | **✓** (`1` att, `18.23s`) | — |
+| `ho_py_10_validators_uri` | `python-validators/validators` | Py | `2026-10-22` | `full_tests_dir_minus_eth_address` | **✓** (`4.53s`) | **✓** (`1` att, `18.96s`) | — |
+| `ho_ts_01_knitwork_aug` | `unjs/knitwork` | TS | `2025-10-05` | `full_suite` | **✓** (`8.50s`) | **✓** (`1` att, `20.45s`) | — |
+| `ho_ts_02_stdenv_kiro` | `unjs/std-env` | TS | `2026-07-07` | `full_suite` | **✓** (`4.46s`) | **✓** (`1` att, `18.62s`) | — |
+| `ho_ts_03_hookable_copy` | `unjs/hookable` | TS | `2026-09-17` | `unit_tests (no bundle test)` | **✓** (`4.31s`) | ✗ (`3` att, `43.83s`) | `MAX_RETRIES_EXCEEDED` |
+| `ho_ts_04_hookable_thenable` | `unjs/hookable` | TS | `2026-04-14` | `unit_tests (no bundle test)` | **✓** (`4.45s`) | ✗ (`3` att, `30.78s`) | `PATCH_FAILED` (wrong file / anchor) |
+| `ho_ts_05_ohash_diff` | `unjs/ohash` | TS | `2026-08-14` | `utils_and_crypto_tests` | **✓** (`5.18s`) | **✓** (`2` att, `28.49s`) | — |
+
+**Blunt takeaway (why this matters):** On this 15-bug unseen sample with `gemini-3.5-flash-lite`, **Single-Shot Baseline (`8/15`, 53.3%) outperformed Full PatchPilot (`6/15`, 40.0%)** while using **5× fewer tokens (`3,531` vs `17,918`)** and **6.3× less latency (`4.53s` vs `28.49s`)**. The confidence intervals overlap strongly (`[30.1%, 75.2%]` vs `[19.8%, 64.3%]`), and the baseline also got the oracle primary source file path without line-number prefix overhead (Single-Shot won `idna_codec`, `hookable_copy`, and `hookable_thenable`; PatchPilot won `schema_typeerr`). Note also that **4/7** Single-Shot misses and **4/9** PatchPilot misses were anchored-edit formatting/matching failures rather than logic failures. This result directly reinforces PatchPilot's primary value proposition: **verify and gate AI-generated patches before merge (`patchpilot grade-patch`)** inside an isolated sandbox rather than assuming an agent loop always beats a direct prompt.
+
+---
+
+### Archived Development Benchmarks (Iteration Sets)
+
+The tables below were used during development iterations (single-test-file verification, no baseline arm, and iterated against the 10 Python bugs).
+
+#### Development Real Open-Source Python Benchmark (10 Upstream Bugs)
 
 `evals/oss_manifest.json` pins **10 real historical bug-fix commits** across 5 pure-Python open-source repositories (`pallets/click`, `pypa/packaging`, `more-itertools/more-itertools`, `hukkin/tomli`, `mahmoud/boltons`). Every entry passed a Docker pre-validation gate (`evals/oss_benchmark.py --validate`): overlaying only the upstream regression test onto `base_commit` fails (`exit 1`) inside `patchpilot-sandbox:py313` (`network_disabled=True`) and passes (`exit 0`) with the upstream fix diff applied.
 
@@ -130,7 +176,7 @@ cd apps/web && npm ci && npm run dev
 | `oss_09` | `mahmoud/boltons` | [`2873144d`](https://github.com/mahmoud/boltons/commit/2873144dc5646331e9466893424fd7b42334d25e) | `MAX_RETRIES_EXCEEDED` | — | 3 | 3 | `scoped_exact:3` | 42.84s | `$0.003064` | Reached max patch retries (3) |
 | `oss_10` | `pallets/click` | [`c53d3732`](https://github.com/pallets/click/commit/c53d3732b98c764932e146c007146ad402acb229) | `MAX_RETRIES_EXCEEDED` | — | 3 | 1 | `scoped_exact:1` | 50.23s | `$0.002755` | Reached max patch retries (3) |
 
-### Real Open-Source TypeScript/JavaScript Benchmark (6 Upstream Bugs)
+#### Development Real Open-Source TypeScript/JavaScript Benchmark (6 Upstream Bugs)
 
 `evals/oss_ts_manifest.json` pins **6 real historical bug-fix commits** across 4 TS/JS repositories (`unjs/pathe`, `unjs/ufo`, `unjs/defu`, `ai/nanoid`) using `vitest` and `node --test`, pre-validated inside `patchpilot-sandbox:node22` (`network_mode="none"`).
 
@@ -145,7 +191,7 @@ cd apps/web && npm ci && npm run dev
 | `ts_05` | `unjs/defu` | `vitest` | [`3942bfbb`](https://github.com/unjs/defu/commit/3942bfbbcaa72084bd4284846c83bd61ed7c8b29) | `MAX_RETRIES_EXCEEDED` | — | 3 | 92.02 | 0 | `scoped_exact:3` | 18.27s | `$0.002173` | Reached max patch retries (3) |
 | `ts_06` | `ai/nanoid` | `node --test` | [`0b2cec58`](https://github.com/ai/nanoid/commit/0b2cec58ffd5ddc45978bf75a3bab46f53c76128) | **`READY_FOR_PR`** | — | 3 | 62.08 | 1 | `scoped_exact:3` | 70.30s | `$0.003141` | `index.js` · audit skipped (Groq `429` TPD cap) |
 
-### Synthetic Unit Fixtures (20 Fixtures, Local Docker)
+#### Synthetic Unit Fixtures (20 Fixtures, Local Docker)
 
 `evals/dataset/` (`sample_bug_01`–`sample_bug_20`) holds 20 **synthetic stdlib-only unit fixtures** (19 reproducible bugs + 1 stale-trace unreproducible fixture `sample_bug_19` + 1 prompt-injection fixture `sample_bug_20`) used for regression testing routing, retry, and guard behavior (`evals/results/baseline_flash_lite.jsonl`, `routed_gemini.jsonl`, `routed_groq.jsonl`).
 
@@ -157,14 +203,11 @@ cd apps/web && npm ci && npm run dev
 
 ### Honest Methodological Limitations
 
-These numbers are **development benchmarks**, not an independent leaderboard claim:
-- **No single-shot baseline yet:** Results are not yet compared side-by-side against a naive single-shot LLM prompt over the same commits and budgets.
-- **Iterated on the same 10 Python bugs:** Iterations 1–4 tuned retrieval, prompting, and patching against `evals/oss_manifest.json` rather than a held-out split.
-- **Single-test-file verification:** The OSS manifests verify the targeted upstream regression test file, not every repository's full test suite (so regression safety outside that file is not measured by those tables).
-- **Free-tier fallback models:** During both OSS runs, `gemini-3.8-flash` hit `429` limits and Groq `openai/gpt-oss-120b` hit its `200K` TPD cap mid-run, leaving `gemini-3.5-flash-lite` to generate most patches.
-- **Small synthetic guard sample:** Only `sample_bug_19` tests unreproducible abort in the 20-fixture suite, so statistical false-positive PR rates are not claimed from `n=1`.
-
-Held-out split, full-suite verification, and single-shot baseline evaluation are planned next.
+- **Oracle file hint in Single-Shot arm:** In the held-out comparison above, Single-Shot received the known primary source file path directly from the commit metadata, whereas PatchPilot discovered files via retrieval + `investigate` (which misled `ho_ts_04_hookable_thenable` into `src/hookable.ts` instead of `src/utils.ts`). Both arms still used the exact same model (`gemini-3.5-flash-lite`), sandbox, anchor applier, and full-suite regression verification.
+- **Sample size (`n=15`):** Wilson 95% intervals overlap (`[30.1%, 75.2%]` vs `[19.8%, 64.3%]`); a larger held-out set and stronger frontier model (non-free-tier) are needed for tighter bounds.
+- **Partial suite scopes on repos with optional/external binaries:** 8 of 15 held-out entries ran an unmodified full suite (`full_suite` / `unit_tests`), while 7 excluded optional-dependency or external-binary tests (`eth_address`, `cpp`, `hypothesis`, 2 pre-existing `osc_wrap`, `ohash` dist self-import), noted explicitly in `regression_scope`.
+- **Archived dev sets:** `oss_manifest.json` (10 Python) and `oss_ts_manifest.json` (6 TS/JS) verify targeted test files only and had no baseline arm.
+- **Small synthetic guard sample:** Only `sample_bug_19` tests unreproducible abort in the 20-fixture synthetic suite, so statistical false-positive PR rates are not claimed from `n=1`.
 
 ---
 

@@ -1,0 +1,595 @@
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from agent.auditor import audit_patch
+from agent.languages import (
+    LanguageAdapter,
+    detect_language,
+    get_language_adapter,
+    validate_test_command,
+)
+from agent.patcher import build_unified_diff
+from agent.policy import (
+    LoadedPolicy,
+    RepoPolicy,
+    is_policy_file,
+    load_policy_from_workspace,
+    matches_any_glob,
+    normalize_policy_path,
+)
+from agent.risk_gate import assess_patch_risk
+from agent.router import StructuredLLMClient
+from agent.schemas import (
+    AuditVerdict,
+    FailureReport,
+    LLMUsageRecord,
+    ProofBundle,
+    ReproductionResult,
+    RiskAssessment,
+    RiskLevel,
+    VerificationResult,
+)
+from integrations.proof_bundle import build_proof_bundle
+from sandbox.base import SandboxPathError, SandboxProvider
+from sandbox.docker_impl import validate_relative_path
+
+GradeVerdict = Literal["SAFE_TO_MERGE", "NEEDS_APPROVAL", "REJECTED"]
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+class ExternalPatchError(ValueError):
+    """Raised when an external unified diff fails tamper, policy, or apply checks."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class _ParsedHunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ParsedFileDiff:
+    old_path: str
+    new_path: str
+    hunks: tuple[_ParsedHunk, ...]
+
+
+class GradeResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    verdict: GradeVerdict
+    status: str
+    reasons: list[str] = Field(default_factory=list)
+    targeted_passed: bool
+    regression_passed: bool | None = None
+    files_touched: list[str] = Field(default_factory=list)
+    risk_assessment: RiskAssessment | None = None
+    audit_verdict: AuditVerdict | None = None
+    proof_bundle: ProofBundle | None = None
+
+
+def _strip_diff_prefix(raw: str) -> str:
+    cleaned = raw.strip().split("\t", 1)[0]
+    if cleaned == "/dev/null":
+        return cleaned
+    if cleaned.startswith(("a/", "b/")):
+        return cleaned[2:]
+    return cleaned
+
+
+def _parse_unified_diff(patch_diff: str) -> list[_ParsedFileDiff]:
+    text = patch_diff.replace("\r\n", "\n")
+    raw_lines = text.splitlines()
+    files: list[_ParsedFileDiff] = []
+    idx = 0
+    total = len(raw_lines)
+
+    while idx < total:
+        line = raw_lines[idx]
+        if not line.startswith("--- "):
+            idx += 1
+            continue
+        if idx + 1 >= total or not raw_lines[idx + 1].startswith("+++ "):
+            raise ExternalPatchError("PATCH_APPLY_FAILED", "Malformed unified diff header")
+        old_path = _strip_diff_prefix(raw_lines[idx][4:])
+        new_path = _strip_diff_prefix(raw_lines[idx + 1][4:])
+        idx += 2
+
+        hunks: list[_ParsedHunk] = []
+        while idx < total and raw_lines[idx].startswith("@@ "):
+            match = _HUNK_HEADER_RE.match(raw_lines[idx])
+            if match is None:
+                raise ExternalPatchError(
+                    "PATCH_APPLY_FAILED",
+                    f"Malformed hunk header: {raw_lines[idx]!r}",
+                )
+            old_start = int(match.group(1))
+            old_count = int(match.group(2)) if match.group(2) is not None else 1
+            new_start = int(match.group(3))
+            new_count = int(match.group(4)) if match.group(4) is not None else 1
+            idx += 1
+
+            hunk_lines: list[str] = []
+            old_seen = 0
+            new_seen = 0
+            while idx < total and (old_seen < old_count or new_seen < new_count):
+                hline = raw_lines[idx]
+                if hline.startswith("\\ No newline at end of file"):
+                    idx += 1
+                    continue
+                if hline.startswith(" "):
+                    hunk_lines.append(hline)
+                    old_seen += 1
+                    new_seen += 1
+                elif hline.startswith("-"):
+                    hunk_lines.append(hline)
+                    old_seen += 1
+                elif hline.startswith("+"):
+                    hunk_lines.append(hline)
+                    new_seen += 1
+                else:
+                    raise ExternalPatchError(
+                        "PATCH_APPLY_FAILED",
+                        f"Unexpected line inside hunk: {hline!r}",
+                    )
+                idx += 1
+            if old_seen != old_count or new_seen != new_count:
+                raise ExternalPatchError(
+                    "PATCH_APPLY_FAILED",
+                    f"Hunk line count mismatch for {new_path or old_path}",
+                )
+            # Consume optional trailing "\ No newline" marker.
+            while idx < total and raw_lines[idx].startswith("\\ No newline at end of file"):
+                idx += 1
+            hunks.append(
+                _ParsedHunk(
+                    old_start=old_start,
+                    old_count=old_count,
+                    new_start=new_start,
+                    new_count=new_count,
+                    lines=tuple(hunk_lines),
+                )
+            )
+        files.append(_ParsedFileDiff(old_path=old_path, new_path=new_path, hunks=tuple(hunks)))
+
+    if not files:
+        raise ExternalPatchError(
+            "PATCH_APPLY_FAILED", "Unified diff contains no valid file patches"
+        )
+    return files
+
+
+def _validate_target_path(
+    raw_path: str,
+    adapter: LanguageAdapter,
+    policy: RepoPolicy,
+) -> str:
+    try:
+        rel_path = validate_relative_path(raw_path)
+    except SandboxPathError as exc:
+        raise ExternalPatchError(
+            "TAMPER_DETECTED", f"Unsafe path traversal in external diff: {raw_path!r}"
+        ) from exc
+
+    normalized = normalize_policy_path(rel_path.as_posix())
+    if is_policy_file(normalized):
+        raise ExternalPatchError(
+            "TAMPER_DETECTED",
+            f"Refusing external edit to policy file: {normalized}",
+        )
+    if adapter.is_test_file(normalized):
+        raise ExternalPatchError(
+            "TAMPER_DETECTED",
+            f"Refusing external edit to test file: {normalized}",
+        )
+    if adapter.is_protected_config(normalized):
+        raise ExternalPatchError(
+            "TAMPER_DETECTED",
+            f"Refusing external edit to protected config file: {normalized}",
+        )
+    if policy.forbidden_paths:
+        matched = matches_any_glob(normalized, policy.forbidden_paths)
+        if matched is not None:
+            raise ExternalPatchError(
+                "POLICY_VIOLATION",
+                f"External diff touches forbidden path {normalized} (matched {matched})",
+            )
+    return normalized
+
+
+def _apply_hunks(original: str, hunks: Sequence[_ParsedHunk], path: str) -> str:
+    orig_lines = original.splitlines(keepends=True)
+    had_trailing_newline = original.endswith("\n")
+    newline = "\r\n" if "\r\n" in original else "\n"
+    result_lines: list[str] = []
+    cursor = 0
+
+    for hunk in hunks:
+        start_idx = max(0, hunk.old_start - 1) if hunk.old_count > 0 else hunk.old_start
+        if start_idx < cursor or start_idx > len(orig_lines):
+            raise ExternalPatchError(
+                "PATCH_APPLY_FAILED",
+                f"Hunk out of bounds at line {hunk.old_start} in {path}",
+            )
+        result_lines.extend(orig_lines[cursor:start_idx])
+        pos = start_idx
+        for hline in hunk.lines:
+            prefix = hline[0]
+            body = hline[1:]
+            if prefix in (" ", "-"):
+                if pos >= len(orig_lines):
+                    raise ExternalPatchError(
+                        "PATCH_APPLY_FAILED",
+                        f"Hunk context exceeded EOF in {path}",
+                    )
+                actual = orig_lines[pos].rstrip("\r\n")
+                if actual != body:
+                    raise ExternalPatchError(
+                        "PATCH_APPLY_FAILED",
+                        f"Context mismatch at line {pos + 1} in {path}: "
+                        f"expected {body!r}, found {actual!r}",
+                    )
+                if prefix == " ":
+                    result_lines.append(orig_lines[pos])
+                pos += 1
+            elif prefix == "+":
+                result_lines.append(body + newline)
+        cursor = pos
+
+    result_lines.extend(orig_lines[cursor:])
+    updated = "".join(result_lines)
+    if (
+        not had_trailing_newline
+        and updated.endswith(newline)
+        and hunks
+        and hunks[-1].old_start + hunks[-1].old_count - 1 < len(orig_lines)
+    ):
+        updated = updated[: -len(newline)]
+    return updated
+
+
+def apply_external_unified_diff(
+    workspace_files: Mapping[str, str],
+    patch_diff: str,
+    adapter: LanguageAdapter,
+    policy: RepoPolicy,
+) -> tuple[dict[str, str], str, list[str]]:
+    """Validate and apply a unified diff strictly in memory."""
+    parsed_files = _parse_unified_diff(patch_diff)
+    patched_files: dict[str, str] = {}
+    touched: list[str] = []
+
+    for fdiff in parsed_files:
+        if fdiff.new_path == "/dev/null":
+            target = _validate_target_path(fdiff.old_path, adapter, policy)
+            raise ExternalPatchError(
+                "POLICY_VIOLATION",
+                f"Refusing file deletion in external diff: {target}",
+            )
+        if fdiff.old_path == "/dev/null":
+            target = _validate_target_path(fdiff.new_path, adapter, policy)
+            raise ExternalPatchError(
+                "POLICY_VIOLATION",
+                f"Refusing new file creation in external diff: {target}",
+            )
+        old_target = _validate_target_path(fdiff.old_path, adapter, policy)
+        new_target = _validate_target_path(fdiff.new_path, adapter, policy)
+        if old_target != new_target:
+            raise ExternalPatchError(
+                "POLICY_VIOLATION",
+                f"Refusing file rename in external diff: {old_target} -> {new_target}",
+            )
+        if old_target not in workspace_files:
+            raise ExternalPatchError(
+                "PATCH_APPLY_FAILED",
+                f"Target file not found in workspace: {old_target}",
+            )
+        base_content = patched_files.get(old_target, workspace_files[old_target])
+        patched_files[old_target] = _apply_hunks(base_content, fdiff.hunks, old_target)
+        if old_target not in touched:
+            touched.append(old_target)
+
+    if len(touched) > policy.max_files_touched:
+        raise ExternalPatchError(
+            "POLICY_VIOLATION",
+            f"External diff touches {len(touched)} files (> {policy.max_files_touched} limit)",
+        )
+
+    canonical_diff = build_unified_diff(workspace_files, patched_files)
+    lines_changed = sum(
+        1
+        for line in canonical_diff.splitlines()
+        if line.startswith(("+", "-")) and not line.startswith(("+++ ", "--- "))
+    )
+    if lines_changed > policy.max_lines_changed:
+        raise ExternalPatchError(
+            "POLICY_VIOLATION",
+            f"External diff changes {lines_changed} lines (> {policy.max_lines_changed} limit)",
+        )
+
+    return patched_files, canonical_diff, sorted(touched)
+
+
+def grade_external_patch(
+    *,
+    workspace_files: Mapping[str, str],
+    patch_diff: str,
+    test_command: Sequence[str] | str,
+    regression_command: Sequence[str] | str | None = None,
+    sandbox: SandboxProvider,
+    sandbox_provider_name: str = "docker",
+    policy_override: LoadedPolicy | None = None,
+    router: StructuredLLMClient | None = None,
+    flaky_check: bool = True,
+    signing_private_key: str | None = None,
+    timeout_seconds: int = 60,
+    max_steps: int = 6,
+    network_disabled: bool = True,
+) -> GradeResult:
+    """Deterministically verify, audit, risk-gate, and seal an external patch diff."""
+    started = time.monotonic()
+    test_cmd = (
+        validate_test_command(test_command)
+        if isinstance(test_command, str)
+        else validate_test_command(" ".join(test_command))
+    )
+    loaded_policy = policy_override or load_policy_from_workspace(workspace_files)
+    reg_cmd: list[str] | None = None
+    if regression_command is not None:
+        reg_text = (
+            regression_command
+            if isinstance(regression_command, str)
+            else " ".join(regression_command)
+        )
+        if reg_text.strip():
+            reg_cmd = validate_test_command(reg_text)
+    elif loaded_policy.policy.regression_command:
+        reg_cmd = validate_test_command(loaded_policy.policy.regression_command)
+
+    lang = detect_language(workspace_files, test_cmd)
+    adapter = get_language_adapter(lang)
+
+    # 1. Validate & apply external diff strictly BEFORE running untrusted patched code.
+    try:
+        patched_files, canonical_diff, files_touched = apply_external_unified_diff(
+            workspace_files,
+            patch_diff,
+            adapter,
+            loaded_policy.policy,
+        )
+    except ExternalPatchError as exc:
+        return GradeResult(
+            verdict="REJECTED",
+            status=exc.code,
+            reasons=[str(exc)],
+            targeted_passed=False,
+            regression_passed=None,
+        )
+
+    # 2. Reproduce baseline bug (and optional double-reproduce flaky guard).
+    repro_1 = sandbox.run(workspace_files, test_cmd, timeout_seconds=timeout_seconds)
+    if repro_1.timed_out or repro_1.exit_code == 0:
+        reason = (
+            "Baseline test command timed out during reproduction"
+            if repro_1.timed_out
+            else "Baseline test command already passes; refusing to grade patch without failure"
+        )
+        return GradeResult(
+            verdict="REJECTED",
+            status="REPRODUCTION_FAILED",
+            reasons=[reason],
+            targeted_passed=False,
+            regression_passed=None,
+            files_touched=files_touched,
+        )
+
+    flaky_checks_passed = 1
+    required_checks = 2 if (flaky_check or loaded_policy.policy.flaky_check_runs >= 2) else 1
+    if required_checks >= 2:
+        repro_2 = sandbox.run(workspace_files, test_cmd, timeout_seconds=timeout_seconds)
+        if repro_2.timed_out or repro_2.exit_code == 0:
+            return GradeResult(
+                verdict="REJECTED",
+                status="FLAKY_TEST",
+                reasons=["Baseline test did not fail consistently on 2nd run (flaky)"],
+                targeted_passed=False,
+                regression_passed=None,
+                files_touched=files_touched,
+            )
+        flaky_checks_passed = 2
+
+    effective_net_disabled = (
+        repro_1.network_disabled if repro_1.network_disabled is not None else network_disabled
+    )
+    reproduction = ReproductionResult(
+        reproduced=True,
+        exit_code=repro_1.exit_code,
+        matched_exception=True,
+        matched_test_id=True,
+        stdout=repro_1.stdout,
+        stderr=repro_1.stderr,
+        timed_out=False,
+        reason="Baseline failure reproduced",
+        flaky_checks_passed=flaky_checks_passed,
+        deps_installed=list(repro_1.deps_installed) if repro_1.deps_installed else None,
+        deps_skipped=list(repro_1.deps_skipped) if repro_1.deps_skipped else None,
+        deps_binary_only=repro_1.deps_binary_only,
+        language=repro_1.language or lang,
+        network_disabled=effective_net_disabled,
+        isolation_mode=repro_1.isolation_mode,
+    )
+
+    # 3. Verify targeted test + optional full-suite regression command on patched workspace.
+    merged_workspace = dict(workspace_files)
+    merged_workspace.update(patched_files)
+    verify_res = sandbox.run(merged_workspace, test_cmd, timeout_seconds=timeout_seconds)
+    targeted_passed = verify_res.exit_code == 0 and not verify_res.timed_out
+
+    regression_passed: bool | None = None
+    reg_exit: int | None = None
+    reg_stdout = ""
+    reg_stderr = ""
+    reg_timed_out = False
+    regression_failed = False
+
+    if targeted_passed and reg_cmd is not None:
+        if reg_cmd == test_cmd:
+            regression_passed = True
+            reg_exit = 0
+        else:
+            reg_res = sandbox.run(merged_workspace, reg_cmd, timeout_seconds=timeout_seconds)
+            reg_exit = reg_res.exit_code
+            reg_stdout = reg_res.stdout
+            reg_stderr = reg_res.stderr
+            reg_timed_out = reg_res.timed_out
+            regression_passed = reg_res.exit_code == 0 and not reg_res.timed_out
+            regression_failed = not regression_passed
+
+    overall_passed = targeted_passed and (regression_passed is not False)
+    verification = VerificationResult(
+        passed=overall_passed,
+        exit_code=verify_res.exit_code,
+        stdout=verify_res.stdout,
+        stderr=verify_res.stderr,
+        timed_out=verify_res.timed_out,
+        regression_passed=regression_passed,
+        regression_command=reg_cmd,
+        regression_exit_code=reg_exit,
+        regression_stdout=reg_stdout,
+        regression_stderr=reg_stderr,
+        regression_timed_out=reg_timed_out,
+        regression_failed=regression_failed,
+    )
+
+    # 4. Optional independent cross-model audit + deterministic risk gate.
+    usage: list[LLMUsageRecord] = []
+    if router is not None and loaded_policy.policy.enable_cross_model_audit:
+        report = FailureReport(
+            fixture_id="external_patch",
+            raw_trace=(repro_1.stdout + "\n" + repro_1.stderr).strip(),
+            test_command=test_cmd,
+        )
+        audit_verdict, audit_usage = audit_patch(
+            router=router,
+            report=report,
+            triage=None,
+            reproduction=reproduction,
+            unified_diff=canonical_diff,
+            usage=usage,
+            language_name=adapter.display_name,
+        )
+        if audit_usage is not None:
+            usage.append(audit_usage)
+    else:
+        skip_reason = (
+            "Cross-model audit disabled by policy"
+            if not loaded_policy.policy.enable_cross_model_audit
+            else "No LLM auditor configured for grade-patch"
+        )
+        audit_verdict = AuditVerdict(
+            approved=True,
+            severity="LOW",
+            findings=[],
+            auditor_provider="none",
+            auditor_model="none",
+            skipped=True,
+            skip_reason=skip_reason,
+        )
+
+    risk = assess_patch_risk(
+        canonical_diff,
+        files_touched,
+        policy=loaded_policy.policy,
+        policy_warnings=loaded_policy.warnings,
+        audit_verdict=audit_verdict,
+    )
+    bundle = build_proof_bundle(
+        repro_command=test_cmd,
+        verify_command=test_cmd,
+        reproduction=reproduction,
+        verification=verification,
+        unified_diff=canonical_diff,
+        loaded_policy=loaded_policy,
+        risk_assessment=risk,
+        audit_verdict=audit_verdict,
+        steps_used=max_steps,
+        max_steps=max_steps,
+        patch_attempts=1,
+        elapsed_seconds=max(0.0, time.monotonic() - started),
+        usage=usage,
+        sandbox_provider=sandbox_provider_name,
+        network_disabled=effective_net_disabled,
+        signing_private_key=signing_private_key,
+    )
+
+    if not targeted_passed:
+        return GradeResult(
+            verdict="REJECTED",
+            status="VERIFICATION_FAILED",
+            reasons=[
+                f"Targeted test failed (exit={verify_res.exit_code}, "
+                f"timed_out={verify_res.timed_out})"
+            ],
+            targeted_passed=False,
+            regression_passed=None,
+            files_touched=files_touched,
+            risk_assessment=risk,
+            audit_verdict=audit_verdict,
+            proof_bundle=bundle,
+        )
+
+    if regression_failed:
+        return GradeResult(
+            verdict="REJECTED",
+            status="REGRESSION_FAILED",
+            reasons=[
+                f"Targeted test passed, but full-suite regression failed "
+                f"(exit={reg_exit}, timed_out={reg_timed_out})"
+            ],
+            targeted_passed=True,
+            regression_passed=False,
+            files_touched=files_touched,
+            risk_assessment=risk,
+            audit_verdict=audit_verdict,
+            proof_bundle=bundle,
+        )
+
+    if risk.level == RiskLevel.HIGH:
+        return GradeResult(
+            verdict="NEEDS_APPROVAL",
+            status="NEEDS_APPROVAL",
+            reasons=list(risk.reasons),
+            targeted_passed=True,
+            regression_passed=regression_passed,
+            files_touched=files_touched,
+            risk_assessment=risk,
+            audit_verdict=audit_verdict,
+            proof_bundle=bundle,
+        )
+
+    return GradeResult(
+        verdict="SAFE_TO_MERGE",
+        status="SAFE_TO_MERGE",
+        reasons=[],
+        targeted_passed=True,
+        regression_passed=regression_passed,
+        files_touched=files_touched,
+        risk_assessment=risk,
+        audit_verdict=audit_verdict,
+        proof_bundle=bundle,
+    )

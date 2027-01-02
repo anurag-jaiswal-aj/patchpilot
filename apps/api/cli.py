@@ -7,7 +7,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from agent.grader import grade_external_patch
 from agent.graph import BudgetConfig, run_remediation
+from agent.languages import validate_test_command
 from agent.router import LLMRouter
 from agent.schemas import FailureReport, ProofBundle, RunStatus
 from agent.workspace import capture_failure_trace, load_workspace
@@ -97,6 +99,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Custom test command (e.g. 'pytest -q -m \"not slow\"').",
+    )
+    parser.add_argument(
+        "--regression-command",
+        type=str,
+        default=None,
+        help="Optional full-suite regression command run after targeted test passes.",
     )
     parser.add_argument(
         "--write-patch",
@@ -282,10 +290,145 @@ def _run_verify_proof(argv: Sequence[str]) -> int:
     return 0
 
 
+def _run_grade_patch(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="patchpilot grade-patch",
+        description=(
+            "Verify, tamper-check, risk-gate, and seal a ProofBundle for any external patch diff."
+        ),
+    )
+    parser.add_argument("--repo", type=Path, required=True, help="Target repository directory.")
+    parser.add_argument(
+        "--diff",
+        type=str,
+        required=True,
+        help="Path to unified diff file, or '-' to read from stdin.",
+    )
+    parser.add_argument(
+        "--test-cmd",
+        type=str,
+        required=True,
+        help="Targeted failing test command (e.g. 'pytest -q tests/test_foo.py').",
+    )
+    parser.add_argument(
+        "--regression-cmd",
+        type=str,
+        default=None,
+        help="Optional full-suite regression command run after targeted test passes.",
+    )
+    parser.add_argument(
+        "--out-proof",
+        type=Path,
+        default=None,
+        help="Optional output path to write the sealed ProofBundle JSON.",
+    )
+    parser.add_argument(
+        "--sandbox",
+        choices=("docker", "e2b", "vercel", "ci_runner"),
+        default=None,
+        help="Override SANDBOX_PROVIDER for grading.",
+    )
+    parser.add_argument(
+        "--no-flaky-check",
+        action="store_true",
+        help="Run baseline reproduction once instead of twice.",
+    )
+    parser.add_argument(
+        "--allow-host-exec",
+        action="store_true",
+        help="Explicit opt-in for ci_runner outside GitHub Actions (testing only).",
+    )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="Run optional cross-model LLM diff audit when API keys are configured.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit GradeResult JSON.")
+    args = parser.parse_args(argv)
+
+    if args.diff == "-":
+        patch_diff = sys.stdin.read()
+    else:
+        diff_path = Path(args.diff)
+        if not diff_path.is_file():
+            print(f"Error: Diff file not found: {diff_path}", file=sys.stderr)
+            return 1
+        patch_diff = diff_path.read_text(encoding="utf-8")
+
+    try:
+        test_cmd = validate_test_command(args.test_cmd)
+        reg_cmd = validate_test_command(args.regression_cmd) if args.regression_cmd else None
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    settings = Settings()
+    if args.sandbox is not None:
+        settings = settings.model_copy(update={"sandbox_provider": args.sandbox})
+    sandbox = build_sandbox_provider(settings, allow_host_exec=bool(args.allow_host_exec))
+    if not sandbox.is_available():
+        print(
+            f"Error: Sandbox provider '{settings.sandbox_provider}' is not reachable/configured.",
+            file=sys.stderr,
+        )
+        return 1
+
+    loaded = load_workspace(args.repo)
+    audit_router: LLMRouter | None = None
+    if args.audit and (settings.gemini_api_key or settings.groq_api_key):
+        audit_router = LLMRouter(settings=settings)
+
+    result = grade_external_patch(
+        workspace_files=loaded.files,
+        patch_diff=patch_diff,
+        test_command=test_cmd,
+        regression_command=reg_cmd,
+        sandbox=sandbox,
+        sandbox_provider_name=settings.sandbox_provider,
+        router=audit_router,
+        flaky_check=not args.no_flaky_check,
+        signing_private_key=(
+            settings.patchpilot_signing_private_key.get_secret_value()
+            if settings.patchpilot_signing_private_key
+            else None
+        ),
+        timeout_seconds=settings.sandbox_timeout_seconds,
+        network_disabled=(settings.sandbox_provider != "ci_runner"),
+    )
+
+    if args.out_proof is not None and result.proof_bundle is not None:
+        out_path = args.out_proof.resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(result.proof_bundle.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(result.model_dump_json(indent=2))
+    else:
+        print(f"Verdict:  {result.verdict}")
+        print(f"Status:   {result.status}")
+        print(f"Targeted: {'PASS' if result.targeted_passed else 'FAIL'}")
+        if result.regression_passed is not None:
+            print(f"Regress:  {'PASS' if result.regression_passed else 'FAIL'}")
+        if result.files_touched:
+            print(f"Files:    {', '.join(result.files_touched)}")
+        for reason in result.reasons:
+            print(f"Reason:   {reason}")
+        if result.proof_bundle is not None:
+            print(f"ProofSHA: {result.proof_bundle.bundle_sha256}")
+
+    if result.verdict == "SAFE_TO_MERGE":
+        return 0
+    if result.verdict == "NEEDS_APPROVAL":
+        return 2
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "verify-proof":
         return _run_verify_proof(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "grade-patch":
+        return _run_grade_patch(raw_argv[1:])
     args = _parse_args(raw_argv)
     settings = Settings()
     if args.sandbox is not None:
@@ -320,6 +463,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.test_command is not None and not parsed_test_cmd:
         print("Error: --test-command must not be empty.", file=sys.stderr)
         return 2
+    parsed_reg_cmd = (
+        validate_test_command(args.regression_command) if args.regression_command else None
+    )
 
     verify_command: list[str] | None = parsed_test_cmd
     if args.fixture is not None:
@@ -373,6 +519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sandbox_provider=settings.sandbox_provider,
         network_disabled=(settings.sandbox_provider != "ci_runner"),
         verify_command=verify_command,
+        regression_command=parsed_reg_cmd,
         signing_private_key=(
             settings.patchpilot_signing_private_key.get_secret_value()
             if settings.patchpilot_signing_private_key

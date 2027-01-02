@@ -590,3 +590,77 @@ def test_custom_verify_command_overrides_default_in_verify_and_proof() -> None:
     assert sandbox.calls[-1][1] == custom_cmd
     assert result.proof_bundle is not None
     assert result.proof_bundle.verification.command == custom_cmd
+
+
+def test_stage_2_regression_failure_triggers_retry_and_passes_once_fixed() -> None:
+    targeted_cmd = ["pytest", "-q", "tests/test_billing.py"]
+    regression_cmd = ["pytest", "-q"]
+    reg_fail = ExecutionResult(
+        command=regression_cmd,
+        exit_code=1,
+        stdout="FAILED tests/test_tax.py::test_tax - AssertionError: tax broke\n",
+        stderr="",
+        timed_out=False,
+        duration_seconds=0.2,
+    )
+    reg_pass = ExecutionResult(
+        command=regression_cmd,
+        exit_code=0,
+        stdout="10 passed\n",
+        stderr="",
+        timed_out=False,
+        duration_seconds=0.2,
+    )
+    router = FakeRouter(
+        triage=_sample_triage(),
+        patches=[
+            PatchProposal(
+                rationale="Fix billing only (breaks tax)",
+                edits=[
+                    FileEdit(
+                        path="src/billing.py",
+                        updated_content="def total(x: int) -> int:\n    return x + 1\n",
+                    )
+                ],
+            ),
+            PatchProposal(
+                rationale="Fix billing while keeping tax intact",
+                edits=[
+                    FileEdit(
+                        path="src/billing.py",
+                        updated_content="def total(x: int) -> int:\n    return x + 2\n",
+                    )
+                ],
+            ),
+        ],
+    )
+    sandbox = FakeSandbox(
+        [
+            _repro_failure(),
+            _verify_pass(),
+            reg_fail,
+            _verify_pass(),
+            reg_pass,
+        ]
+    )
+
+    result = run_remediation(
+        report=_sample_report(),
+        workspace_files=_sample_files(),
+        router=router,
+        sandbox=sandbox,
+        verify_command=targeted_cmd,
+        regression_command=regression_cmd,
+    )
+    assert result.status == RunStatus.READY_FOR_PR
+    assert result.patch_attempts == 2
+    assert router.patch_calls == 2
+    # Attempt 2 prompt received the regression failure tail!
+    assert "Full-suite regression verification FAILED" in router.patch_prompts[1]
+    assert "test_tax" in router.patch_prompts[1]
+    assert result.verification is not None
+    assert result.verification.regression_passed is True
+    assert result.proof_bundle is not None
+    assert result.proof_bundle.reproduction.regression_passed is True
+    assert result.proof_bundle.reproduction.regression_command == regression_cmd
+    assert verify_proof_bundle(result.proof_bundle) is True

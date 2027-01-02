@@ -20,6 +20,10 @@ inputs:
     description: "Test command executed to capture, reproduce, and verify failures."
     required: false
     default: "pytest -q"
+  regression-command:
+    description: "Optional full-suite regression command run after targeted test-command passes."
+    required: false
+    default: ""
   failure-log:
     description: "Optional path to a saved pytest failure log. If omitted, test-command is run once inside the sandbox."
     required: false
@@ -115,6 +119,7 @@ runs:
         INPUT_GROQ_API_KEY: ${{ inputs.groq-api-key }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_TEST_COMMAND: ${{ inputs.test-command }}
+        INPUT_REGRESSION_COMMAND: ${{ inputs.regression-command }}
         INPUT_FAILURE_LOG: ${{ inputs.failure-log }}
         INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
         INPUT_FLAKY_CHECK: ${{ inputs.flaky-check }}

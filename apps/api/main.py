@@ -5,7 +5,6 @@ import hmac
 import json
 import logging
 import re
-import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -20,7 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
-from agent.languages import detect_language, get_language_adapter
+from agent.languages import (
+    detect_language,
+    get_language_adapter,
+    validate_test_command,
+)
 from agent.policy import load_policy_from_workspace
 from agent.router import LLMRouter, StructuredLLMClient
 from agent.schemas import (
@@ -69,8 +72,7 @@ from resilience import SlidingWindowRateLimiter
 from retrieval.embeddings import GeminiEmbeddingProvider
 from retrieval.hybrid import CodeRetriever, HybridCodeRetriever
 from retrieval.store import PgVectorRetrievalStore
-from sandbox.base import SandboxPathError, SandboxProvider
-from sandbox.docker_impl import validate_relative_path
+from sandbox.base import SandboxProvider
 from sandbox.factory import build_sandbox_provider
 
 logger = logging.getLogger(__name__)
@@ -78,23 +80,6 @@ logger = logging.getLogger(__name__)
 _DATASETS_ROOT = (REPO_ROOT / "evals" / "dataset").resolve()
 _SSE_TERMINAL_EVENTS = frozenset({"run.completed", "run.failed", "hitl.approved", "hitl.rejected"})
 _SSE_KEEPALIVE_SECONDS = 15.0
-_SHELL_META_CHARS = frozenset({";", "|", "&", "`", "$", "<", ">", "\n", "\r", "\x00"})
-_SAFE_PYTEST_BOOL_FLAGS = frozenset(
-    {
-        "-q",
-        "--quiet",
-        "-v",
-        "--verbose",
-        "-x",
-        "--exitfirst",
-        "-ra",
-        "-s",
-        "--no-header",
-        "--disable-warnings",
-        "--strict-markers",
-    }
-)
-_SAFE_TB_MODES = frozenset({"short", "line", "auto", "no", "long"})
 _ALLOWED_CORS_HEADERS = [
     "Authorization",
     "Content-Type",
@@ -123,140 +108,6 @@ def _extract_client_ip(request: Request, *, trust_proxy_headers: bool) -> str:
     return request.client.host if request.client else "unknown"
 
 
-_NODE_SAFE_FLAGS = frozenset(
-    {
-        "run",
-        "--ci",
-        "--no-install",
-        "--runInBand",
-        "--silent",
-        "--verbose",
-        "--bail",
-        "--no-coverage",
-    }
-)
-_NODE_BIN_COMMANDS = frozenset({"./node_modules/.bin/vitest", "./node_modules/.bin/jest"})
-
-
-def _validate_node_tokens(tokens: list[str]) -> list[str]:
-    if tokens[0] == "npm":
-        if tokens in (["npm", "test"], ["npm", "run", "test"]):
-            return tokens
-        raise ValueError("Only 'npm test' is allowed for npm test commands")
-
-    if tokens[0] == "npx":
-        idx = 1
-        if idx < len(tokens) and tokens[idx] == "--no-install":
-            idx += 1
-        if idx >= len(tokens) or tokens[idx] not in {"vitest", "jest"}:
-            raise ValueError("Only 'npx [--no-install] vitest|jest ...' commands are allowed")
-        rest = tokens[idx + 1 :]
-    elif tokens[0] in {"vitest", "jest"}:
-        tokens = ["npx", "--no-install", *tokens]
-        rest = tokens[3:]
-    elif tokens[0] in _NODE_BIN_COMMANDS:
-        rest = tokens[1:]
-    else:
-        raise ValueError("Disallowed Node test command")
-
-    idx = 0
-    while idx < len(rest):
-        token = rest[idx]
-        if token in _NODE_SAFE_FLAGS:
-            idx += 1
-            continue
-        if token in {"--reporter=verbose", "--reporter=basic", "--reporter=dot"}:
-            idx += 1
-            continue
-        if token in {"-t", "--testNamePattern"}:
-            if idx + 1 >= len(rest):
-                raise ValueError(f"Flag {token} requires an argument")
-            idx += 2
-            continue
-        if token.startswith("-"):
-            raise ValueError(f"Disallowed Node test flag: {token!r}")
-        try:
-            validate_relative_path(token)
-        except SandboxPathError as exc:
-            raise ValueError(f"Unsafe test path in test_command: {token!r}") from exc
-        idx += 1
-
-    return tokens
-
-
-def validate_test_command(raw: str) -> list[str]:
-    text = raw.strip()
-    if not text:
-        raise ValueError("test_command must not be empty")
-    if any(ch in _SHELL_META_CHARS for ch in text):
-        raise ValueError("test_command contains disallowed shell characters")
-    try:
-        tokens = shlex.split(text)
-    except ValueError as exc:
-        raise ValueError(f"Invalid test_command quoting: {exc}") from exc
-    if not tokens:
-        raise ValueError("test_command must not be empty")
-
-    if tokens[0] in {"npm", "npx", "vitest", "jest"} or tokens[0] in _NODE_BIN_COMMANDS:
-        return _validate_node_tokens(tokens)
-
-    if tokens[0] == "pytest":
-        args = tokens[1:]
-    elif (
-        tokens[0] in {"python", "python3"}
-        and len(tokens) >= 3
-        and tokens[1] == "-m"
-        and tokens[2] == "pytest"
-    ):
-        args = tokens[3:]
-    else:
-        raise ValueError(
-            "Only 'pytest', 'python -m pytest', 'npx [--no-install] vitest|jest', "
-            "or 'npm test' commands are allowed"
-        )
-
-    idx = 0
-    while idx < len(args):
-        token = args[idx]
-        if token in _SAFE_PYTEST_BOOL_FLAGS:
-            idx += 1
-            continue
-        if token.startswith("--tb="):
-            mode = token.split("=", 1)[1]
-            if mode not in _SAFE_TB_MODES:
-                raise ValueError(f"Disallowed --tb mode: {mode!r}")
-            idx += 1
-            continue
-        if token.startswith("--maxfail="):
-            value = token.split("=", 1)[1]
-            if not value.isdigit() or int(value) < 1:
-                raise ValueError(f"Invalid --maxfail value: {value!r}")
-            idx += 1
-            continue
-        if token in {"-k", "-m", "--maxfail"}:
-            if idx + 1 >= len(args):
-                raise ValueError(f"Flag {token} requires an argument")
-            val = args[idx + 1]
-            if token == "--maxfail" and (not val.isdigit() or int(val) < 1):
-                raise ValueError(f"Invalid --maxfail value: {val!r}")
-            idx += 2
-            continue
-        if token.startswith("-"):
-            raise ValueError(f"Disallowed pytest flag: {token!r}")
-
-        path_part = token.split("::", 1)[0]
-        try:
-            validate_relative_path(path_part)
-        except SandboxPathError as exc:
-            raise ValueError(f"Unsafe test path in test_command: {token!r}") from exc
-        idx += 1
-
-    return tokens
-
-
-validate_pytest_command = validate_test_command
-
-
 class CreateRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -264,6 +115,7 @@ class CreateRunRequest(BaseModel):
     repo_url: str | None = None
     ref: str | None = None
     test_command: str | None = None
+    regression_command: str | None = None
     hybrid: bool = False
     flaky_check: bool | None = None
     force: bool = False
@@ -574,6 +426,7 @@ def create_app(
         repo_url: str | None = None,
         ref: str | None = None,
         test_command: list[str] | None = None,
+        regression_command: list[str] | None = None,
         hybrid: bool = False,
         flaky_check: bool = False,
         force: bool = False,
@@ -717,6 +570,7 @@ def create_app(
                 sandbox_provider=run_settings.sandbox_provider,
                 network_disabled=(run_settings.sandbox_provider != "ci_runner"),
                 verify_command=effective_verify_command,
+                regression_command=regression_command,
                 signing_private_key=signing_key_val,
                 audit_skip_reason=audit_skip_reason,
                 dedup_check=_dedup_check,
@@ -1211,6 +1065,15 @@ def create_app(
                     status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
                 ) from exc
 
+        validated_reg_cmd: list[str] | None = None
+        if body.regression_command is not None and body.regression_command.strip():
+            try:
+                validated_reg_cmd = validate_test_command(body.regression_command)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+
         fixture_dir: Path | None = None
         repo_url: str | None = None
         validated_ref: str | None = None
@@ -1249,6 +1112,7 @@ def create_app(
                 repo_url=repo_url,
                 ref=validated_ref,
                 test_command=validated_cmd,
+                regression_command=validated_reg_cmd,
                 hybrid=body.hybrid,
                 flaky_check=effective_flaky_check,
                 force=body.force,

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shlex
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -15,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
+from agent.languages import validate_test_command
 from agent.policy import load_policy_from_workspace
 from agent.router import LLMRouter, StructuredLLMClient
 from agent.schemas import AgentRunResult, FailureReport, ProofBundle, RunStatus
@@ -48,6 +48,7 @@ class ActionInputs(BaseModel):
     groq_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
     test_command: str = "pytest -q"
+    regression_command: str = ""
     failure_log: str = ""
     base_branch: str = "main"
     flaky_check: bool = True
@@ -122,6 +123,7 @@ def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
         groq_api_key=SecretStr(groq_key) if groq_key else None,
         github_token=SecretStr(gh_token) if gh_token else None,
         test_command=(source.get("INPUT_TEST_COMMAND") or "pytest -q").strip() or "pytest -q",
+        regression_command=(source.get("INPUT_REGRESSION_COMMAND") or "").strip(),
         failure_log=(source.get("INPUT_FAILURE_LOG") or "").strip(),
         base_branch=resolve_base_branch(source),
         flaky_check=_parse_bool(source.get("INPUT_FLAKY_CHECK"), default=True),
@@ -374,9 +376,12 @@ def run_action(
     source = os.environ if env is None else env
     inputs = parse_action_inputs(source)
     working_dir = _resolve_working_dir(inputs.github_workspace, inputs.working_directory)
-    test_command = shlex.split(inputs.test_command)
-    if not test_command:
-        raise ValueError("test-command must not be empty")
+    test_command = validate_test_command(inputs.test_command)
+    regression_command = (
+        validate_test_command(inputs.regression_command)
+        if inputs.regression_command
+        else None
+    )
 
     settings_overrides: dict[str, object] = {
         "sandbox_provider": inputs.sandbox,
@@ -469,6 +474,7 @@ def run_action(
         sandbox_provider=inputs.sandbox,
         network_disabled=(inputs.sandbox != "ci_runner"),
         verify_command=test_command,
+        regression_command=regression_command,
         signing_private_key=(
             settings.patchpilot_signing_private_key.get_secret_value()
             if settings.patchpilot_signing_private_key

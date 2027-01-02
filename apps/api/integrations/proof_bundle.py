@@ -46,6 +46,8 @@ _OPTIONAL_REPRO_KEYS = (
     "deps_binary_only",
     "language",
     "isolation_mode",
+    "regression_command",
+    "regression_passed",
 )
 _EXCLUDED_HASH_KEYS = frozenset({"bundle_sha256", "signature"})
 
@@ -239,6 +241,8 @@ def build_proof_bundle(
         deps_binary_only=reproduction.deps_binary_only,
         language=reproduction.language,
         isolation_mode=reproduction.isolation_mode,
+        regression_command=verification.regression_command,
+        regression_passed=verification.regression_passed,
     )
     proof_verify = ProofVerification(
         command=list(verify_command),
@@ -322,6 +326,11 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
     net_label = "network=off" if repro.network_disabled else "network=on"
     iso_label = f", {repro.isolation_mode}" if repro.isolation_mode else ""
     lang_label = f", lang={repro.language}" if repro.language else ""
+    reg_label = (
+        ""
+        if repro.regression_passed is None
+        else f", regression={'PASS' if repro.regression_passed else 'FAIL'}"
+    )
     deps_lines: list[str] = []
     if repro.deps_installed:
         if repro.language == "node":
@@ -367,7 +376,7 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
             f"| Verification | `exit {verify.exit_code}` | "
             f"{len(verify.files_touched)} file(s), "
             f"`+{verify.lines_added}/-{verify.lines_deleted}`, "
-            f"diff `{verify.diff_sha256[:12]}` |"
+            f"diff `{verify.diff_sha256[:12]}`{reg_label} |"
         ),
         (
             f"| Policy & Risk | `{policy.risk_level.value}` | "
@@ -393,6 +402,11 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         f"- **Policy SHA-256:** `{policy.policy_sha256}`",
         f"- **Repro Command:** `{' '.join(repro.command)}`",
         f"- **Verify Command:** `{' '.join(verify.command)}`",
+        *(
+            [f"- **Regression Command:** `{' '.join(repro.regression_command)}`"]
+            if repro.regression_command
+            else []
+        ),
         *deps_lines,
         *attestation_lines,
         "",

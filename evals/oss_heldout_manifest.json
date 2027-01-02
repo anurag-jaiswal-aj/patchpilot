@@ -1,0 +1,458 @@
+[
+  {
+    "id": "ho_py_01_iniconfig_newlines",
+    "repo": "pytest-dev/iniconfig",
+    "language": "python",
+    "commit_date": "2026-11-11",
+    "pr_or_issue_url": "https://github.com/pytest-dev/iniconfig/commit/7b9a74c0e890f7e39083dfc5df155781e8e0dcc7",
+    "base_commit": "2502e28b194aa08825b2d52b7b089b3cd77df04f",
+    "fix_commit": "7b9a74c0e890f7e39083dfc5df155781e8e0dcc7",
+    "title": "Split INI data only on universal newlines, reject other separators",
+    "source_files": [
+      "src/iniconfig/_parse.py"
+    ],
+    "test_files": [
+      "testing/test_iniconfig.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "testing/test_iniconfig.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q"
+    ],
+    "regression_scope": "full_suite"
+  },
+  {
+    "id": "ho_py_02_idna_codec",
+    "repo": "kjd/idna",
+    "language": "python",
+    "commit_date": "2026-11-27",
+    "pr_or_issue_url": "https://github.com/kjd/idna/commit/8010970a08773bf640f9f1997cfe83696235fd75",
+    "base_commit": "d357725082245ff90f5cf8800a3fc297b1f2319a",
+    "fix_commit": "8010970a08773bf640f9f1997cfe83696235fd75",
+    "title": "Fix IncrementalEncoder upfront length bound and state mutation on error",
+    "source_files": [
+      "idna/codec.py"
+    ],
+    "test_files": [
+      "tests/test_idna_codec.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "tests/test_idna_codec.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "tests/test_idna.py",
+      "tests/test_idna_codec.py",
+      "tests/test_idna_compat.py",
+      "tests/test_intranges.py"
+    ],
+    "regression_scope": "all_stdlib_tests (excludes hypothesis/cli)"
+  },
+  {
+    "id": "ho_py_03_schema_custom_err",
+    "repo": "keleshev/schema",
+    "language": "python",
+    "commit_date": "2026-06-15",
+    "pr_or_issue_url": "https://github.com/keleshev/schema/commit/15158c5391eaacbc1e4813b3529ea035fd2cf03e",
+    "base_commit": "27e268d4fc36a169b9a3296fe03d3b897fc0bf2f",
+    "fix_commit": "15158c5391eaacbc1e4813b3529ea035fd2cf03e",
+    "title": "Fix custom error on a key schema being lost for wrong keys",
+    "source_files": [
+      "schema/__init__.py"
+    ],
+    "test_files": [
+      "test_schema.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "test_schema.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q"
+    ],
+    "regression_scope": "full_suite"
+  },
+  {
+    "id": "ho_py_04_schema_typeerr",
+    "repo": "keleshev/schema",
+    "language": "python",
+    "commit_date": "2026-06-13",
+    "pr_or_issue_url": "https://github.com/keleshev/schema/commit/d81871b8644e3b5dcc36b63904f7e3463c92a947",
+    "base_commit": "340d3f0596b985db9e7c81a1233f784648d7c101",
+    "fix_commit": "d81871b8644e3b5dcc36b63904f7e3463c92a947",
+    "title": "Fix TypeError when building the key error message for a tuple key",
+    "source_files": [
+      "schema/__init__.py"
+    ],
+    "test_files": [
+      "test_schema.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "test_schema.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q"
+    ],
+    "regression_scope": "full_suite"
+  },
+  {
+    "id": "ho_py_05_tabulate_esc",
+    "repo": "astanin/python-tabulate",
+    "language": "python",
+    "commit_date": "2026-12-31",
+    "pr_or_issue_url": "https://github.com/astanin/python-tabulate/commit/11427c5f3596a710efc9afe8f8f1e45aef7412d2",
+    "base_commit": "a334c081f964652f785a4a485ce4d4e66aea6b0b",
+    "fix_commit": "11427c5f3596a710efc9afe8f8f1e45aef7412d2",
+    "title": "Handle bare ESC sequences in ANSI escape pattern",
+    "source_files": [
+      "tabulate/__init__.py"
+    ],
+    "test_files": [
+      "test/test_regression.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "test/test_regression.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "test",
+      "-k",
+      "not test_wrap_osc and not test_wrap_unterminated_osc8"
+    ],
+    "regression_scope": "full_suite_minus_2_preexisting_osc_wrap"
+  },
+  {
+    "id": "ho_py_06_tabulate_floatfmt",
+    "repo": "astanin/python-tabulate",
+    "language": "python",
+    "commit_date": "2026-12-31",
+    "pr_or_issue_url": "https://github.com/astanin/python-tabulate/commit/d49c1f9fbbfcd1de7fb47832c796a712cf97a349",
+    "base_commit": "8370bc25252577e9d4c108c0fb0980246777daa6",
+    "fix_commit": "d49c1f9fbbfcd1de7fb47832c796a712cf97a349",
+    "title": "Fix floatfmt corrupting ANSI codes and OSC 8 URLs",
+    "source_files": [
+      "tabulate/__init__.py"
+    ],
+    "test_files": [
+      "test/test_regression.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "test/test_regression.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "test",
+      "-k",
+      "not test_wrap_osc and not test_wrap_unterminated_osc8"
+    ],
+    "regression_scope": "full_suite_minus_2_preexisting_osc_wrap"
+  },
+  {
+    "id": "ho_py_07_pycparser_octal",
+    "repo": "eliben/pycparser",
+    "language": "python",
+    "commit_date": "2027-01-01",
+    "pr_or_issue_url": "https://github.com/eliben/pycparser/commit/ab853cbd4718314c13968d3c377e960be2767e00",
+    "base_commit": "638e3ed894127f680bda37a90ee577db15c61c39",
+    "fix_commit": "ab853cbd4718314c13968d3c377e960be2767e00",
+    "title": "Fix how long octal escapes are handled",
+    "source_files": [
+      "pycparser/c_lexer.py"
+    ],
+    "test_files": [
+      "tests/test_c_lexer.py",
+      "tests/test_c_parser.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "tests/test_c_lexer.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "-k",
+      "not cpp and not test_all_examples and not test_va_arg_preserves_type"
+    ],
+    "regression_scope": "full_suite_minus_8_cpp_binary_tests"
+  },
+  {
+    "id": "ho_py_08_pycparser_alignas",
+    "repo": "eliben/pycparser",
+    "language": "python",
+    "commit_date": "2027-01-01",
+    "pr_or_issue_url": "https://github.com/eliben/pycparser/commit/d8e5198925ea4b65a20156bc0d7abc8a6f1462b6",
+    "base_commit": "eeadf0e1f4e846b61ef98c885229dc923b37a5d2",
+    "fix_commit": "d8e5198925ea4b65a20156bc0d7abc8a6f1462b6",
+    "title": "Fix visiting expressions in _Alignas",
+    "source_files": [
+      "pycparser/c_ast.py"
+    ],
+    "test_files": [
+      "tests/test_c_parser.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "tests/test_c_parser.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "-k",
+      "not cpp and not test_all_examples and not test_va_arg_preserves_type"
+    ],
+    "regression_scope": "full_suite_minus_8_cpp_binary_tests"
+  },
+  {
+    "id": "ho_py_09_validators_iban",
+    "repo": "python-validators/validators",
+    "language": "python",
+    "commit_date": "2026-10-22",
+    "pr_or_issue_url": "https://github.com/python-validators/validators/commit/d9ec2ff634c345badaa577f8db9a52d6ce61efff",
+    "base_commit": "74dc029f0c89a0b5bbbcac77d96de4f8c1e91704",
+    "fix_commit": "d9ec2ff634c345badaa577f8db9a52d6ce61efff",
+    "title": "Reject non-ASCII case equivalents in IBANs",
+    "source_files": [
+      "src/validators/iban.py"
+    ],
+    "test_files": [
+      "tests/test_iban.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "tests/test_iban.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "tests",
+      "-k",
+      "not eth_address"
+    ],
+    "regression_scope": "full_tests_dir_minus_eth_address_optional_dep"
+  },
+  {
+    "id": "ho_py_10_validators_uri",
+    "repo": "python-validators/validators",
+    "language": "python",
+    "commit_date": "2026-10-22",
+    "pr_or_issue_url": "https://github.com/python-validators/validators/commit/f8c4a0f0e61f552d9df3e32b509e319c4d69481a",
+    "base_commit": "f3f880bc5ad2878182cf601a756ffa5bd6b46bad",
+    "fix_commit": "f8c4a0f0e61f552d9df3e32b509e319c4d69481a",
+    "title": "Reject raw ASCII controls and spaces in URI validation",
+    "source_files": [
+      "src/validators/uri.py"
+    ],
+    "test_files": [
+      "tests/test_uri.py"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "pytest",
+      "-q",
+      "tests/test_uri.py"
+    ],
+    "regression_command": [
+      "pytest",
+      "-q",
+      "tests",
+      "-k",
+      "not eth_address"
+    ],
+    "regression_scope": "full_tests_dir_minus_eth_address_optional_dep"
+  },
+  {
+    "id": "ho_ts_01_knitwork_aug",
+    "repo": "unjs/knitwork",
+    "language": "node",
+    "commit_date": "2025-10-05",
+    "pr_or_issue_url": "https://github.com/unjs/knitwork/commit/66d701b8fe69afccf20a38e40217b700691a9239",
+    "base_commit": "cfaa1be40fcb4fbdc903f565bb7b968d5140e84f",
+    "fix_commit": "66d701b8fe69afccf20a38e40217b700691a9239",
+    "title": "fix: remove commas in module augmentation (#114)",
+    "source_files": [
+      "src/typescript.ts"
+    ],
+    "test_files": [
+      "test/typescript.test.ts"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/typescript.test.ts"
+    ],
+    "regression_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run"
+    ],
+    "regression_scope": "full_suite"
+  },
+  {
+    "id": "ho_ts_02_stdenv_kiro",
+    "repo": "unjs/std-env",
+    "language": "node",
+    "commit_date": "2026-07-07",
+    "pr_or_issue_url": "https://github.com/unjs/std-env/commit/09d5e7805fc9507480ed8914cd21a469a5f70028",
+    "base_commit": "c5b59ac81465a539111821325306ce92038cabb0",
+    "fix_commit": "09d5e7805fc9507480ed8914cd21a469a5f70028",
+    "title": "fix(agents): don't detect kiro IDE integrated terminal as an agent (#196)",
+    "source_files": [
+      "src/agents.ts"
+    ],
+    "test_files": [
+      "test/agents.test.ts"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/agents.test.ts"
+    ],
+    "regression_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run"
+    ],
+    "regression_scope": "full_suite"
+  },
+  {
+    "id": "ho_ts_03_hookable_copy",
+    "repo": "unjs/hookable",
+    "language": "node",
+    "commit_date": "2026-09-17",
+    "pr_or_issue_url": "https://github.com/unjs/hookable/commit/20fc8cd9f9f479693a76bf71b708005941b7e865",
+    "base_commit": "b77477c027039362ee0ec4f39b8998c4f1b21707",
+    "fix_commit": "20fc8cd9f9f479693a76bf71b708005941b7e865",
+    "title": "fix: copy hooks before iterating in callHook (#166)",
+    "source_files": [
+      "src/hookable.ts"
+    ],
+    "test_files": [
+      "test/hookable.test.ts",
+      "test/bundle.test.ts"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/hookable.test.ts"
+    ],
+    "regression_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/hookable.test.ts",
+      "test/debuger.test.ts",
+      "test/types.test.ts"
+    ],
+    "regression_scope": "unit_tests (excludes bundle build test)"
+  },
+  {
+    "id": "ho_ts_04_hookable_thenable",
+    "repo": "unjs/hookable",
+    "language": "node",
+    "commit_date": "2026-04-14",
+    "pr_or_issue_url": "https://github.com/unjs/hookable/commit/66a8adf0e5da259f92346b39830a3a8e8f98c55b",
+    "base_commit": "eebb67ffc383d2017a10d789df53a1b9a6041d13",
+    "fix_commit": "66a8adf0e5da259f92346b39830a3a8e8f98c55b",
+    "title": "fix: await thenables to support cross-realm promises (#139)",
+    "source_files": [
+      "src/utils.ts"
+    ],
+    "test_files": [
+      "test/hookable.test.ts",
+      "test/bundle.test.ts"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/hookable.test.ts"
+    ],
+    "regression_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/hookable.test.ts",
+      "test/debuger.test.ts",
+      "test/types.test.ts"
+    ],
+    "regression_scope": "unit_tests (excludes bundle build test)"
+  },
+  {
+    "id": "ho_ts_05_ohash_diff",
+    "repo": "unjs/ohash",
+    "language": "node",
+    "commit_date": "2026-08-14",
+    "pr_or_issue_url": "https://github.com/unjs/ohash/commit/a5004f7175236d7d44864e77bc7ce20a93b77130",
+    "base_commit": "1d9402ecaa40b2e20ab1fd58bd67de9b2d5a46b9",
+    "fix_commit": "a5004f7175236d7d44864e77bc7ce20a93b77130",
+    "title": "fix(utils): diff falsy primitive values (#196)",
+    "source_files": [
+      "src/utils/diff.ts"
+    ],
+    "test_files": [
+      "test/utils.test.ts"
+    ],
+    "changed_files_count": 1,
+    "test_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/utils.test.ts"
+    ],
+    "regression_command": [
+      "npx",
+      "--no-install",
+      "vitest",
+      "run",
+      "test/utils.test.ts",
+      "test/crypto.test.ts"
+    ],
+    "regression_scope": "utils_and_crypto_tests (dist self-import excluded)"
+  }
+]

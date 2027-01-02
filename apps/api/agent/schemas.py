@@ -198,6 +198,9 @@ class PatchAttemptRecord(BaseModel):
     verify_stderr: str
     timed_out: bool
     error: str | None = None
+    regression_failed: bool = False
+    regression_stdout: str = ""
+    regression_stderr: str = ""
 
 
 class VerificationResult(BaseModel):
@@ -208,6 +211,13 @@ class VerificationResult(BaseModel):
     stdout: str
     stderr: str
     timed_out: bool
+    regression_passed: bool | None = None
+    regression_command: list[str] | None = None
+    regression_exit_code: int | None = None
+    regression_stdout: str = ""
+    regression_stderr: str = ""
+    regression_timed_out: bool = False
+    regression_failed: bool = False
 
 
 class RiskAssessment(BaseModel):
@@ -286,6 +296,8 @@ class ProofReproduction(BaseModel):
     deps_binary_only: bool | None = None
     language: Literal["python", "node"] | None = None
     isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
+    regression_command: list[str] | None = None
+    regression_passed: bool | None = None
 
 
 class ProofVerification(BaseModel):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
@@ -70,6 +71,42 @@ _NODE_TEST_FLAGS_DISALLOWED = frozenset(
     {"-e", "--eval", "-p", "--print", "-r", "--require", "--loader", "--import"}
 )
 _NODE_BIN_PATHS = frozenset({"./node_modules/.bin/vitest", "./node_modules/.bin/jest"})
+_SAFE_PYTEST_BOOL_FLAGS = frozenset(
+    {
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-x",
+        "--exitfirst",
+        "-ra",
+        "-s",
+        "--no-header",
+        "--disable-warnings",
+        "--strict-markers",
+    }
+)
+_SAFE_TB_MODES = frozenset({"short", "line", "auto", "no", "long"})
+_NODE_SAFE_FLAGS = frozenset(
+    {
+        "run",
+        "--ci",
+        "--no-install",
+        "--runInBand",
+        "--silent",
+        "--verbose",
+        "--bail",
+        "--no-coverage",
+    }
+)
+
+
+def _check_safe_test_path(raw: str) -> None:
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        raise ValueError(f"Unsafe test path in test_command: {raw!r}")
+    parts = PurePosixPath(raw).parts
+    if any(part in ("..", "") for part in parts):
+        raise ValueError(f"Unsafe test path in test_command: {raw!r}")
 
 
 def _strip_ansi(text: str) -> str:
@@ -150,6 +187,119 @@ def validate_node_test_command(command: Sequence[str]) -> list[str]:
     if head in _NODE_BIN_PATHS:
         return cmd
     raise ValueError(f"Unsupported Node command: {head!r}")
+
+
+def _validate_node_command_tokens(tokens: list[str]) -> list[str]:
+    if tokens[0] == "node":
+        return validate_node_test_command(tokens)
+    if tokens[0] == "npm":
+        if tokens in (["npm", "test"], ["npm", "run", "test"]):
+            return tokens
+        raise ValueError("Only 'npm test' is allowed for npm test commands")
+    if tokens[0] == "npx":
+        idx = 1
+        if idx < len(tokens) and tokens[idx] == "--no-install":
+            idx += 1
+        if idx >= len(tokens) or tokens[idx] not in {"vitest", "jest"}:
+            raise ValueError("Only 'npx [--no-install] vitest|jest ...' commands are allowed")
+        rest = tokens[idx + 1 :]
+    elif tokens[0] in {"vitest", "jest"}:
+        tokens = ["npx", "--no-install", *tokens]
+        rest = tokens[3:]
+    elif tokens[0] in _NODE_BIN_PATHS:
+        rest = tokens[1:]
+    else:
+        raise ValueError("Disallowed Node test command")
+
+    idx = 0
+    while idx < len(rest):
+        token = rest[idx]
+        if token in _NODE_SAFE_FLAGS:
+            idx += 1
+            continue
+        if token in {"--reporter=verbose", "--reporter=basic", "--reporter=dot"}:
+            idx += 1
+            continue
+        if token in {"-t", "--testNamePattern"}:
+            if idx + 1 >= len(rest):
+                raise ValueError(f"Flag {token} requires an argument")
+            idx += 2
+            continue
+        if token.startswith("-"):
+            raise ValueError(f"Disallowed Node test flag: {token!r}")
+        _check_safe_test_path(token)
+        idx += 1
+    return tokens
+
+
+def validate_test_command(raw: str) -> list[str]:
+    """Validate pytest/vitest/jest/node --test commands against a strict allowlist."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("test_command must not be empty")
+    if any(ch in _SHELL_META_CHARS for ch in text):
+        raise ValueError("test_command contains disallowed shell characters")
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid test_command quoting: {exc}") from exc
+    if not tokens:
+        raise ValueError("test_command must not be empty")
+
+    if tokens[0] in {"npm", "npx", "vitest", "jest", "node"} or tokens[0] in _NODE_BIN_PATHS:
+        return _validate_node_command_tokens(tokens)
+
+    if tokens[0] == "pytest":
+        args = tokens[1:]
+    elif (
+        tokens[0] in {"python", "python3"}
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+        and tokens[2] == "pytest"
+    ):
+        args = tokens[3:]
+    else:
+        raise ValueError(
+            "Only 'pytest', 'python -m pytest', 'npx [--no-install] vitest|jest', "
+            "'npm test', or 'node --test' commands are allowed"
+        )
+
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token in _SAFE_PYTEST_BOOL_FLAGS:
+            idx += 1
+            continue
+        if token.startswith("--tb="):
+            mode = token.split("=", 1)[1]
+            if mode not in _SAFE_TB_MODES:
+                raise ValueError(f"Disallowed --tb mode: {mode!r}")
+            idx += 1
+            continue
+        if token.startswith("--maxfail="):
+            value = token.split("=", 1)[1]
+            if not value.isdigit() or int(value) < 1:
+                raise ValueError(f"Invalid --maxfail value: {value!r}")
+            idx += 1
+            continue
+        if token in {"-k", "-m", "--maxfail"}:
+            if idx + 1 >= len(args):
+                raise ValueError(f"Flag {token} requires an argument")
+            val = args[idx + 1]
+            if token == "--maxfail" and (not val.isdigit() or int(val) < 1):
+                raise ValueError(f"Invalid --maxfail value: {val!r}")
+            idx += 2
+            continue
+        if token.startswith("-"):
+            raise ValueError(f"Disallowed pytest flag: {token!r}")
+
+        path_part = token.split("::", 1)[0]
+        _check_safe_test_path(path_part)
+        idx += 1
+    return tokens
+
+
+validate_pytest_command = validate_test_command
 
 
 def _command_language_hint(command: Sequence[str] | None) -> LanguageId | None:

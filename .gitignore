@@ -31,3 +31,4 @@ evals/traces/*.json
 .neon
 evals/.oss_cache/
 evals/.oss_ts_cache/
+evals/.oss_heldout_cache/
