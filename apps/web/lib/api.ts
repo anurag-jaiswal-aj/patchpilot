@@ -118,6 +118,17 @@ export function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", { timeoutMs: 8000, signal });
 }
 
+export interface PublicKeyInfo {
+  configured: boolean;
+  algorithm: string;
+  key_id: string | null;
+  public_key: string | null;
+}
+
+export function fetchPublicKey(signal?: AbortSignal): Promise<PublicKeyInfo> {
+  return requestJson<PublicKeyInfo>("/api/public-key", { timeoutMs: 6000, signal });
+}
+
 export function fetchFixtures(signal?: AbortSignal): Promise<FixtureInfo[]> {
   return requestJson<FixtureInfo[]>("/api/fixtures", { timeoutMs: 5000, signal });
 }
@@ -134,6 +145,36 @@ export function fetchRunDetail(
     timeoutMs: 6000,
     signal,
   });
+}
+
+export async function fetchRunDetailText(
+  runId: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(`${getApiBaseUrl()}/api/runs/${encodeURIComponent(runId)}`, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      const detail = await parseErrorDetail(resp);
+      throw new ApiError(detail, resp.status);
+    }
+    return await resp.text();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onCallerAbort);
+  }
 }
 
 export interface CreateRunPayload {

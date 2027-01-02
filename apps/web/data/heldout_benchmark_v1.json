@@ -1,0 +1,517 @@
+{
+  "benchmark": "heldout_benchmark_v1",
+  "manifest": "evals/oss_heldout_manifest.json",
+  "pinned_provider": "gemini",
+  "pinned_model": "gemini-3.5-flash-lite",
+  "sandbox": "docker (network_disabled=True / network_mode=none)",
+  "total_bugs": 15,
+  "python_bugs": 10,
+  "node_bugs": 5,
+  "commit_year_distribution": {
+    "2025": 1,
+    "2026": 12,
+    "2027": 2
+  },
+  "commits_since_2025": 15,
+  "single_shot": {
+    "full_suite_solved": "8/15 (53.3%)",
+    "full_suite_count": 8,
+    "full_suite_wilson_95": [
+      0.3012,
+      0.7519
+    ],
+    "targeted_passed": "8/15 (53.3%)",
+    "targeted_wilson_95": [
+      0.3012,
+      0.7519
+    ],
+    "regressions_caught": 0,
+    "median_latency_s": 4.53,
+    "avg_tokens": 3531,
+    "avg_est_cost_usd": 0.000454
+  },
+  "patchpilot": {
+    "full_suite_solved": "6/15 (40.0%)",
+    "full_suite_count": 6,
+    "full_suite_wilson_95": [
+      0.1982,
+      0.6425
+    ],
+    "targeted_passed": "6/15 (40.0%)",
+    "targeted_wilson_95": [
+      0.1982,
+      0.6425
+    ],
+    "regressions_caught": 0,
+    "median_latency_s": 28.49,
+    "avg_tokens": 17918,
+    "avg_est_cost_usd": 0.002144
+  },
+  "results": [
+    {
+      "id": "ho_py_01_iniconfig_newlines",
+      "repo": "pytest-dev/iniconfig",
+      "language": "python",
+      "commit_date": "2026-11-11",
+      "fix_commit": "7b9a74c0e890f7e39083dfc5df155781e8e0dcc7",
+      "pr_or_issue_url": "https://github.com/pytest-dev/iniconfig/commit/7b9a74c0e890f7e39083dfc5df155781e8e0dcc7",
+      "regression_scope": "full_suite",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 48.962,
+        "tokens": 3495,
+        "est_cost_usd": 0.000503,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "targeted_failed (exit=1, timed_out=False)"
+      },
+      "patchpilot": {
+        "status": "MAX_RETRIES_EXCEEDED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 56.659,
+        "tokens": 34704,
+        "est_cost_usd": 0.004995,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Reached max patch retries (3)"
+      }
+    },
+    {
+      "id": "ho_py_02_idna_codec",
+      "repo": "kjd/idna",
+      "language": "python",
+      "commit_date": "2026-11-27",
+      "fix_commit": "8010970a08773bf640f9f1997cfe83696235fd75",
+      "pr_or_issue_url": "https://github.com/kjd/idna/commit/8010970a08773bf640f9f1997cfe83696235fd75",
+      "regression_scope": "all_stdlib_tests (excludes hypothesis/cli)",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 9.177,
+        "tokens": 3876,
+        "est_cost_usd": 0.000712,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "MAX_RETRIES_EXCEEDED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 59.065,
+        "tokens": 17898,
+        "est_cost_usd": 0.002019,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Reached max patch retries (3)"
+      }
+    },
+    {
+      "id": "ho_py_03_schema_custom_err",
+      "repo": "keleshev/schema",
+      "language": "python",
+      "commit_date": "2026-06-15",
+      "fix_commit": "15158c5391eaacbc1e4813b3529ea035fd2cf03e",
+      "pr_or_issue_url": "https://github.com/keleshev/schema/commit/15158c5391eaacbc1e4813b3529ea035fd2cf03e",
+      "regression_scope": "full_suite",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 2.161,
+        "tokens": 5007,
+        "est_cost_usd": 0.00055,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "targeted_failed (exit=1, timed_out=False)"
+      },
+      "patchpilot": {
+        "status": "MAX_RETRIES_EXCEEDED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 61.824,
+        "tokens": 22823,
+        "est_cost_usd": 0.002515,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Reached max patch retries (3)"
+      }
+    },
+    {
+      "id": "ho_py_04_schema_typeerr",
+      "repo": "keleshev/schema",
+      "language": "python",
+      "commit_date": "2026-06-13",
+      "fix_commit": "d81871b8644e3b5dcc36b63904f7e3463c92a947",
+      "pr_or_issue_url": "https://github.com/keleshev/schema/commit/d81871b8644e3b5dcc36b63904f7e3463c92a947",
+      "regression_scope": "full_suite",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 5.105,
+        "tokens": 5183,
+        "est_cost_usd": 0.000619,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "targeted_failed (exit=1, timed_out=False)"
+      },
+      "patchpilot": {
+        "status": "READY_FOR_PR",
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "patch_attempts": 1,
+        "latency_s": 15.085,
+        "tokens": 10219,
+        "est_cost_usd": 0.001182,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      }
+    },
+    {
+      "id": "ho_py_05_tabulate_esc",
+      "repo": "astanin/python-tabulate",
+      "language": "python",
+      "commit_date": "2026-12-31",
+      "fix_commit": "11427c5f3596a710efc9afe8f8f1e45aef7412d2",
+      "pr_or_issue_url": "https://github.com/astanin/python-tabulate/commit/11427c5f3596a710efc9afe8f8f1e45aef7412d2",
+      "regression_scope": "full_suite_minus_2_preexisting_osc_wrap",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 1.514,
+        "tokens": 5073,
+        "est_cost_usd": 0.000534,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "patch_apply_error: Incomplete search/replace edit for tabulate/__init__.py; provide non-empty 'search' (3-8 distinctive lines) and 'replace'."
+      },
+      "patchpilot": {
+        "status": "MAX_RETRIES_EXCEEDED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 36.048,
+        "tokens": 18967,
+        "est_cost_usd": 0.002134,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Reached max patch retries (3)"
+      }
+    },
+    {
+      "id": "ho_py_06_tabulate_floatfmt",
+      "repo": "astanin/python-tabulate",
+      "language": "python",
+      "commit_date": "2026-12-31",
+      "fix_commit": "d49c1f9fbbfcd1de7fb47832c796a712cf97a349",
+      "pr_or_issue_url": "https://github.com/astanin/python-tabulate/commit/d49c1f9fbbfcd1de7fb47832c796a712cf97a349",
+      "regression_scope": "full_suite_minus_2_preexisting_osc_wrap",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 1.639,
+        "tokens": 5740,
+        "est_cost_usd": 0.0006,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "patch_apply_error: Edit for tabulate/__init__.py must provide search/replace or updated_content."
+      },
+      "patchpilot": {
+        "status": "PATCH_FAILED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 28.017,
+        "tokens": 22058,
+        "est_cost_usd": 0.002732,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Search anchor not found in tabulate/__init__.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.\n\nNearest snippet in tabulate/__init__.py (L1457-L1470):\n1457 | \n1458 | def _format(val, valtype, floatfmt, intfmt, missingval=\"\", has_invisible=True):\n1459 |     \"\"\"Format a value according to its deduced type.  Empty values are deemed valid for any type.\n1460 | \n1461 |     Unicode is supported:\n1462 | \n1463 |     >>> hrow = ['\\u0431\\u0443\\u043a\\u0432\\u0430', '\\u0446\\u0438\\u0444\\u0440\\u0430'] ; \\\n1464 |         tbl = [['\\u0430\\u0437', 2], ['\\u0431\\u0443\\u043a\\u0438', 4]] ; \\\n1465 |         good_result = '\\\\u0431\\\\u0443\\\\u043a\\\\u0432\\\\u0430      \\\\u0446\\\\u0438\\\\u0444\\\\u0440\\\\u0430\\\\n-------  -------\\\\n\\\\u0430\\\\u0437             2\\\\n\\\\u0431\\\\u0443\\\\u043a\\\\u0438           4' ; \\\n1466 |         tabulate(tbl, headers=hrow) == good_result\n1467 |     True\n1468 | \n1469 |     \"\"\"\n1470 |     if val is None:\n\nLines around requested start_line L1458 in tabulate/__init__.py (L1452-L1465):\n1452 |         pos = match.end()\n1453 |     if not val.startswith(raw_val, pos):\n1454 |         return val\n1455 |     return val[:pos] + formatted_val + val[pos + len(raw_val) :]\n1456 | \n1457 | \n1458 | def _format(val, valtype, floatfmt, intfmt, missingval=\"\", has_invisible=True):\n1459 |     \"\"\"Format a value according to its deduced type.  Empty values are deemed valid for any type.\n1460 | \n1461 |     Unicode is supported:\n1462 | \n1463 |     >>> hrow = ['\\u0431\\u0443\\u043a\\u0432\\u0430', '\\u0446\\u0438\\u0444\\u0440\\u0430'] ; \\\n1464 |         tbl = [['\\u0430\\u0437', 2], ['\\u0431\\u0443\\u043a\\u0438', 4]] ; \\\n1465 |         good_result = '\\\\u0431\\\\u0443\\\\u043a\\\\u0432\\\\u0430      \\\\u0446\\\\u0438\\\\u0444\\\\u0440\\\\u0430\\\\n-------  -------\\\\n\\\\u0430\\\\u0437             2\\\\n\\\\u0431\\\\u0443\\\\u043a\\\\u0438           4' ; \\"
+      }
+    },
+    {
+      "id": "ho_py_07_pycparser_octal",
+      "repo": "eliben/pycparser",
+      "language": "python",
+      "commit_date": "2027-01-01",
+      "fix_commit": "ab853cbd4718314c13968d3c377e960be2767e00",
+      "pr_or_issue_url": "https://github.com/eliben/pycparser/commit/ab853cbd4718314c13968d3c377e960be2767e00",
+      "regression_scope": "full_suite_minus_8_cpp_binary_tests",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 24.108,
+        "tokens": 4148,
+        "est_cost_usd": 0.00049,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "patch_apply_error: Search anchor not found in pycparser/c_lexer.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line."
+      },
+      "patchpilot": {
+        "status": "PATCH_FAILED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 56.74,
+        "tokens": 18652,
+        "est_cost_usd": 0.002236,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Search anchor not found in pycparser/c_lexer.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.\n\nNearest snippet in pycparser/c_lexer.py (L254-L267):\n254 |             case _RegexAction.ERROR:\n255 |                 if tok_type == \"BAD_CHAR_CONST\":\n256 |                     msg = f\"Invalid char constant {value}\"\n257 |                 # All other ERROR rules provide a message.\n258 |                 assert msg is not None\n259 |                 self._error(msg, pos)\n260 |                 self._pos += max(1, length)\n261 |                 return None\n262 |             case _RegexAction.ID:\n263 |                 tok_type = (\n264 |                     \"ID\" if self._in_attribute else self._keyword_map.get(value, \"ID\")\n265 |                 )\n266 |             case _:\n267 |                 assert_never(action)"
+      }
+    },
+    {
+      "id": "ho_py_08_pycparser_alignas",
+      "repo": "eliben/pycparser",
+      "language": "python",
+      "commit_date": "2027-01-01",
+      "fix_commit": "d8e5198925ea4b65a20156bc0d7abc8a6f1462b6",
+      "pr_or_issue_url": "https://github.com/eliben/pycparser/commit/d8e5198925ea4b65a20156bc0d7abc8a6f1462b6",
+      "regression_scope": "full_suite_minus_8_cpp_binary_tests",
+      "single_shot": {
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "latency_s": 12.282,
+        "tokens": 5175,
+        "est_cost_usd": 0.000799,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "patch_apply_error: Search anchor not found in pycparser/c_ast.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line."
+      },
+      "patchpilot": {
+        "status": "PATCH_FAILED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 26.168,
+        "tokens": 19666,
+        "est_cost_usd": 0.002437,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Search anchor not found in pycparser/c_ast.py. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.\n\nNearest snippet in pycparser/c_ast.py (L580-L593):\n580 |         self.storage = storage\n581 |         self.coord = coord\n582 | \n583 |     def children(self):\n584 |         nodelist = []\n585 |         if self.type is not None:\n586 |             nodelist.append((\"type\", self.type))\n587 |         if self.init is not None:\n588 |             nodelist.append((\"init\", self.init))\n589 |         return tuple(nodelist)\n590 | \n591 |     def __iter__(self):\n592 |         if self.type is not None:\n593 |             yield self.type\n\nLines around requested start_line L570 in pycparser/c_ast.py (L564-L577):\n564 |         for i, child in enumerate(self.block_items or []):\n565 |             nodelist.append((f\"block_items[{i}]\", child))\n566 |         return tuple(nodelist)\n567 | \n568 |     def __iter__(self):\n569 |         yield from self.block_items or []\n570 | \n571 |     attr_names = ()\n572 | \n573 | \n574 | class CompoundLiteral(Node):\n575 |     __slots__ = (\"type\", \"init\", \"storage\", \"coord\", \"__weakref__\")\n576 | \n577 |     def __init__(self, type, init, storage, coord=None):"
+      }
+    },
+    {
+      "id": "ho_py_09_validators_iban",
+      "repo": "python-validators/validators",
+      "language": "python",
+      "commit_date": "2026-10-22",
+      "fix_commit": "d9ec2ff634c345badaa577f8db9a52d6ce61efff",
+      "pr_or_issue_url": "https://github.com/python-validators/validators/commit/d9ec2ff634c345badaa577f8db9a52d6ce61efff",
+      "regression_scope": "full_tests_dir_minus_eth_address_optional_dep",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 4.184,
+        "tokens": 1354,
+        "est_cost_usd": 0.0002,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "READY_FOR_PR",
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "patch_attempts": 1,
+        "latency_s": 18.234,
+        "tokens": 11605,
+        "est_cost_usd": 0.001313,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      }
+    },
+    {
+      "id": "ho_py_10_validators_uri",
+      "repo": "python-validators/validators",
+      "language": "python",
+      "commit_date": "2026-10-22",
+      "fix_commit": "f8c4a0f0e61f552d9df3e32b509e319c4d69481a",
+      "pr_or_issue_url": "https://github.com/python-validators/validators/commit/f8c4a0f0e61f552d9df3e32b509e319c4d69481a",
+      "regression_scope": "full_tests_dir_minus_eth_address_optional_dep",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 4.529,
+        "tokens": 2899,
+        "est_cost_usd": 0.000338,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "READY_FOR_PR",
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "patch_attempts": 1,
+        "latency_s": 18.963,
+        "tokens": 19160,
+        "est_cost_usd": 0.00207,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      }
+    },
+    {
+      "id": "ho_ts_01_knitwork_aug",
+      "repo": "unjs/knitwork",
+      "language": "node",
+      "commit_date": "2025-10-05",
+      "fix_commit": "66d701b8fe69afccf20a38e40217b700691a9239",
+      "pr_or_issue_url": "https://github.com/unjs/knitwork/commit/66d701b8fe69afccf20a38e40217b700691a9239",
+      "regression_scope": "full_suite",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 8.497,
+        "tokens": 1711,
+        "est_cost_usd": 0.000296,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "READY_FOR_PR",
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "patch_attempts": 1,
+        "latency_s": 20.449,
+        "tokens": 11671,
+        "est_cost_usd": 0.001401,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      }
+    },
+    {
+      "id": "ho_ts_02_stdenv_kiro",
+      "repo": "unjs/std-env",
+      "language": "node",
+      "commit_date": "2026-07-07",
+      "fix_commit": "09d5e7805fc9507480ed8914cd21a469a5f70028",
+      "pr_or_issue_url": "https://github.com/unjs/std-env/commit/09d5e7805fc9507480ed8914cd21a469a5f70028",
+      "regression_scope": "full_suite",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 4.464,
+        "tokens": 1983,
+        "est_cost_usd": 0.000248,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "READY_FOR_PR",
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "patch_attempts": 1,
+        "latency_s": 18.62,
+        "tokens": 9820,
+        "est_cost_usd": 0.001166,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      }
+    },
+    {
+      "id": "ho_ts_03_hookable_copy",
+      "repo": "unjs/hookable",
+      "language": "node",
+      "commit_date": "2026-09-17",
+      "fix_commit": "20fc8cd9f9f479693a76bf71b708005941b7e865",
+      "pr_or_issue_url": "https://github.com/unjs/hookable/commit/20fc8cd9f9f479693a76bf71b708005941b7e865",
+      "regression_scope": "unit_tests (excludes bundle build test)",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 4.31,
+        "tokens": 3504,
+        "est_cost_usd": 0.000407,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "MAX_RETRIES_EXCEEDED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 43.833,
+        "tokens": 15650,
+        "est_cost_usd": 0.001947,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Reached max patch retries (3)"
+      }
+    },
+    {
+      "id": "ho_ts_04_hookable_thenable",
+      "repo": "unjs/hookable",
+      "language": "node",
+      "commit_date": "2026-04-14",
+      "fix_commit": "66a8adf0e5da259f92346b39830a3a8e8f98c55b",
+      "pr_or_issue_url": "https://github.com/unjs/hookable/commit/66a8adf0e5da259f92346b39830a3a8e8f98c55b",
+      "regression_scope": "unit_tests (excludes bundle build test)",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 4.453,
+        "tokens": 2073,
+        "est_cost_usd": 0.00027,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "PATCH_FAILED",
+        "targeted_passed": false,
+        "full_suite_passed": false,
+        "regression_caught": false,
+        "patch_attempts": 3,
+        "latency_s": 30.777,
+        "tokens": 19217,
+        "est_cost_usd": 0.002121,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": "Search anchor not found in src/hookable.ts. Keep search anchors compact (3-8 distinctive lines) without line-number prefixes, and include matching start_line/end_line.\n\nNearest snippet in src/hookable.ts (L43-L56):\n43 |   hook<NameT extends HookNameT>(\n44 |     name: NameT,\n45 |     function_: InferCallback<HooksT, NameT>,\n46 |     options: { allowDeprecated?: boolean } = {},\n47 |   ): () => void {\n48 |     if (!name || typeof function_ !== \"function\") {\n49 |       return () => {};\n50 |     }\n51 | \n52 |     const originalName = name;\n53 |     let dep: DeprecatedHook<HooksT> | undefined;\n54 |     while (this._deprecatedHooks[name]) {\n55 |       dep = this._deprecatedHooks[name];\n56 |       name = dep.to as NameT;\n\nLines around requested start_line L50 in src/hookable.ts (L44-L57):\n44 |     name: NameT,\n45 |     function_: InferCallback<HooksT, NameT>,\n46 |     options: { allowDeprecated?: boolean } = {},\n47 |   ): () => void {\n48 |     if (!name || typeof function_ !== \"function\") {\n49 |       return () => {};\n50 |     }\n51 | \n52 |     const originalName = name;\n53 |     let dep: DeprecatedHook<HooksT> | undefined;\n54 |     while (this._deprecatedHooks[name]) {\n55 |       dep = this._deprecatedHooks[name];\n56 |       name = dep.to as NameT;\n57 |     }"
+      }
+    },
+    {
+      "id": "ho_ts_05_ohash_diff",
+      "repo": "unjs/ohash",
+      "language": "node",
+      "commit_date": "2026-08-14",
+      "fix_commit": "a5004f7175236d7d44864e77bc7ce20a93b77130",
+      "pr_or_issue_url": "https://github.com/unjs/ohash/commit/a5004f7175236d7d44864e77bc7ce20a93b77130",
+      "regression_scope": "utils_and_crypto_tests (dist self-import excluded)",
+      "single_shot": {
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "latency_s": 5.179,
+        "tokens": 1738,
+        "est_cost_usd": 0.000239,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      },
+      "patchpilot": {
+        "status": "READY_FOR_PR",
+        "targeted_passed": true,
+        "full_suite_passed": true,
+        "regression_caught": false,
+        "patch_attempts": 2,
+        "latency_s": 28.492,
+        "tokens": 16667,
+        "est_cost_usd": 0.001896,
+        "model_used": "gemini/gemini-3.5-flash-lite",
+        "failure_reason": null
+      }
+    }
+  ]
+}

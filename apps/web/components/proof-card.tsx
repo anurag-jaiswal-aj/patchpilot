@@ -1,12 +1,22 @@
 "use client";
 
-import { Check, Copy, Fingerprint, KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Fingerprint,
+  KeyRound,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import type { ProofBundle } from "@/lib/types";
 
 interface ProofCardProps {
   bundle: ProofBundle | null;
   visible: boolean;
+  runId?: string;
 }
 
 const SEVERITY_STYLES: Record<"LOW" | "MEDIUM" | "HIGH", string> = {
@@ -15,7 +25,7 @@ const SEVERITY_STYLES: Record<"LOW" | "MEDIUM" | "HIGH", string> = {
   HIGH: "border-red-500/60 bg-red-950/40 text-red-300",
 };
 
-export function ProofCard({ bundle, visible }: ProofCardProps) {
+export function ProofCard({ bundle, visible, runId }: ProofCardProps) {
   const [copied, setCopied] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
@@ -270,6 +280,13 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                       </>
                     )}
                   </button>
+                  <Link
+                    href={runId ? `/verify?runId=${encodeURIComponent(runId)}` : "/verify"}
+                    className="inline-flex items-center gap-1 border border-emerald-500/40 bg-emerald-950/30 px-1.5 py-0.5 text-[9px] text-emerald-300 hover:border-emerald-400 hover:text-emerald-200"
+                  >
+                    <ExternalLink className="h-2.5 w-2.5" />
+                    Verify in Browser
+                  </Link>
                   <button
                     type="button"
                     onClick={() =>

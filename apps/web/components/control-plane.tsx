@@ -679,7 +679,11 @@ export function ControlPlane() {
                   onApprove={(note) => void handleApprove(note)}
                   onReject={(note) => void handleReject(note)}
                 />
-                <ProofCard bundle={activeRun.proof_bundle_json ?? null} visible={riskReached} />
+                <ProofCard
+                  bundle={activeRun.proof_bundle_json ?? null}
+                  visible={riskReached}
+                  runId={mode === "live" ? activeRun.id : undefined}
+                />
               </div>
             </div>
           </div>
