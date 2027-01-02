@@ -582,6 +582,7 @@ def test_ci_runner_stage_seed_repo_files_restores_binaries_and_siblings_safely(
 def test_ci_runner_mount_script_uses_overlay_with_ro_fallback_and_writable_workdir() -> None:
     from sandbox.ci_runner_impl import _MOUNT_ISOLATION_SCRIPT
 
+    assert "link set lo up" in _MOUNT_ISOLATION_SCRIPT
     assert "size=64m tmpfs /mnt" in _MOUNT_ISOLATION_SCRIPT
     assert 'chmod 0777 "$CHILD_WORK" /mnt/report' in _MOUNT_ISOLATION_SCRIPT
     assert "mount -t overlay overlay" in _MOUNT_ISOLATION_SCRIPT

@@ -1078,10 +1078,14 @@ def test_ci_runner_blocks_git_config_read_and_host_write_outside_sandbox(
     os.chmod(secret_cfg, 0o644)
     os.chmod(outside_dir, 0o755)
 
+    import socket as _socket
+
     monkeypatch.setenv("PATCHPILOT_CANARY_SECRET", _CANARY_SECRET)
     parent_pid = os.getpid()
 
-    exploit = f"""
+    with _socket.create_server(("127.0.0.1", 0)) as host_srv:
+        host_port = host_srv.getsockname()[1]
+        exploit = f"""
 import os, pathlib, socket, subprocess
 
 status = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")
@@ -1109,6 +1113,20 @@ try:
 except OSError:
     pass
 
+# Private netns loopback (127.0.0.1 inside container) must work for Miniflare/workerd,
+# while host loopback and external internet stay unreachable.
+with socket.create_server(("127.0.0.1", 0)) as local_srv:
+    local_port = local_srv.getsockname()[1]
+    with socket.create_connection(("127.0.0.1", local_port), timeout=1.0):
+        pass
+
+try:
+    s_host = socket.create_connection(("127.0.0.1", {host_port}), timeout=1.0)
+    s_host.close()
+    raise AssertionError("HOST_LOOPBACK_LEAKED: connected to host 127.0.0.1 service!")
+except OSError:
+    pass
+
 try:
     s = socket.create_connection(("1.1.1.1", 443), timeout=1.0)
     s.close()
@@ -1116,27 +1134,27 @@ try:
 except OSError:
     pass
 """
-    provider = CIRunnerSandboxProvider(
-        SandboxConfig(timeout_seconds=15),
-        allow_host_exec=True,
-        require_network_isolation=True,
-        python_bin=sys.executable,
-        base_env={
-            "GITHUB_ACTIONS": "true",
-            "GITHUB_WORKSPACE": str(host_repo),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", "/tmp"),
-            "PATCHPILOT_CANARY_SECRET": _CANARY_SECRET,
-        },
-    )
-    res = provider.run(
-        {
-            "test_fs_attack.py": "def test_fs_isolation():\n"
-            + "\n".join(f"    {line}" for line in exploit.splitlines())
-            + "\n"
-        },
-        ["pytest", "-q", "test_fs_attack.py"],
-    )
+        provider = CIRunnerSandboxProvider(
+            SandboxConfig(timeout_seconds=15),
+            allow_host_exec=True,
+            require_network_isolation=True,
+            python_bin=sys.executable,
+            base_env={
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_WORKSPACE": str(host_repo),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": os.environ.get("HOME", "/tmp"),
+                "PATCHPILOT_CANARY_SECRET": _CANARY_SECRET,
+            },
+        )
+        res = provider.run(
+            {
+                "test_fs_attack.py": "def test_fs_isolation():\n"
+                + "\n".join(f"    {line}" for line in exploit.splitlines())
+                + "\n"
+            },
+            ["pytest", "-q", "test_fs_attack.py"],
+        )
     assert res.isolation_mode == "linux_isolated_nobody"
     assert res.network_disabled is True
     assert getattr(res, "fs_isolated", None) is True

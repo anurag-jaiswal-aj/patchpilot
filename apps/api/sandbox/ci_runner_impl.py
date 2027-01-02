@@ -132,6 +132,13 @@ _CHILD_REPORT_DIR = "/mnt/report"
 _MOUNT_ISOLATION_SCRIPT = r"""
 set -eu
 umask 022
+if [ -x /sbin/ip ]; then
+  /sbin/ip link set lo up 2>/dev/null || true
+elif [ -x /usr/sbin/ip ]; then
+  /usr/sbin/ip link set lo up 2>/dev/null || true
+elif command -v ip >/dev/null 2>&1; then
+  ip link set lo up 2>/dev/null || true
+fi
 mount --make-rprivate /
 mount -t tmpfs -o mode=0755,size=64m tmpfs /mnt
 HOST_ROOT="$1"; MOUNT_DST="$2"; CHILD_WORK="$3"; HOST_REPORT="$4"; shift 4
