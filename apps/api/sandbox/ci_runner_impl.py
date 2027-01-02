@@ -243,12 +243,42 @@ def _collect_ro_rebinds(
     mask_objs = [Path(m) for m in mask_paths]
     if not mask_objs:
         return []
-    candidates: list[str] = [sys.prefix, sys.exec_prefix]
+    candidates: list[str] = [
+        sys.prefix,
+        sys.exec_prefix,
+        sys.base_prefix,
+        sys.base_exec_prefix,
+    ]
     venv_val = (base_env.get("VIRTUAL_ENV") or "").strip()
     if venv_val:
         candidates.append(venv_val)
-    if binary and not binary.startswith("./"):
-        candidates.append(os.path.dirname(os.path.dirname(os.path.abspath(binary))))
+
+    resolved_bin_str = binary
+    if binary and not os.path.isabs(binary) and not binary.startswith("./"):
+        found = shutil.which(binary, path=base_env.get("PATH"))
+        if found:
+            resolved_bin_str = found
+    if resolved_bin_str and not resolved_bin_str.startswith("./"):
+        candidates.append(os.path.dirname(os.path.dirname(os.path.abspath(resolved_bin_str))))
+        with contextlib.suppress(OSError):
+            candidates.append(os.path.dirname(os.path.dirname(os.path.realpath(resolved_bin_str))))
+
+    with contextlib.suppress(OSError):
+        candidates.append(os.path.dirname(os.path.dirname(os.path.realpath(sys.executable))))
+
+    for prefix_str in (sys.prefix, venv_val):
+        if not prefix_str:
+            continue
+        cfg_path = Path(prefix_str) / "pyvenv.cfg"
+        with contextlib.suppress(OSError):
+            for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in line and line.split("=", 1)[0].strip().lower() == "home":
+                    home_dir = line.split("=", 1)[1].strip()
+                    if home_dir:
+                        p_home = Path(home_dir)
+                        candidates.append(
+                            str(p_home.parent if p_home.name == "bin" else p_home)
+                        )
 
     selected: list[Path] = []
     for raw in candidates:
@@ -450,6 +480,8 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 "CIRunnerSandboxProvider is restricted to GitHub Actions runners "
                 "(GITHUB_ACTIONS=true) or explicit allow_host_exec=True."
             )
+        for raw_path in sorted(files):
+            validate_relative_path(raw_path)
 
         cmd = _normalize_ci_command(command, python_bin=self._python_bin)
         probe_kind = self._detect_isolation(cmd[0])

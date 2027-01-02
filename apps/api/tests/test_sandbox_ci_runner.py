@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -344,3 +345,28 @@ def test_ci_runner_fallback_and_fail_closed_and_proof_hash_compat() -> None:
     dumped["reproduction"].pop("isolation_mode", None)
     dumped["reproduction"].pop("fs_isolated", None)
     assert verify_proof_bundle(ProofBundle.model_validate(dumped)) is True
+
+
+def test_ci_runner_collect_ro_rebinds_includes_pyvenv_uv_runtime(tmp_path: Path) -> None:
+    import os
+
+    from sandbox.ci_runner_impl import _collect_ro_rebinds
+
+    home_dir = Path(os.path.abspath(tmp_path / "runner"))
+    uv_py_root = home_dir / ".local" / "share" / "uv" / "python" / "cpython-3.13"
+    (uv_py_root / "bin").mkdir(parents=True)
+    venv_dir = home_dir / "work" / "repo" / "apps" / "api" / ".venv"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text(f"home = {uv_py_root / 'bin'}\n", encoding="utf-8")
+    py_bin = venv_dir / "bin" / "python"
+    py_bin.write_text("", encoding="utf-8")
+
+    env = {"HOME": str(home_dir), "GITHUB_WORKSPACE": str(home_dir / "work" / "repo")}
+    rebinds = _collect_ro_rebinds(
+        [str(home_dir)],
+        {**env, "VIRTUAL_ENV": str(venv_dir)},
+        str(py_bin),
+    )
+    assert str(venv_dir) in rebinds
+    assert str(uv_py_root) in rebinds
+
