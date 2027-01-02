@@ -406,6 +406,32 @@ def is_any_test_path(rel_path: str) -> bool:
     return is_python_test_path(rel_path) or is_node_test_path(rel_path)
 
 
+_RUNNER_SHADOW_FILENAMES = frozenset(
+    {
+        "pytest.py",
+        "_pytest.py",
+        "sitecustomize.py",
+        "usercustomize.py",
+        ".pnp.cjs",
+        ".pnp.loader.mjs",
+    }
+)
+
+
+def is_runner_shadowing_path(rel_path: str) -> bool:
+    """Return True for files that shadow Python/Node startup or test-runner imports."""
+    posix = PurePosixPath(normalize_policy_path(rel_path))
+    parts = [p.lower() for p in posix.parts]
+    name = posix.name.lower()
+    if name in _RUNNER_SHADOW_FILENAMES:
+        return True
+    if name.endswith(".pth"):
+        return True
+    if any(part in ("_pytest", "node_modules") for part in parts):
+        return True
+    return len(parts) >= 2 and parts[-2] == "pytest" and name == "__init__.py"
+
+
 def is_node_protected_config(rel_path: str) -> bool:
     normalized = normalize_policy_path(rel_path)
     if is_policy_file(normalized):

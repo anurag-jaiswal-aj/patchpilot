@@ -16,6 +16,7 @@ from agent.languages import (
     get_language_adapter,
     is_any_test_path,
     is_node_protected_config,
+    is_runner_shadowing_path,
     resolve_npm_test_command,
     validate_test_command,
 )
@@ -231,6 +232,11 @@ def _validate_target_path(
         raise ExternalPatchError(
             "TAMPER_DETECTED",
             f"Refusing external edit to test file: {normalized}",
+        )
+    if is_runner_shadowing_path(normalized):
+        raise ExternalPatchError(
+            "TAMPER_DETECTED",
+            f"Refusing external edit to runner-shadowing file: {normalized}",
         )
     if adapter.is_protected_config(normalized):
         raise ExternalPatchError(

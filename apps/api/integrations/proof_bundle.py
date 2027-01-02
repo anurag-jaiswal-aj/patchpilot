@@ -353,10 +353,13 @@ def render_proof_card_markdown(bundle: ProofBundle) -> str:
         sig = bundle.signature
         attestation_lines.append(
             f"- **Attestation:** Ed25519 · key `{sig.key_id}` · "
-            f"verify via `patchpilot verify-proof proof.json --public-key {sig.public_key}` "
-            "(pin key out-of-band or fetch from trusted `GET /api/public-key`)"
+            'verify via `patchpilot verify-proof proof.json --public-key "<PINNED_PUBKEY>"` '
+            "(do NOT trust the key embedded in this bundle; pin out-of-band or use "
+            "`--public-key-url https://<trusted-host>/api/public-key`)"
         )
-        attestation_lines.append(f"- **Public Key (Ed25519):** `{sig.public_key}`")
+        attestation_lines.append(
+            f"- **Embedded Public Key (untrusted; compare with pinned key):** `{sig.public_key}`"
+        )
     attestation_row = (
         [
             f"| Attestation | Ed25519 · key `{bundle.signature.key_id}` | "

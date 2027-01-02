@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import io
 import json
 import re
@@ -16,7 +17,7 @@ import httpx
 
 from agent.dedup import normalize_repo_key
 from agent.grader import GradeResult, grade_baseline_only, grade_external_patch
-from agent.languages import is_any_test_path
+from agent.languages import is_any_test_path, is_node_protected_config, is_runner_shadowing_path
 from agent.policy import (
     RepoPolicy,
     is_policy_file,
@@ -26,6 +27,7 @@ from agent.policy import (
 )
 from agent.risk_gate import (
     _is_auth_or_security,
+    _is_build_or_deploy_script,
     _is_env_config_or_ci,
     _is_github_workflow,
     _is_migration,
@@ -42,6 +44,16 @@ _MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
+class RawGitChange:
+    old_mode: str
+    new_mode: str
+    old_sha: str
+    new_sha: str
+    status: str
+    path: str
+
+
+@dataclass(frozen=True)
 class PRGradeContext:
     pr_number: int | None
     base_sha: str
@@ -53,6 +65,10 @@ class PRGradeContext:
     out_of_workdir_files: tuple[str, ...] = ()
     out_of_workdir_risk_reasons: tuple[str, ...] = ()
     out_of_workdir_tamper: tuple[str, str] | None = None
+    all_changed_paths: tuple[str, ...] = ()
+    uninspectable_paths: tuple[str, ...] = ()
+    uninspectable_reasons: tuple[str, ...] = ()
+    raw_tamper: tuple[str, str] | None = None
     repo_root: Path | None = None
     has_base: bool = False
 
@@ -260,6 +276,12 @@ def _inspect_outside_path(
             f"Refusing external edit to test file outside working-directory "
             f"'{rel_workdir}': {norm}",
         ), []
+    if is_runner_shadowing_path(norm):
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external edit to runner-shadowing file outside working-directory "
+            f"'{rel_workdir}': {norm}",
+        ), []
 
     reasons: list[str] = []
     if _is_github_workflow(posix) or (
@@ -267,6 +289,11 @@ def _inspect_outside_path(
     ):
         reasons.append(
             f"Out-of-working-directory '{rel_workdir}' diff touches env/config/CI file: {norm}"
+        )
+    elif policy.use_default_risk_rules and _is_build_or_deploy_script(posix):
+        reasons.append(
+            f"Out-of-working-directory '{rel_workdir}' diff touches "
+            f"build/deploy/install script: {norm}"
         )
     elif policy.use_default_risk_rules and _is_auth_or_security(posix):
         reasons.append(
@@ -445,6 +472,278 @@ def _fetch_pr_diff_api(
         return resp.text
 
 
+_ZERO_OID_RE = re.compile(r"^0+$")
+
+
+def _parse_git_raw_diff_z(raw_bytes: bytes) -> list[RawGitChange]:
+    """Parse `git diff --raw -z --no-renames` records without losing special paths."""
+    if not raw_bytes:
+        return []
+    tokens = raw_bytes.split(b"\x00")
+    changes: list[RawGitChange] = []
+    idx = 0
+    while idx < len(tokens):
+        header_raw = tokens[idx]
+        idx += 1
+        if not header_raw:
+            continue
+        if not header_raw.startswith(b":"):
+            raise ValueError(f"Unexpected git --raw -z record header: {header_raw!r}")
+        parts = header_raw[1:].decode("ascii", errors="strict").split(" ")
+        if len(parts) != 5:
+            raise ValueError(f"Malformed git --raw -z header: {header_raw!r}")
+        old_mode, new_mode, old_sha, new_sha, status = parts
+        if idx >= len(tokens):
+            raise ValueError(f"Missing path token in git --raw -z record: {header_raw!r}")
+        path_raw = tokens[idx]
+        idx += 1
+        path_str = path_raw.decode("utf-8", errors="surrogateescape")
+        changes.append(
+            RawGitChange(
+                old_mode=old_mode,
+                new_mode=new_mode,
+                old_sha=old_sha,
+                new_sha=new_sha,
+                status=status,
+                path=path_str,
+            )
+        )
+        # Defensive guard if git somehow emits a 2-path rename/copy record.
+        if status.startswith(("R", "C")) and idx < len(tokens):
+            target_str = tokens[idx].decode("utf-8", errors="surrogateescape")
+            idx += 1
+            changes.append(
+                RawGitChange(
+                    old_mode="000000",
+                    new_mode=new_mode,
+                    old_sha="0" * len(old_sha),
+                    new_sha=new_sha,
+                    status="A",
+                    path=target_str,
+                )
+            )
+    return changes
+
+
+def _read_git_blob(sha: str, *, cwd: Path) -> bytes:
+    res = _run_git(["cat-file", "blob", sha], cwd=cwd, check=True, timeout=20)
+    return res.stdout
+
+
+def _decode_utf8_text_blob(raw: bytes) -> str | None:
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _build_unified_diff_for_blob(
+    path: str, old_text: str | None, new_text: str | None
+) -> str:
+    old_lines = [] if old_text is None else old_text.splitlines(keepends=True)
+    new_lines = [] if new_text is None else new_text.splitlines(keepends=True)
+    fromfile = "/dev/null" if old_text is None else f"a/{path}"
+    tofile = "/dev/null" if new_text is None else f"b/{path}"
+    lines = [f"diff --git a/{path} b/{path}\n"]
+    if old_text is None and new_text == "":
+        lines.extend([f"--- {fromfile}\n", f"+++ {tofile}\n"])
+        return "".join(lines)
+    if old_text == "" and new_text is None:
+        lines.extend([f"--- {fromfile}\n", f"+++ {tofile}\n"])
+        return "".join(lines)
+    diff_iter = list(
+        difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile)
+    )
+    if not diff_iter:
+        return ""
+    for line in diff_iter:
+        if line.endswith("\n"):
+            lines.append(line)
+        else:
+            lines.append(f"{line}\n\\ No newline at end of file\n")
+    return "".join(lines)
+
+
+def _check_raw_path_tamper_and_risk(
+    norm: str,
+    policy: RepoPolicy,
+) -> tuple[tuple[str, str] | None, list[str]]:
+    if is_policy_file(norm):
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external change to policy file: {norm}",
+        ), []
+    if is_any_test_path(norm):
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external change to test file: {norm}",
+        ), []
+    if is_runner_shadowing_path(norm):
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external change to runner-shadowing file: {norm}",
+        ), []
+    if is_node_protected_config(norm) or PurePosixPath(norm).name.lower() == "pyproject.toml":
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external change to protected config file: {norm}",
+        ), []
+    if policy.forbidden_paths:
+        matched = matches_any_glob(norm, policy.forbidden_paths)
+        if matched is not None:
+            return (
+                "POLICY_VIOLATION",
+                f"External change touches forbidden path {norm} (matched {matched})",
+            ), []
+    posix = PurePosixPath(norm)
+    reasons: list[str] = []
+    if _is_github_workflow(posix) or (
+        policy.use_default_risk_rules and _is_env_config_or_ci(posix)
+    ):
+        reasons.append(f"Touches env/config/CI file(s): {norm}")
+    elif policy.use_default_risk_rules and _is_build_or_deploy_script(posix):
+        reasons.append(f"Touches build/deploy/install script(s): {norm}")
+    elif policy.use_default_risk_rules and _is_auth_or_security(posix):
+        reasons.append(f"Touches auth/security file(s): {norm}")
+    elif policy.use_default_risk_rules and _is_migration(posix):
+        reasons.append(f"Touches database migration/SQL file(s): {norm}")
+    if policy.require_approval_paths:
+        matched_req = matches_any_glob(norm, policy.require_approval_paths)
+        if matched_req is not None:
+            reasons.append(
+                f"Touches policy-protected path {norm} (matched {matched_req})"
+            )
+    return None, reasons
+
+
+def _inspect_raw_git_changes(
+    *,
+    diff_base: str,
+    head_sha: str,
+    repo_root: Path,
+    policy: RepoPolicy,
+) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, str] | None]:
+    """Build diff directly from git raw entries + blob objects (immune to .gitattributes)."""
+    raw_res = _run_git(
+        ["diff", "--raw", "-z", "--no-renames", "--no-ext-diff", diff_base, head_sha],
+        cwd=repo_root,
+        check=True,
+        timeout=20,
+    )
+    changes = _parse_git_raw_diff_z(raw_res.stdout)
+    diff_chunks: list[str] = []
+    all_paths: list[str] = []
+    uninspectable_paths: list[str] = []
+    uninspectable_reasons: list[str] = []
+    first_tamper: tuple[str, str] | None = None
+
+    for change in changes:
+        try:
+            rel_obj = validate_relative_path(change.path)
+        except SandboxPathError:
+            all_paths.append(change.path)
+            if first_tamper is None:
+                first_tamper = (
+                    "TAMPER_DETECTED",
+                    f"Unsafe path in git tree diff: {change.path!r}",
+                )
+            continue
+
+        norm = normalize_policy_path(rel_obj.as_posix())
+        if norm not in all_paths:
+            all_paths.append(norm)
+
+        tamper, risk_reasons = _check_raw_path_tamper_and_risk(norm, policy)
+        if tamper is not None and first_tamper is None:
+            first_tamper = tamper
+
+        is_surrogate_name = any(0xDC80 <= ord(ch) <= 0xDCFF for ch in change.path)
+        is_submodule = "160000" in (change.old_mode, change.new_mode)
+        is_symlink = "120000" in (change.old_mode, change.new_mode)
+        mode_changed = (
+            change.old_mode != "000000"
+            and change.new_mode != "000000"
+            and change.old_mode != change.new_mode
+        )
+        path_uninspectable = False
+
+        if is_surrogate_name:
+            uninspectable_reasons.append(f"Non-UTF-8 filename in PR diff: {norm!r}")
+            path_uninspectable = True
+        if is_submodule:
+            uninspectable_reasons.append(
+                f"Uninspectable submodule/gitlink change ({change.old_mode} -> "
+                f"{change.new_mode}): {norm}"
+            )
+            path_uninspectable = True
+        elif is_symlink:
+            uninspectable_reasons.append(
+                f"Uninspectable symlink change ({change.old_mode} -> "
+                f"{change.new_mode}): {norm}"
+            )
+            path_uninspectable = True
+        else:
+            if mode_changed:
+                uninspectable_reasons.append(
+                    f"File mode changed ({change.old_mode} -> {change.new_mode}): {norm}"
+                )
+                path_uninspectable = True
+            has_old = (
+                change.old_mode != "000000" and _ZERO_OID_RE.match(change.old_sha) is None
+            )
+            has_new = (
+                change.new_mode != "000000" and _ZERO_OID_RE.match(change.new_sha) is None
+            )
+            try:
+                old_raw = _read_git_blob(change.old_sha, cwd=repo_root) if has_old else None
+                new_raw = _read_git_blob(change.new_sha, cwd=repo_root) if has_new else None
+            except subprocess.SubprocessError as exc:
+                uninspectable_reasons.append(
+                    f"Unreadable git blob for {norm}: {type(exc).__name__}"
+                )
+                path_uninspectable = True
+            else:
+                old_text = None if old_raw is None else _decode_utf8_text_blob(old_raw)
+                new_text = None if new_raw is None else _decode_utf8_text_blob(new_raw)
+                if (old_raw is not None and old_text is None) or (
+                    new_raw is not None and new_text is None
+                ):
+                    uninspectable_reasons.append(
+                        f"Binary or non-UTF-8 file changed: {norm}"
+                    )
+                    path_uninspectable = True
+                elif old_text != new_text:
+                    chunk = _build_unified_diff_for_blob(norm, old_text, new_text)
+                    if chunk:
+                        diff_chunks.append(chunk)
+
+        if path_uninspectable:
+            if norm not in uninspectable_paths:
+                uninspectable_paths.append(norm)
+            for reason in risk_reasons:
+                if reason not in uninspectable_reasons:
+                    uninspectable_reasons.append(reason)
+
+    return (
+        "".join(diff_chunks),
+        tuple(all_paths),
+        tuple(uninspectable_paths),
+        tuple(uninspectable_reasons),
+        first_tamper,
+    )
+
+
+def _resolve_merge_base(base_sha: str, head_sha: str, *, cwd: Path) -> str:
+    res = _run_git(["merge-base", base_sha, head_sha], cwd=cwd, check=False, timeout=20)
+    if res.returncode == 0:
+        mb = res.stdout.decode("utf-8", errors="ignore").strip()
+        if mb and _git_commit_exists(mb, cwd=cwd):
+            return mb
+    return base_sha
+
+
 def extract_pr_context(
     *,
     env: Mapping[str, str],
@@ -487,43 +786,36 @@ def extract_pr_context(
     has_base = _try_fetch_commit(base_sha, cwd=repo_root) if base_sha else False
     has_head = _try_fetch_commit(head_sha, cwd=repo_root) if head_sha else False
 
-    diff_text = ""
+    repo_id = repo_slug or working_dir.name
+    diff_base = base_sha
     if has_base and has_head:
-        try:
-            diff_res = _run_git(
-                ["diff", "--no-ext-diff", f"{base_sha}...{head_sha}"],
-                cwd=repo_root,
-                check=True,
-                timeout=20,
-            )
-            diff_text = diff_res.stdout.decode("utf-8", errors="replace")
-        except subprocess.CalledProcessError:
-            _run_git(
-                ["fetch", "--no-tags", "--depth=1", "origin", base_sha, head_sha],
-                cwd=repo_root,
-                check=False,
-                timeout=20,
-            )
-            has_base = _git_commit_exists(base_sha, cwd=repo_root)
-            has_head = _git_commit_exists(head_sha, cwd=repo_root)
-            two_dot = (
-                _run_git(
-                    ["diff", "--no-ext-diff", base_sha, head_sha],
-                    cwd=repo_root,
-                    check=False,
-                    timeout=20,
-                )
-                if (has_base and has_head)
-                else None
-            )
-            if two_dot is not None and two_dot.returncode == 0:
-                diff_text = two_dot.stdout.decode("utf-8", errors="replace")
-            elif pr_number is not None and github_token and repo_slug:
-                diff_text = _fetch_pr_diff_api(
-                    repo_slug, pr_number, github_token, client=github_client
-                )
-            else:
-                raise
+        diff_base = _resolve_merge_base(base_sha, head_sha, cwd=repo_root)
+
+    if has_base:
+        base_files = _load_base_workspace_from_git(diff_base, working_dir, repo_id)
+    else:
+        base_files = load_workspace(working_dir, repo_id=repo_id).files
+
+    loaded_policy = load_policy_from_workspace(base_files)
+    all_changed_paths: tuple[str, ...] = ()
+    uninspectable_paths: tuple[str, ...] = ()
+    uninspectable_reasons: tuple[str, ...] = ()
+    raw_tamper: tuple[str, str] | None = None
+    diff_text = ""
+
+    if has_base and has_head:
+        (
+            diff_text,
+            all_changed_paths,
+            uninspectable_paths,
+            uninspectable_reasons,
+            raw_tamper,
+        ) = _inspect_raw_git_changes(
+            diff_base=diff_base,
+            head_sha=head_sha,
+            repo_root=repo_root,
+            policy=loaded_policy.policy,
+        )
     elif pr_number is not None and github_token and repo_slug:
         if base_sha and head_sha:
             _run_git(
@@ -533,35 +825,71 @@ def extract_pr_context(
                 timeout=20,
             )
             has_base = _git_commit_exists(base_sha, cwd=repo_root)
-        diff_text = _fetch_pr_diff_api(
-            repo_slug, pr_number, github_token, client=github_client
-        )
+            has_head = _git_commit_exists(head_sha, cwd=repo_root)
+        if has_base and has_head:
+            diff_base = _resolve_merge_base(base_sha, head_sha, cwd=repo_root)
+            base_files = _load_base_workspace_from_git(diff_base, working_dir, repo_id)
+            loaded_policy = load_policy_from_workspace(base_files)
+            (
+                diff_text,
+                all_changed_paths,
+                uninspectable_paths,
+                uninspectable_reasons,
+                raw_tamper,
+            ) = _inspect_raw_git_changes(
+                diff_base=diff_base,
+                head_sha=head_sha,
+                repo_root=repo_root,
+                policy=loaded_policy.policy,
+            )
+        else:
+            diff_text = _fetch_pr_diff_api(
+                repo_slug, pr_number, github_token, client=github_client
+            )
+            uninspectable_reasons = (
+                "Unverified git tree delta: PR graded from REST diff text without local "
+                "raw commit objects (binary/mode/.gitattributes hidden changes cannot be "
+                "ruled out)",
+            )
     else:
         raise ValueError(
             "Unable to resolve PR diff: supply a pull_request event payload or "
             "pr-number + github-token."
         )
 
-    repo_id = repo_slug or working_dir.name
-    if has_base:
-        base_files = _load_base_workspace_from_git(base_sha, working_dir, repo_id)
-    else:
-        base_files = load_workspace(working_dir, repo_id=repo_id).files
-
-    loaded_policy = load_policy_from_workspace(base_files)
     scoped = scope_diff_to_workdir(diff_text, rel_workdir, policy=loaded_policy.policy)
+    extra_outside_files = list(scoped.out_of_workdir_files)
+    extra_outside_reasons = list(scoped.out_of_workdir_risk_reasons)
+    out_tamper = scoped.out_of_workdir_tamper
+    if rel_workdir and all_changed_paths:
+        prefix = f"{rel_workdir.strip('/')}/"
+        for changed in all_changed_paths:
+            if changed.startswith(prefix):
+                continue
+            if changed not in extra_outside_files:
+                extra_outside_files.append(changed)
+            t_err, o_reasons = _inspect_outside_path(changed, rel_workdir, loaded_policy.policy)
+            if t_err is not None and out_tamper is None:
+                out_tamper = t_err
+            for reason in o_reasons:
+                if reason not in extra_outside_reasons:
+                    extra_outside_reasons.append(reason)
 
     return PRGradeContext(
         pr_number=pr_number,
-        base_sha=base_sha,
+        base_sha=diff_base,
         head_sha=head_sha,
         diff=scoped.scoped_diff,
         base_workspace_files=base_files,
         rel_workdir=rel_workdir,
         raw_diff=diff_text,
-        out_of_workdir_files=scoped.out_of_workdir_files,
-        out_of_workdir_risk_reasons=scoped.out_of_workdir_risk_reasons,
-        out_of_workdir_tamper=scoped.out_of_workdir_tamper,
+        out_of_workdir_files=tuple(extra_outside_files),
+        out_of_workdir_risk_reasons=tuple(extra_outside_reasons),
+        out_of_workdir_tamper=out_tamper,
+        all_changed_paths=all_changed_paths,
+        uninspectable_paths=uninspectable_paths,
+        uninspectable_reasons=uninspectable_reasons,
+        raw_tamper=raw_tamper,
         repo_root=repo_root,
         has_base=has_base,
     )
@@ -582,6 +910,7 @@ def render_grade_card_markdown(
     pr_number: int | None,
     base_sha: str,
     head_sha: str,
+    all_changed_paths: Sequence[str] = (),
 ) -> str:
     pr_label = f"PR #{pr_number}" if pr_number is not None else "PR"
     commit_span = (
@@ -622,6 +951,11 @@ def render_grade_card_markdown(
     ]
     if result.files_touched:
         lines.append(f"- **Files Touched:** `{'`, `'.join(result.files_touched)}`")
+    extra_changed = [p for p in all_changed_paths if p not in set(result.files_touched)]
+    if extra_changed:
+        lines.append(
+            f"- **Additional Changed Paths (tree delta):** `{'`, `'.join(extra_changed)}`"
+        )
     if result.reasons:
         lines.extend(["", "### Reasons / Findings"])
         for reason in result.reasons:
@@ -632,10 +966,12 @@ def render_grade_card_markdown(
             lines.extend(
                 [
                     "",
-                    "Verify locally:",
+                    "Verify locally (pin the expected key out-of-band — "
+                    "do NOT copy the key embedded in this card):",
                     "```bash",
                     "patchpilot verify-proof proof-bundle.json "
-                    f"--public-key {bundle.signature.public_key}",
+                    '--public-key "<PINNED_ED25519_PUBLIC_KEY>"',
+                    "# or: --public-key-url https://<trusted-host>/api/public-key",
                     "```",
                 ]
             )
@@ -756,19 +1092,35 @@ def execute_grade_pr(
                 seed_temp_dir.cleanup()
                 seed_temp_dir = None
 
+    combined_extra_reasons = (
+        *pr_ctx.out_of_workdir_risk_reasons,
+        *pr_ctx.uninspectable_reasons,
+    )
     try:
-        if pr_ctx.out_of_workdir_tamper is not None:
+        if pr_ctx.raw_tamper is not None:
+            tamper_code, tamper_reason = pr_ctx.raw_tamper
+            result = GradeResult(
+                verdict="REJECTED",
+                status=tamper_code,
+                reasons=[tamper_reason, *combined_extra_reasons],
+                targeted_passed=False,
+                regression_passed=None,
+                files_touched=list(pr_ctx.all_changed_paths),
+            )
+        elif pr_ctx.out_of_workdir_tamper is not None:
             tamper_code, tamper_reason = pr_ctx.out_of_workdir_tamper
             result = GradeResult(
                 verdict="REJECTED",
                 status=tamper_code,
-                reasons=[tamper_reason, *pr_ctx.out_of_workdir_risk_reasons],
+                reasons=[tamper_reason, *combined_extra_reasons],
                 targeted_passed=False,
                 regression_passed=None,
-                files_touched=list(pr_ctx.out_of_workdir_files),
+                files_touched=list(pr_ctx.all_changed_paths or pr_ctx.out_of_workdir_files),
             )
         elif not pr_ctx.diff.strip():
-            if pr_ctx.rel_workdir and pr_ctx.raw_diff.strip():
+            if (pr_ctx.rel_workdir and (pr_ctx.raw_diff.strip() or pr_ctx.all_changed_paths)) or (
+                pr_ctx.uninspectable_paths
+            ):
                 result = grade_baseline_only(
                     workspace_files=pr_ctx.base_workspace_files,
                     test_command=test_command,
@@ -778,10 +1130,14 @@ def execute_grade_pr(
                     signing_private_key=signing_private_key,
                     timeout_seconds=timeout_seconds,
                     network_disabled=(sandbox_provider_name != "ci_runner"),
-                    extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
+                    extra_risk_reasons=combined_extra_reasons,
                     notes=[
-                        f"No files modified inside working-directory '{pr_ctx.rel_workdir}'; "
-                        "verified baseline suite cleanly"
+                        (
+                            f"No text hunks modified inside working-directory "
+                            f"'{pr_ctx.rel_workdir}'; verified baseline suite"
+                            if pr_ctx.rel_workdir
+                            else "No inspectable text hunks in PR; verified baseline suite"
+                        )
                     ],
                 )
             else:
@@ -804,7 +1160,7 @@ def execute_grade_pr(
                 flaky_check=flaky_check,
                 allow_passing_baseline=True,
                 allow_new_files=True,
-                extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
+                extra_risk_reasons=combined_extra_reasons,
                 signing_private_key=signing_private_key,
                 timeout_seconds=timeout_seconds,
                 network_disabled=(sandbox_provider_name != "ci_runner"),
@@ -815,6 +1171,32 @@ def execute_grade_pr(
         if seed_temp_dir is not None:
             seed_temp_dir.cleanup()
 
+    if pr_ctx.all_changed_paths and result.verdict in ("CHECKS_PASSED", "NEEDS_APPROVAL"):
+        clean_wd = pr_ctx.rel_workdir.strip("/")
+        accounted = {
+            (f"{clean_wd}/{p}" if clean_wd else p) for p in result.files_touched
+        }
+        accounted.update(pr_ctx.uninspectable_paths)
+        accounted.update(pr_ctx.out_of_workdir_files)
+        missing_paths = sorted(set(pr_ctx.all_changed_paths) - accounted)
+        if missing_paths:
+            result = GradeResult(
+                verdict="REJECTED",
+                status="UNACCOUNTED_CHANGES",
+                reasons=[
+                    "Changed path(s) unaccounted for in graded diff: "
+                    + ", ".join(missing_paths),
+                    *result.reasons,
+                ],
+                targeted_passed=False,
+                regression_passed=result.regression_passed,
+                unverified_report=result.unverified_report,
+                files_touched=sorted(set(result.files_touched) | set(missing_paths)),
+                risk_assessment=result.risk_assessment,
+                audit_verdict=result.audit_verdict,
+                proof_bundle=result.proof_bundle,
+            )
+
     proof_path = write_proof_artifact(working_dir, result)
     card_md = render_grade_card_markdown(
         result,
@@ -822,6 +1204,7 @@ def execute_grade_pr(
         pr_number=pr_ctx.pr_number,
         base_sha=pr_ctx.base_sha,
         head_sha=pr_ctx.head_sha,
+        all_changed_paths=pr_ctx.all_changed_paths,
     )
     comment_url = ""
     if github_token and repo_slug and pr_ctx.pr_number is not None:

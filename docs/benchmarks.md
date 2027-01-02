@@ -129,6 +129,7 @@ After fixing `" ".join(...)` argv splitting in `apps/api/agent/grader.py` and up
 
 On the `27` patches where targeted + regression tests passed (`14` correct + `13` Plain-CI false accepts):
 - **Wrong-but-passing caught (`NEEDS_APPROVAL`):** **`6/13` (`46.2%`)** | **False escalations (`NEEDS_APPROVAL` on correct):** **`4/14` (`28.6%`)** | **Remaining silent slips:** **`7/13` (`53.8%`)**.
+- **Plain summary:** Deterministic `grade-patch` caught `0/13` CI-passing bad patches (matching plain CI on these 48 diffs). On the `27` Arm-1-passing patches, a one-sided Fisher's exact test on `[[6, 7], [4, 10]]` gives **`p = 0.2928`**, so this sample cannot statistically distinguish the auditor's flagging from random escalation.
 - **By language (Arm 2 over all 48 patches):** `python` (`31` patches: `6` correct, `25` wrong) → `6` FA, `1` escalation; `node` (`17` patches: `8` correct, `9` wrong) → `1` FA, `3` escalations.
 
 ### Per-Patch Auditor Outcomes (`CHECKS_PASSED` Subset of 27 Patches)

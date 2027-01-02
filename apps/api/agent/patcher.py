@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from agent.languages import LanguageAdapter, is_any_test_path
+from agent.languages import LanguageAdapter, is_any_test_path, is_runner_shadowing_path
 from agent.policy import RepoPolicy, is_policy_file, matches_any_glob
 from agent.schemas import FileEdit, normalize_edit_aliases
 from sandbox.base import SandboxPathError
@@ -643,6 +643,10 @@ def apply_anchored_edits_with_stats(
             )
         if adapter.is_test_file(normalized) or is_any_test_path(normalized):
             raise PatchApplyError(f"Refusing to modify test file: {normalized}", retryable=False)
+        if is_runner_shadowing_path(normalized):
+            raise PatchApplyError(
+                f"Refusing to modify runner-shadowing file: {normalized}", retryable=False
+            )
         if is_policy_file(normalized):
             raise PatchApplyError(f"Refusing to modify policy file: {normalized}", retryable=False)
         if adapter.is_protected_config(normalized):

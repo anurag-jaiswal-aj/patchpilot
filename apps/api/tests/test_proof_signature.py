@@ -126,7 +126,8 @@ def test_ed25519_sign_verify_roundtrip_and_tamper_detection() -> None:
     md = render_proof_card_markdown(signed)
     assert f"Ed25519 · key `{pub_info['key_id']}`" in md
     assert "GET /api/public-key" in md
-    assert f"patchpilot verify-proof proof.json --public-key {pub_info['public_key']}" in md
+    assert 'patchpilot verify-proof proof.json --public-key "<PINNED_PUBKEY>"' in md
+    assert f"--public-key {pub_info['public_key']}" not in md
 
 
 def test_signing_legacy_unsigned_bundle_preserves_sha256() -> None:

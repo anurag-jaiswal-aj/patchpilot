@@ -259,10 +259,10 @@ export function ProofCard({ bundle, visible, runId }: ProofCardProps) {
                   <button
                     type="button"
                     aria-label="Copy verify-proof CLI command"
-                    title={`uv run python -m cli verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`}
+                    title='uv run python -m cli verify-proof proof.json --public-key "<PINNED_ED25519_PUBLIC_KEY>"'
                     onClick={() =>
                       void handleCopyText(
-                        `uv run python -m cli verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`,
+                        'uv run python -m cli verify-proof proof.json --public-key "<PINNED_ED25519_PUBLIC_KEY>"',
                         setCopiedCmd
                       )
                     }

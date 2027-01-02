@@ -283,7 +283,7 @@ class AuditLLMOutput(BaseModel):
 
 
 class AuditVerdict(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     approved: bool
     severity: Literal["LOW", "MEDIUM", "HIGH"]
@@ -295,7 +295,7 @@ class AuditVerdict(BaseModel):
 
 
 class ProofReproduction(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     command: list[str]
     exit_code: int
@@ -315,7 +315,7 @@ class ProofReproduction(BaseModel):
 
 
 class ProofVerification(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     command: list[str]
     exit_code: int
@@ -326,7 +326,7 @@ class ProofVerification(BaseModel):
 
 
 class ProofPolicy(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     source: PolicySource
     policy_sha256: str
@@ -335,7 +335,7 @@ class ProofPolicy(BaseModel):
 
 
 class ProofBudget(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     steps_used: int
     max_steps: int
@@ -347,7 +347,7 @@ class ProofBudget(BaseModel):
 
 
 class ProofSignature(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     algorithm: Literal["ed25519"] = "ed25519"
     key_id: str
@@ -357,7 +357,7 @@ class ProofSignature(BaseModel):
 
 
 class ProofBundle(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     bundle_version: str = "1.0"
     bundle_sha256: str

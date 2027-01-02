@@ -196,25 +196,6 @@ while [ "$k" -lt "$RO_N" ]; do
   k=$((k + 1))
 done
 
-nk=0
-while [ "$nk" -lt "$NM_N" ]; do
-  eval "nm_dst=\$NM_DST_$nk"
-  mkdir -p "/mnt/ov_u_$nk" "/mnt/ov_w_$nk" "$nm_dst"
-  if mount -t overlay overlay \
-    -o "lowerdir=/mnt/nm_$nk,upperdir=/mnt/ov_u_$nk,workdir=/mnt/ov_w_$nk" \
-    "$nm_dst" 2>/dev/null; then
-    chmod 0755 "$nm_dst"
-    mkdir -p "$nm_dst/.vite-temp" "$nm_dst/.vite" "$nm_dst/.mf" \
-      "$nm_dst/.vitest-cache" "$nm_dst/.cache"
-    chmod 0777 "$nm_dst/.vite-temp" "$nm_dst/.vite" "$nm_dst/.mf" \
-      "$nm_dst/.vitest-cache" "$nm_dst/.cache"
-  else
-    mount --bind "/mnt/nm_$nk" "$nm_dst"
-    mount -o remount,ro,bind "$nm_dst"
-  fi
-  nk=$((nk + 1))
-done
-
 m=0
 while [ "$m" -lt "$M_N" ]; do
   eval "mp=\$MASK_PATH_$m"
@@ -222,6 +203,49 @@ while [ "$m" -lt "$M_N" ]; do
     mount -o remount,ro "$mp"
   fi
   m=$((m + 1))
+done
+
+mount -o remount,bind,ro /
+if [ -r /proc/mounts ]; then
+  awk '{print $2}' /proc/mounts | while IFS= read -r submp; do
+    case "$submp" in
+      /|/mnt|/mnt/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+        continue
+        ;;
+    esac
+    mount -o remount,bind,ro "$submp" 2>/dev/null || true
+  done
+fi
+
+nk=0
+while [ "$nk" -lt "$NM_N" ]; do
+  eval "nm_dst=\$NM_DST_$nk"
+  mkdir -p "/mnt/ov_u_$nk" "/mnt/ov_w_$nk" "$nm_dst"
+  if mount -t overlay overlay \
+    -o "lowerdir=/mnt/nm_$nk,upperdir=/mnt/ov_u_$nk,workdir=/mnt/ov_w_$nk" \
+    "$nm_dst" 2>/dev/null; then
+    if [ ! -L "$nm_dst" ] && [ -d "$nm_dst" ]; then
+      chmod 0755 "$nm_dst"
+      for sub in .vite-temp .vite .mf .vitest-cache .cache; do
+        if [ -L "/mnt/nm_$nk/$sub" ] || [ -L "$nm_dst/$sub" ]; then
+          continue
+        fi
+        if [ -e "$nm_dst/$sub" ] && [ ! -d "$nm_dst/$sub" ]; then
+          continue
+        fi
+        if [ ! -e "$nm_dst/$sub" ]; then
+          mkdir "$nm_dst/$sub" 2>/dev/null || continue
+        fi
+        if [ ! -L "$nm_dst/$sub" ] && [ -d "$nm_dst/$sub" ]; then
+          chmod 0777 "$nm_dst/$sub"
+        fi
+      done
+    fi
+  else
+    mount --bind "/mnt/nm_$nk" "$nm_dst"
+    mount -o remount,ro,bind "$nm_dst"
+  fi
+  nk=$((nk + 1))
 done
 
 cd "$CHILD_WORK"
@@ -242,8 +266,11 @@ def _is_top_level_system_dir(path: Path) -> bool:
     return posix in _DOCKER_ONLY_SKIP_PREFIXES or len(path.parts) <= 1
 
 
+_EXTRA_HOST_MASK_DIRS = ("/srv", "/root", "/home", "/var/www", "/media")
+
+
 def _collect_mask_paths(base_env: Mapping[str, str]) -> list[str]:
-    raw_candidates: list[str] = []
+    raw_candidates: list[str] = list(_EXTRA_HOST_MASK_DIRS)
     for key in ("HOME", "GITHUB_WORKSPACE", "RUNNER_TEMP"):
         val = (base_env.get(key) or "").strip()
         if val:
@@ -552,6 +579,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 (
                     "mount --make-rprivate / && "
                     "mount -t tmpfs -o size=1m tmpfs /mnt && "
+                    "mount -o remount,bind,ro / && "
                     "setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- true"
                 ),
             ],

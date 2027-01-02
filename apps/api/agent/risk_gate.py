@@ -38,8 +38,29 @@ _CONFIG_FILENAMES = frozenset(
         "pyproject.toml",
         "docker-compose.yml",
         "docker-compose.yaml",
+        ".gitattributes",
+        ".gitmodules",
     }
 )
+
+_BUILD_DEPLOY_FILENAMES = frozenset(
+    {
+        "setup.py",
+        "setup.cfg",
+        "makefile",
+        "gnumakefile",
+        "justfile",
+        "procfile",
+        "rakefile",
+        "build.py",
+        "deploy.py",
+        "hatch_build.py",
+        "noxfile.py",
+        "tox.ini",
+    }
+)
+
+_BUILD_DEPLOY_SUFFIXES = frozenset({".sh", ".bash", ".zsh", ".ksh", ".ps1", ".bat", ".cmd"})
 
 _CONFIG_SUFFIXES = frozenset({".toml", ".yaml", ".yml", ".ini", ".cfg"})
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
@@ -82,6 +103,13 @@ def _is_env_config_or_ci(path: PurePosixPath) -> bool:
     if lower_name in _CONFIG_FILENAMES:
         return True
     return path.suffix.lower() in _CONFIG_SUFFIXES
+
+
+def _is_build_or_deploy_script(path: PurePosixPath) -> bool:
+    lower_name = path.name.lower()
+    if lower_name in _BUILD_DEPLOY_FILENAMES:
+        return True
+    return path.suffix.lower() in _BUILD_DEPLOY_SUFFIXES
 
 
 _SUSPICIOUS_HOOK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -173,6 +201,12 @@ def assess_patch_risk(
         config_files = [p for p in unique_files if _is_env_config_or_ci(PurePosixPath(p))]
         if config_files:
             reasons.append(f"Touches env/config/CI file(s): {', '.join(config_files)}")
+
+        script_files = [p for p in unique_files if _is_build_or_deploy_script(PurePosixPath(p))]
+        if script_files:
+            reasons.append(
+                f"Touches build/deploy/install script(s): {', '.join(script_files)}"
+            )
     else:
         workflow_files = [p for p in unique_files if _is_github_workflow(PurePosixPath(p))]
         if workflow_files:

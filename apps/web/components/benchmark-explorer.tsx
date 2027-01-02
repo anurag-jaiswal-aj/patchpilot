@@ -227,7 +227,7 @@ export function BenchmarkExplorer() {
               <p className="mt-2 text-xs text-neutral-400">
                 False reject: 0/14 (0.0%) · Median{" "}
                 {GRADER_BENCHMARK.arm1_deterministic.median_latency_s.toFixed(2)}s ·
-                Rejects 21/34 bad patches statically/test-side without touching an LLM.
+                Caught 0/13 CI-passing bad patches (matched plain CI on these 48 diffs).
               </p>
             </div>
 
@@ -261,7 +261,8 @@ export function BenchmarkExplorer() {
                   {GRADER_BENCHMARK.arm2_with_auditor.ci_false_accepts_caught_total}/13 (
                   {formatPct(GRADER_BENCHMARK.arm2_with_auditor.catch_rate_on_ci_fa)})
                 </span>{" "}
-                CI false accepts · 0/14 rejected (4/14 escalated `NEEDS_APPROVAL`) ·{" "}
+                CI false accepts · 0/14 rejected (4/14 escalated `NEEDS_APPROVAL`,
+                one-sided Fisher p = 0.293 — inconclusive at n = 27) ·{" "}
                 ${GRADER_BENCHMARK.arm2_with_auditor.avg_est_cost_usd_per_audit.toFixed(5)}
                 /audit · Median{" "}
                 {GRADER_BENCHMARK.arm2_with_auditor.median_latency_s.toFixed(2)}s.

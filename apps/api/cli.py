@@ -14,7 +14,11 @@ from agent.router import LLMRouter
 from agent.schemas import FailureReport, ProofBundle, RunStatus
 from agent.workspace import capture_failure_trace, load_workspace
 from config import Settings
-from integrations.proof_bundle import verify_proof_bundle, verify_proof_signature
+from integrations.proof_bundle import (
+    compute_bundle_sha256,
+    verify_proof_bundle,
+    verify_proof_signature,
+)
 from observability.langfuse_tracer import build_tracer
 from retrieval.embeddings import GeminiEmbeddingProvider
 from retrieval.hybrid import HybridCodeRetriever
@@ -255,7 +259,7 @@ def _run_verify_proof(argv: Sequence[str]) -> int:
         print(f"Error: Invalid ProofBundle schema: {exc}", file=sys.stderr)
         return 1
 
-    if not verify_proof_bundle(bundle):
+    if not verify_proof_bundle(bundle) or compute_bundle_sha256(candidate) != bundle.bundle_sha256:
         print("INVALID: bundle_sha256 mismatch (proof content tampered).", file=sys.stderr)
         return 1
 
