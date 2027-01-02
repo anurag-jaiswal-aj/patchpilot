@@ -765,3 +765,27 @@ def test_action_auto_sandbox_selection() -> None:
         == "ci_runner"
     )
 
+
+def test_render_grade_card_marks_unverified_report() -> None:
+    from action_grade_pr import render_grade_card_markdown
+    from agent.grader import GradeResult
+
+    res = GradeResult(
+        verdict="NEEDS_APPROVAL",
+        status="NEEDS_APPROVAL",
+        reasons=["NO_STRUCTURED_REPORT: opaque npm test"],
+        targeted_passed=True,
+        regression_passed=None,
+        unverified_report=True,
+        files_touched=["src/calc.js"],
+    )
+    md = render_grade_card_markdown(
+        res,
+        repo_id="acme/repo",
+        pr_number=7,
+        base_sha="1111111111111111",
+        head_sha="2222222222222222",
+    )
+    assert "targeted=`UNVERIFIED (exit=0, no structured report)`" in md
+    assert "targeted=`PASS`" not in md
+

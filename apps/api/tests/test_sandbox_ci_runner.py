@@ -370,3 +370,27 @@ def test_ci_runner_collect_ro_rebinds_includes_pyvenv_uv_runtime(tmp_path: Path)
     assert str(venv_dir) in rebinds
     assert str(uv_py_root) in rebinds
 
+
+def test_ci_runner_masks_runner_temp_and_rejects_newline_rebind(tmp_path: Path) -> None:
+    import os
+
+    from sandbox.ci_runner_impl import _collect_mask_paths, _collect_ro_rebinds
+
+    home_dir = Path(os.path.abspath(tmp_path / "runner_home"))
+    runner_temp = Path(os.path.abspath(tmp_path / "runner_temp_external"))
+    nl_venv = runner_temp / "bad\nvenv"
+    home_dir.mkdir(parents=True)
+    nl_venv.mkdir(parents=True)
+
+    masks = _collect_mask_paths({"HOME": str(home_dir), "RUNNER_TEMP": str(runner_temp)})
+    assert str(home_dir.resolve()) in masks
+    assert str(runner_temp.resolve()) in masks
+
+    rebinds = _collect_ro_rebinds(
+        [str(runner_temp)],
+        {"VIRTUAL_ENV": str(nl_venv)},
+        "/usr/bin/python3",
+    )
+    assert all("\n" not in item for item in rebinds)
+    assert str(nl_venv) not in rebinds
+

@@ -258,7 +258,10 @@ def render_grade_card_markdown(
     commit_span = (
         f"`{base_sha[:7]}...{head_sha[:7]}`" if (base_sha and head_sha) else "`working-tree`"
     )
-    targeted_label = "PASS" if result.targeted_passed else "FAIL"
+    if result.unverified_report and result.targeted_passed:
+        targeted_label = "UNVERIFIED (exit=0, no structured report)"
+    else:
+        targeted_label = "PASS" if result.targeted_passed else "FAIL"
     reg_label = (
         "N/A"
         if result.regression_passed is None

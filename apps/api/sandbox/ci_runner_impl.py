@@ -205,7 +205,7 @@ def _is_top_level_system_dir(path: Path) -> bool:
 
 def _collect_mask_paths(base_env: Mapping[str, str]) -> list[str]:
     raw_candidates: list[str] = []
-    for key in ("HOME", "GITHUB_WORKSPACE"):
+    for key in ("HOME", "GITHUB_WORKSPACE", "RUNNER_TEMP"):
         val = (base_env.get(key) or "").strip()
         if val:
             raw_candidates.append(val)
@@ -282,7 +282,7 @@ def _collect_ro_rebinds(
 
     selected: list[Path] = []
     for raw in candidates:
-        if not raw or "\x00" in raw:
+        if not raw or "\x00" in raw or "\n" in raw:
             continue
         p = Path(os.path.abspath(raw))
         if not p.is_dir():

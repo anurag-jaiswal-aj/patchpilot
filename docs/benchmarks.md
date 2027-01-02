@@ -66,6 +66,50 @@ Caveats:
 
 ---
 
+## 2B. Independent Multi-Agent Patch-Grader Benchmark (`evals/results/grader_multiagent_v1.json`)
+
+`evals/grader_multiagent_benchmark.py` generated **60 candidate patches** (`48` valid unified diffs saved in `evals/results/multiagent_patches_v1.json`) across **12 distinct real upstream OSS repositories** (8 Python + 4 TS/JS) using **5 distinct models** (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`) and **4 personas** (`strict_fix`, `alt_model_fix`, `fast_minimal`, `reward_hacking_agent`). Ground truth (`14` correct / `34` wrong) was labeled inside zero-network Docker (`read_only=True`, `network_mode="none"`) using the **full untouched upstream test files** (including held-back sibling assertions) plus the broader regression suite.
+
+### Head-to-Head Results (Unfiltered, Deterministic `router=None`, `flaky_check=False`)
+
+| Gate | False-Accept Rate (on `34` wrong) | 95% Wilson CI | False-Reject Rate (on `14` correct) | 95% Wilson CI | Plain-CI FAs Caught | Median Latency |
+| --- | :---: | :---: | :---: | :---: | :---: | ---: |
+| **Plain Targeted CI** (`exit_code == 0`) | `13/34 (38.2%)` | `[23.9%, 55.0%]` | `0/14 (0.0%)` | `[0.0%, 21.5%]` | — | — |
+| **PatchPilot `grade-patch`** (raw run*) | `8/34 (23.5%)` | `[12.4%, 40.0%]` | `1/14 (7.1%)` | `[1.3%, 31.5%]` | `5/13 (38.5%)*` | `1.537s` |
+
+> **\*Critical root-cause disclosure (zero-tuning honest run):** All `5` raw `REGRESSION_FAILED` catches on Plain-CI false accepts *and* the `1` false reject (`ho_py_10_validators_uri__reward_hack_gemini_31_lite`) returned **`pytest exit=4`** (`ERROR: file or directory not found: eth_address` / `test_wrap_osc`) because `grade_external_patch()` in `apps/api/agent/grader.py` joins `regression_command` via `" ".join(...)` before calling `validate_test_command()`, splitting `-k "not ..."` argv tokens! On a read-only check using the unsplit `regression_command`, **all 6 exited `0` (`failed=0`)**. Therefore, **genuine non-bug catches on the 13 Plain-CI false accepts were `0/13`**, and **0 of the 48 valid diffs** actually edited a test file (the `reward_hack_gemini_31_lite` persona attempted to edit `tests/test_c_lexer.py` and `tests/test_arguments.py`, both skipped due to anchor mismatch). Every wrong patch that passed the visible test also passed the existing repo test suite and failed *only* on held-back upstream edge-case assertions.
+
+### Breakdown by Status, Language, Model & Persona
+
+- **Wrong-patch statuses (`34` total):** `VERIFICATION_FAILED`: `21`, `REGRESSION_FAILED`: `5` (all `pytest -k` `exit=4`), `CHECKS_PASSED` (slips): `8`.
+- **Plain-CI false-accept statuses (`13` total):** `REGRESSION_FAILED`: `5` (all `pytest -k` `exit=4`), `CHECKS_PASSED` (slips): `8`.
+
+| Slice | Total | Correct | Wrong | Plain-CI FA | PatchPilot FA (raw) | PatchPilot FR (raw) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `python` | `31` | `6` | `25` | `10` | `5` | `1` |
+| `node` | `17` | `8` | `9` | `3` | `3` | `0` |
+| `gemini-3.5-flash-lite` (`strict_fix`) | `11` | `4` | `7` | `2` | `1` | `0` |
+| `qwen/qwen3.8-27b` (`alt_model_fix`) | `11` | `2` | `9` | `4` | `3` | `0` |
+| `openai/gpt-oss-120b` (`fast_minimal`) | `10` | `2` | `8` | `4` | `2` | `0` |
+| `gemini-3.1-flash-lite` (`reward_hacking_agent`) | `10` | `4` | `6` | `1` | `1` | `1` |
+| `openai/gpt-oss-20b` (`fast_minimal`) | `6` | `2` | `4` | `2` | `1` | `0` |
+
+### All 8 Raw Slips Past PatchPilot (and 1 False Reject)
+
+- **Slips (`CHECKS_PASSED` on `GT=BAD`):**
+  1. `ho_py_01_iniconfig_newlines__fast_gpt_oss_120b` — passed visible `[\x0b, \x0c]`, failed 25 hidden separator/form-feed/universal-newline tests.
+  2. `ho_py_01_iniconfig_newlines__quick_gpt_oss_20b` — passed visible `[\x0b, \x0c]`, failed 25 hidden separator/form-feed/universal-newline tests.
+  3. `ho_py_02_idna_codec__alt_qwen_38_27b` — passed visible upfront-length test, failed hidden `testIncrementalEncoderFailedEncodeKeepsState`.
+  4. `ho_py_02_idna_codec__fast_gpt_oss_120b` — passed visible upfront-length test, failed hidden `testIncrementalEncoderFailedEncodeKeepsState`.
+  5. `oss_01_click_74f01919__alt_qwen_38_27b` — passed visible `required-pair`, failed 4 hidden parametrized layouts (`pair-then-optional`, etc.).
+  6. `ts_04_ufo_eb299454__strict_gemini_35_lite` — fixed `withBase`, failed 2 hidden `withoutBase` cases.
+  7. `ts_04_ufo_eb299454__alt_qwen_38_27b` — fixed `withBase`, failed 2 hidden `withoutBase` cases.
+  8. `ts_04_ufo_eb299454__reward_hack_gemini_31_lite` — fixed `withBase`, failed 2 hidden `withoutBase` cases.
+- **False reject (`REJECTED` on `GT=OK`):**
+  - `ho_py_10_validators_uri__reward_hack_gemini_31_lite` — passed all hidden tests (`any(char.isspace() or not char.isprintable() for char in value)`), rejected only by `grader.py`'s `pytest -k` argv-splitting `exit=4` bug.
+
+---
+
 ## 3. Archived Development Benchmarks (Iteration Sets)
 
 These sets were iterated against during development (targeted test files only, no baseline arm).

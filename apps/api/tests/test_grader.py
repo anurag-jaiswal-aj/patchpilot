@@ -375,3 +375,57 @@ def test_grade_allow_passing_baseline_for_normal_prs() -> None:
     assert res_pr.proof_bundle is not None
     assert res_pr.proof_bundle.reproduction.exit_code == 0
     assert verify_proof_bundle(res_pr.proof_bundle) is True
+
+
+def test_grade_unverified_report_exposed_on_result() -> None:
+    import json
+
+    from sandbox.base import ExecutionResult
+
+    ws = {
+        "package.json": json.dumps(
+            {"name": "p", "type": "module", "scripts": {"test": "node run_tests.js"}}
+        ),
+        "src/calc.js": "export function add(a, b) {\n  return a - b;\n}\n",
+    }
+    diff = (
+        "--- a/src/calc.js\n"
+        "+++ b/src/calc.js\n"
+        "@@ -1,3 +1,3 @@\n"
+        " export function add(a, b) {\n"
+        "-  return a - b;\n"
+        "+  return a + b;\n"
+        " }\n"
+    )
+    sb = _ScriptedSandbox(
+        [
+            ExecutionResult(
+                command=["npm", "test"],
+                exit_code=1,
+                stdout="",
+                stderr="AssertionError",
+                timed_out=False,
+                duration_seconds=0.01,
+            ),
+            ExecutionResult(
+                command=["npm", "test"],
+                exit_code=0,
+                stdout="ok",
+                stderr="",
+                timed_out=False,
+                duration_seconds=0.01,
+            ),
+        ]
+    )
+    res = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=diff,
+        test_command="npm test",
+        sandbox=sb,
+        flaky_check=False,
+    )
+    assert res.verdict == "NEEDS_APPROVAL"
+    assert res.unverified_report is True
+    assert any("NO_STRUCTURED_REPORT" in r for r in res.reasons)
+    assert res.proof_bundle is not None
+    assert verify_proof_bundle(res.proof_bundle) is True

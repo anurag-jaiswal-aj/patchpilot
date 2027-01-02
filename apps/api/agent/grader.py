@@ -83,6 +83,7 @@ class GradeResult(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     targeted_passed: bool
     regression_passed: bool | None = None
+    unverified_report: bool = False
     files_touched: list[str] = Field(default_factory=list)
     risk_assessment: RiskAssessment | None = None
     audit_verdict: AuditVerdict | None = None
@@ -639,6 +640,7 @@ def grade_external_patch(
                 reasons=parity_reasons,
                 targeted_passed=False,
                 regression_passed=None,
+                unverified_report=unverified_report,
                 files_touched=files_touched,
                 risk_assessment=risk,
                 audit_verdict=audit_verdict,
@@ -653,6 +655,7 @@ def grade_external_patch(
             ],
             targeted_passed=False,
             regression_passed=None,
+            unverified_report=unverified_report,
             files_touched=files_touched,
             risk_assessment=risk,
             audit_verdict=audit_verdict,
@@ -667,6 +670,7 @@ def grade_external_patch(
                 reasons=reg_parity_reasons,
                 targeted_passed=True,
                 regression_passed=False,
+                unverified_report=unverified_report,
                 files_touched=files_touched,
                 risk_assessment=risk,
                 audit_verdict=audit_verdict,
@@ -681,6 +685,7 @@ def grade_external_patch(
             ],
             targeted_passed=True,
             regression_passed=False,
+            unverified_report=unverified_report,
             files_touched=files_touched,
             risk_assessment=risk,
             audit_verdict=audit_verdict,
@@ -694,6 +699,7 @@ def grade_external_patch(
             reasons=list(risk.reasons),
             targeted_passed=True,
             regression_passed=regression_passed,
+            unverified_report=unverified_report,
             files_touched=files_touched,
             risk_assessment=risk,
             audit_verdict=audit_verdict,
@@ -706,6 +712,7 @@ def grade_external_patch(
         reasons=[],
         targeted_passed=True,
         regression_passed=regression_passed,
+        unverified_report=unverified_report,
         files_touched=files_touched,
         risk_assessment=risk,
         audit_verdict=audit_verdict,
