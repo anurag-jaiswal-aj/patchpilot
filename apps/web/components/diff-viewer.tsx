@@ -12,7 +12,7 @@ export function DiffViewer({ diff, hiddenByScrubber = false }: DiffViewerProps) 
   const parsed = parseUnifiedDiff(diff);
 
   return (
-    <section className="flex flex-col border border-neutral-800 bg-[#0a0a0a]">
+    <section className="flex min-w-0 flex-col border border-neutral-800 bg-[#0a0a0a]">
       <div className="flex items-center justify-between border-b border-neutral-800 px-4 py-2.5">
         <div className="flex items-center gap-2">
           <FileCode2 className="h-3.5 w-3.5 text-neutral-400" />
@@ -43,10 +43,10 @@ export function DiffViewer({ diff, hiddenByScrubber = false }: DiffViewerProps) 
         <div className="divide-y divide-neutral-800">
           {parsed.files.map((file) => (
             <div key={`${file.oldPath}-${file.newPath}`} className="bg-black">
-              <div className="border-b border-neutral-800 bg-[#111111] px-4 py-1.5 font-mono text-[11px] text-neutral-300">
+              <div className="break-all border-b border-neutral-800 bg-[#111111] px-4 py-1.5 font-mono text-[11px] text-neutral-300">
                 {file.newPath}
               </div>
-              <div className="overflow-x-auto">
+              <div className="max-w-full overflow-x-auto">
                 <table className="w-full border-collapse font-mono text-[11px] leading-5">
                   <tbody>
                     {file.hunks.map((hunk) => (

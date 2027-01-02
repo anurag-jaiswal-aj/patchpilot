@@ -17,7 +17,7 @@ export function TelemetryStrip({ metrics, syncing = false, onSyncPrs }: Telemetr
   const langEntries = Object.entries(metrics.by_language).sort(([a], [b]) => a.localeCompare(b));
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 border-b border-neutral-800 bg-[#070707] px-6 py-2 font-mono text-[10px] tabular-nums">
+    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 border-b border-neutral-800 bg-[#070707] px-4 py-2 font-mono text-[10px] tabular-nums lg:px-6">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
         <span className="tracking-widest text-neutral-500 uppercase">Telemetry</span>
         <span className="text-neutral-400">

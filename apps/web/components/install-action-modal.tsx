@@ -113,9 +113,9 @@ export function InstallActionModal({ open, onClose }: InstallActionModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Install GitHub Action"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-4"
     >
-      <div className="w-full max-w-2xl border border-neutral-700 bg-[#0a0a0a]">
+      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto border border-neutral-700 bg-[#0a0a0a]">
         <div className="flex items-center justify-between border-b border-neutral-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <GitBranch className="h-4 w-4 text-emerald-400" />
@@ -140,14 +140,14 @@ export function InstallActionModal({ open, onClose }: InstallActionModalProps) {
             ) or an on-failure Draft PR repair loop.
           </p>
 
-          <div className="mt-4 flex border border-neutral-800">
+          <div className="mt-4 grid grid-cols-1 border border-neutral-800 sm:grid-cols-3">
             <button
               type="button"
               onClick={() => {
                 setTab("grade-pr");
                 setCopied(false);
               }}
-              className={`flex-1 px-3 py-2 font-mono text-[11px] uppercase transition-colors ${
+              className={`px-3 py-2 font-mono text-[11px] uppercase transition-colors ${
                 tab === "grade-pr"
                   ? "bg-neutral-100 text-black"
                   : "bg-black text-neutral-400 hover:text-neutral-200"
@@ -161,7 +161,7 @@ export function InstallActionModal({ open, onClose }: InstallActionModalProps) {
                 setTab("workflow");
                 setCopied(false);
               }}
-              className={`flex-1 border-l border-neutral-800 px-3 py-2 font-mono text-[11px] uppercase transition-colors ${
+              className={`border-t border-neutral-800 px-3 py-2 font-mono text-[11px] uppercase transition-colors sm:border-t-0 sm:border-l ${
                 tab === "workflow"
                   ? "bg-neutral-100 text-black"
                   : "bg-black text-neutral-400 hover:text-neutral-200"
@@ -175,7 +175,7 @@ export function InstallActionModal({ open, onClose }: InstallActionModalProps) {
                 setTab("policy");
                 setCopied(false);
               }}
-              className={`flex-1 border-l border-neutral-800 px-3 py-2 font-mono text-[11px] uppercase transition-colors ${
+              className={`border-t border-neutral-800 px-3 py-2 font-mono text-[11px] uppercase transition-colors sm:border-t-0 sm:border-l ${
                 tab === "policy"
                   ? "bg-neutral-100 text-black"
                   : "bg-black text-neutral-400 hover:text-neutral-200"

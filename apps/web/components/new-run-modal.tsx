@@ -44,6 +44,7 @@ export function NewRunModal({
 
   useEffect(() => {
     if (!open) {
+      setTab("repo");
       setGeminiApiKey("");
       setGroqApiKey("");
       return;
@@ -152,8 +153,13 @@ export function NewRunModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-      <div className="w-full max-w-lg border border-neutral-700 bg-[#0a0a0a]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Start Remediation Run"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-4"
+    >
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto border border-neutral-700 bg-[#0a0a0a]">
         <div className="flex items-center justify-between border-b border-neutral-800 px-5 py-3.5">
           <h2 className="font-mono text-xs font-semibold tracking-widest text-neutral-100 uppercase">
             Start Remediation Run

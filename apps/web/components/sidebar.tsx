@@ -1,6 +1,7 @@
 "use client";
 
-import { GitBranch, Plus, RefreshCw, Terminal } from "lucide-react";
+import { ChevronDown, ChevronRight, GitBranch, Plus, RefreshCw, Terminal } from "lucide-react";
+import { useState } from "react";
 import type { Mode, RunSummary } from "@/lib/types";
 import { RiskBadge, StatusBadge } from "./status-badge";
 
@@ -44,8 +45,10 @@ export function Sidebar({
   onInstallAction,
   onRefresh,
 }: SidebarProps) {
+  const [mobileRunsOpen, setMobileRunsOpen] = useState(false);
+
   return (
-    <aside className="flex h-screen w-80 shrink-0 flex-col border-r border-neutral-800 bg-[#0a0a0a]">
+    <aside className="flex w-full shrink-0 flex-col border-b border-neutral-800 bg-[#0a0a0a] lg:h-screen lg:w-80 lg:border-r lg:border-b-0">
       <div className="border-b border-neutral-800 px-4 py-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -144,9 +147,26 @@ export function Sidebar({
         <span className="font-mono text-[10px] tracking-widest text-neutral-500 uppercase">
           {mode === "live" ? "Persisted Runs" : "Demo Traces"} ({runs.length})
         </span>
+        <button
+          type="button"
+          onClick={() => setMobileRunsOpen((prev) => !prev)}
+          aria-expanded={mobileRunsOpen}
+          className="inline-flex items-center gap-1 border border-neutral-800 bg-black px-2 py-0.5 font-mono text-[10px] text-neutral-300 uppercase lg:hidden"
+        >
+          {mobileRunsOpen ? "Hide" : "Select"}
+          {mobileRunsOpen ? (
+            <ChevronDown className="h-3 w-3" />
+          ) : (
+            <ChevronRight className="h-3 w-3" />
+          )}
+        </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto">
+      <div
+        className={`${
+          mobileRunsOpen ? "block max-h-72" : "hidden"
+        } overflow-y-auto lg:block lg:max-h-none lg:flex-1`}
+      >
         {runs.length === 0 ? (
           <div className="px-4 py-8 font-mono text-xs text-neutral-500">
             No runs available yet. Trigger a run or switch to Replay Mode.
@@ -158,7 +178,10 @@ export function Sidebar({
               <button
                 key={run.id}
                 type="button"
-                onClick={() => onSelectRun(run.id)}
+                onClick={() => {
+                  onSelectRun(run.id);
+                  setMobileRunsOpen(false);
+                }}
                 className={`block w-full border-b border-neutral-800/80 px-4 py-3 text-left transition-colors ${
                   active
                     ? "border-l-2 border-l-neutral-100 bg-[#111111]"

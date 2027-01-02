@@ -248,6 +248,8 @@ export function ProofCard({ bundle, visible }: ProofCardProps) {
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   <button
                     type="button"
+                    aria-label="Copy verify-proof CLI command"
+                    title={`uv run python -m cli verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`}
                     onClick={() =>
                       void handleCopyText(
                         `uv run python -m cli verify-proof proof.json --public-key ${bundle.signature?.public_key ?? ""}`,

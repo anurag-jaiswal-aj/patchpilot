@@ -10,10 +10,11 @@ import {
   StepForward,
 } from "lucide-react";
 import { useState } from "react";
-import type { Mode, RunEventRecord } from "@/lib/types";
+import type { Mode, RunEventRecord, RunStatus } from "@/lib/types";
 
 interface EventTimelineProps {
   mode: Mode;
+  runStatus?: RunStatus;
   events: RunEventRecord[];
   totalEvents: number;
   replayIndex: number;
@@ -113,6 +114,7 @@ function formatTime(iso: string): string {
 
 export function EventTimeline({
   mode,
+  runStatus,
   events,
   totalEvents,
   replayIndex,
@@ -127,7 +129,7 @@ export function EventTimeline({
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
 
   return (
-    <section className="flex flex-col border border-neutral-800 bg-[#0a0a0a]">
+    <section className="flex min-w-0 flex-col border border-neutral-800 bg-[#0a0a0a]">
       <div className="flex items-center justify-between border-b border-neutral-800 px-4 py-2.5">
         <div className="flex items-center gap-2">
           <h3 className="font-mono text-[11px] font-semibold tracking-widest text-neutral-200 uppercase">
@@ -189,7 +191,7 @@ export function EventTimeline({
             value={replayIndex}
             onChange={(e) => onReplayIndexChange(Number(e.target.value))}
             aria-label="Replay event scrubber"
-            className="mx-2 h-1 flex-1 cursor-pointer accent-neutral-100"
+            className="mx-1 h-1 min-w-20 flex-1 cursor-pointer accent-neutral-100 sm:mx-2"
           />
           <span className="font-mono text-[10px] text-neutral-400 tabular-nums">
             seq {replayIndex}/{totalEvents}
@@ -202,7 +204,9 @@ export function EventTimeline({
           <div className="px-4 py-6 font-mono text-xs text-neutral-500">
             {mode === "replay"
               ? "Scrubber at start (seq 0). Press Play or Step Forward to replay events."
-              : "Waiting for events..."}
+              : isStreaming || runStatus === "QUEUED" || runStatus === "RUNNING"
+                ? "Waiting for events..."
+                : "No step events recorded (run imported via telemetry or completed offline)."}
           </div>
         ) : (
           events.map((event) => {
@@ -213,13 +217,13 @@ export function EventTimeline({
                 <button
                   type="button"
                   onClick={() => setExpandedSeq(isExpanded ? null : event.seq)}
-                  className="flex w-full items-center gap-3 px-4 py-2 text-left hover:bg-[#111111]"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-[#111111] sm:gap-3 sm:px-4"
                 >
-                  <span className="w-8 shrink-0 font-mono text-[10px] text-neutral-600 tabular-nums">
+                  <span className="w-7 shrink-0 font-mono text-[10px] text-neutral-600 tabular-nums sm:w-8">
                     #{event.seq}
                   </span>
                   <span
-                    className={`w-36 shrink-0 font-mono text-[11px] font-medium ${eventAccentClass(event.event_type)}`}
+                    className={`w-28 shrink-0 truncate font-mono text-[11px] font-medium sm:w-36 ${eventAccentClass(event.event_type)}`}
                   >
                     {event.event_type}
                   </span>
