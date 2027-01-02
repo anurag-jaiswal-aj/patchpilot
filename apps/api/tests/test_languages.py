@@ -332,3 +332,30 @@ def test_validate_test_command_preserves_sequence_token_quoting_and_blocks_injec
     ):
         with pytest.raises(ValueError):
             validate_test_command(bad)
+
+
+def test_validate_pytest_ignore_flag_allows_safe_paths_and_blocks_traversal() -> None:
+    from agent.languages import validate_test_command
+
+    assert validate_test_command("pytest -q --ignore=tests/integration tests") == [
+        "pytest",
+        "-q",
+        "--ignore=tests/integration",
+        "tests",
+    ]
+    assert validate_test_command(["pytest", "-q", "--ignore", "tests/integration", "tests"]) == [
+        "pytest",
+        "-q",
+        "--ignore",
+        "tests/integration",
+        "tests",
+    ]
+    for bad in (
+        "pytest -q --ignore=../../etc tests",
+        "pytest -q --ignore=/etc/passwd tests",
+        "pytest -q --ignore=~/secrets tests",
+        "pytest -q --ignore=foo;rm tests",
+        ["pytest", "-q", "--ignore"],
+    ):
+        with pytest.raises(ValueError):
+            validate_test_command(bad)

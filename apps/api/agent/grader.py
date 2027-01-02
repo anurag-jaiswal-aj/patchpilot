@@ -4,6 +4,7 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,6 +14,8 @@ from agent.languages import (
     LanguageAdapter,
     detect_language,
     get_language_adapter,
+    is_any_test_path,
+    is_node_protected_config,
     resolve_npm_test_command,
     validate_test_command,
 )
@@ -261,7 +264,8 @@ def _apply_hunks(original: str, hunks: Sequence[_ParsedHunk], path: str) -> str:
     result_lines.extend(orig_lines[cursor:])
     updated = "".join(result_lines)
     if (
-        not had_trailing_newline
+        orig_lines
+        and not had_trailing_newline
         and updated.endswith(newline)
         and hunks
         and hunks[-1].old_start + hunks[-1].old_count - 1 < len(orig_lines)
@@ -275,6 +279,8 @@ def apply_external_unified_diff(
     patch_diff: str,
     adapter: LanguageAdapter,
     policy: RepoPolicy,
+    *,
+    allow_new_files: bool = False,
 ) -> tuple[dict[str, str], str, list[str]]:
     """Validate and apply a unified diff strictly in memory."""
     parsed_files = _parse_unified_diff(patch_diff)
@@ -290,10 +296,31 @@ def apply_external_unified_diff(
             )
         if fdiff.old_path == "/dev/null":
             target = _validate_target_path(fdiff.new_path, adapter, policy)
-            raise ExternalPatchError(
-                "POLICY_VIOLATION",
-                f"Refusing new file creation in external diff: {target}",
+            if not allow_new_files:
+                raise ExternalPatchError(
+                    "POLICY_VIOLATION",
+                    f"Refusing new file creation in external diff: {target}",
+                )
+            if (
+                is_any_test_path(target)
+                or is_node_protected_config(target)
+                or PurePosixPath(target).name.lower() == "pyproject.toml"
+            ):
+                raise ExternalPatchError(
+                    "TAMPER_DETECTED",
+                    f"Refusing new protected/test file in external diff: {target}",
+                )
+            if target in workspace_files:
+                raise ExternalPatchError(
+                    "PATCH_APPLY_FAILED",
+                    f"New file already exists in workspace: {target}",
+                )
+            patched_files[target] = (
+                _apply_hunks("", fdiff.hunks, target) if fdiff.hunks else ""
             )
+            if target not in touched:
+                touched.append(target)
+            continue
         old_target = _validate_target_path(fdiff.old_path, adapter, policy)
         new_target = _validate_target_path(fdiff.new_path, adapter, policy)
         if old_target != new_target:
@@ -332,28 +359,13 @@ def apply_external_unified_diff(
     return patched_files, canonical_diff, sorted(touched)
 
 
-def grade_external_patch(
-    *,
+def _resolve_grade_commands(
     workspace_files: Mapping[str, str],
-    patch_diff: str,
     test_command: Sequence[str] | str,
-    regression_command: Sequence[str] | str | None = None,
-    sandbox: SandboxProvider,
-    sandbox_provider_name: str = "docker",
-    policy_override: LoadedPolicy | None = None,
-    router: StructuredLLMClient | None = None,
-    flaky_check: bool = True,
-    allow_passing_baseline: bool = False,
-    signing_private_key: str | None = None,
-    timeout_seconds: int = 60,
-    max_steps: int = 6,
-    network_disabled: bool = True,
-) -> GradeResult:
-    """Deterministically verify, audit, risk-gate, and seal an external patch diff."""
-    started = time.monotonic()
-    test_cmd = validate_test_command(test_command)
-    loaded_policy = policy_override or load_policy_from_workspace(workspace_files)
-    test_cmd = resolve_npm_test_command(test_cmd, workspace_files)
+    regression_command: Sequence[str] | str | None,
+    loaded_policy: LoadedPolicy,
+) -> tuple[list[str], list[str] | None]:
+    test_cmd = resolve_npm_test_command(validate_test_command(test_command), workspace_files)
     reg_cmd: list[str] | None = None
     if regression_command is not None:
         if isinstance(regression_command, str):
@@ -365,28 +377,33 @@ def grade_external_patch(
         reg_cmd = validate_test_command(loaded_policy.policy.regression_command)
     if reg_cmd is not None:
         reg_cmd = resolve_npm_test_command(reg_cmd, workspace_files)
+    return test_cmd, reg_cmd
 
-    lang = detect_language(workspace_files, test_cmd)
-    adapter = get_language_adapter(lang)
 
-    # 1. Validate & apply external diff strictly BEFORE running untrusted patched code.
-    try:
-        patched_files, canonical_diff, files_touched = apply_external_unified_diff(
-            workspace_files,
-            patch_diff,
-            adapter,
-            loaded_policy.policy,
-        )
-    except ExternalPatchError as exc:
-        return GradeResult(
-            verdict="REJECTED",
-            status=exc.code,
-            reasons=[str(exc)],
-            targeted_passed=False,
-            regression_passed=None,
-        )
-
-    # 2. Reproduce baseline bug (or allow passing baseline for standard feature/refactor PRs).
+def _run_grade_checks(
+    *,
+    started: float,
+    workspace_files: Mapping[str, str],
+    merged_workspace: Mapping[str, str],
+    canonical_diff: str,
+    files_touched: list[str],
+    test_cmd: list[str],
+    reg_cmd: list[str] | None,
+    adapter: LanguageAdapter,
+    loaded_policy: LoadedPolicy,
+    sandbox: SandboxProvider,
+    sandbox_provider_name: str,
+    router: StructuredLLMClient | None,
+    flaky_check: bool,
+    allow_passing_baseline: bool,
+    signing_private_key: str | None,
+    timeout_seconds: int,
+    max_steps: int,
+    network_disabled: bool,
+    extra_risk_reasons: Sequence[str] = (),
+    pass_notes: Sequence[str] = (),
+) -> GradeResult:
+    # 1. Reproduce baseline bug (or allow passing baseline for standard feature/refactor PRs).
     repro_1 = sandbox.run(workspace_files, test_cmd, timeout_seconds=timeout_seconds)
     if repro_1.timed_out:
         return GradeResult(
@@ -447,15 +464,13 @@ def grade_external_patch(
         deps_installed=list(repro_1.deps_installed) if repro_1.deps_installed else None,
         deps_skipped=list(repro_1.deps_skipped) if repro_1.deps_skipped else None,
         deps_binary_only=repro_1.deps_binary_only,
-        language=repro_1.language or lang,
+        language=repro_1.language or adapter.language,
         network_disabled=effective_net_disabled,
         isolation_mode=repro_1.isolation_mode,
         fs_isolated=repro_1.fs_isolated,
     )
 
-    # 3. Verify targeted test + optional full-suite regression command on patched workspace.
-    merged_workspace = dict(workspace_files)
-    merged_workspace.update(patched_files)
+    # 2. Verify targeted test + optional full-suite regression command on patched workspace.
     base_report = repro_1.test_report
     targeted_format = detect_report_format(test_cmd)
     reg_format = detect_report_format(reg_cmd) if reg_cmd is not None else None
@@ -468,7 +483,10 @@ def grade_external_patch(
         base_reg_res = sandbox.run(workspace_files, reg_cmd, timeout_seconds=timeout_seconds)
         base_reg_report = base_reg_res.test_report
 
-    verify_res = sandbox.run(merged_workspace, test_cmd, timeout_seconds=timeout_seconds)
+    if merged_workspace is workspace_files or not canonical_diff:
+        verify_res = repro_1
+    else:
+        verify_res = sandbox.run(merged_workspace, test_cmd, timeout_seconds=timeout_seconds)
     targeted_exit_ok = verify_res.exit_code == 0 and not verify_res.timed_out
     parity_status: str | None = None
     parity_reasons: list[str] = []
@@ -564,9 +582,9 @@ def grade_external_patch(
         unverified_report=unverified_report,
     )
 
-    # 4. Optional independent cross-model audit + deterministic risk gate.
+    # 3. Optional independent cross-model audit + deterministic risk gate.
     usage: list[LLMUsageRecord] = []
-    if router is not None and loaded_policy.policy.enable_cross_model_audit:
+    if canonical_diff and router is not None and loaded_policy.policy.enable_cross_model_audit:
         report = FailureReport(
             fixture_id="external_patch",
             raw_trace=(repro_1.stdout + "\n" + repro_1.stderr).strip(),
@@ -585,9 +603,13 @@ def grade_external_patch(
             usage.append(audit_usage)
     else:
         skip_reason = (
-            "Cross-model audit disabled by policy"
-            if not loaded_policy.policy.enable_cross_model_audit
-            else "No LLM auditor configured for grade-patch"
+            "No changes inside target working directory"
+            if not canonical_diff
+            else (
+                "Cross-model audit disabled by policy"
+                if not loaded_policy.policy.enable_cross_model_audit
+                else "No LLM auditor configured for grade-patch"
+            )
         )
         audit_verdict = AuditVerdict(
             approved=True,
@@ -604,6 +626,7 @@ def grade_external_patch(
         files_touched,
         policy=loaded_policy.policy,
         policy_warnings=loaded_policy.warnings,
+        extra_reasons=extra_risk_reasons,
         audit_verdict=audit_verdict,
         unverified_report=unverified_report,
     )
@@ -618,7 +641,7 @@ def grade_external_patch(
         audit_verdict=audit_verdict,
         steps_used=max_steps,
         max_steps=max_steps,
-        patch_attempts=1,
+        patch_attempts=1 if canonical_diff else 0,
         elapsed_seconds=max(0.0, time.monotonic() - started),
         usage=usage,
         sandbox_provider=sandbox_provider_name,
@@ -703,7 +726,7 @@ def grade_external_patch(
     return GradeResult(
         verdict="CHECKS_PASSED",
         status="CHECKS_PASSED",
-        reasons=[],
+        reasons=list(pass_notes),
         targeted_passed=True,
         regression_passed=regression_passed,
         unverified_report=unverified_report,
@@ -711,4 +734,120 @@ def grade_external_patch(
         risk_assessment=risk,
         audit_verdict=audit_verdict,
         proof_bundle=bundle,
+    )
+
+
+def grade_baseline_only(
+    *,
+    workspace_files: Mapping[str, str],
+    test_command: Sequence[str] | str,
+    regression_command: Sequence[str] | str | None = None,
+    sandbox: SandboxProvider,
+    sandbox_provider_name: str = "docker",
+    policy_override: LoadedPolicy | None = None,
+    signing_private_key: str | None = None,
+    timeout_seconds: int = 60,
+    max_steps: int = 6,
+    network_disabled: bool = True,
+    extra_risk_reasons: Sequence[str] = (),
+    notes: Sequence[str] = (),
+) -> GradeResult:
+    """Verify baseline suite when a PR touches zero files inside working-directory."""
+    started = time.monotonic()
+    loaded_policy = policy_override or load_policy_from_workspace(workspace_files)
+    test_cmd, reg_cmd = _resolve_grade_commands(
+        workspace_files, test_command, regression_command, loaded_policy
+    )
+    adapter = get_language_adapter(detect_language(workspace_files, test_cmd))
+    return _run_grade_checks(
+        started=started,
+        workspace_files=workspace_files,
+        merged_workspace=workspace_files,
+        canonical_diff="",
+        files_touched=[],
+        test_cmd=test_cmd,
+        reg_cmd=reg_cmd,
+        adapter=adapter,
+        loaded_policy=loaded_policy,
+        sandbox=sandbox,
+        sandbox_provider_name=sandbox_provider_name,
+        router=None,
+        flaky_check=False,
+        allow_passing_baseline=True,
+        signing_private_key=signing_private_key,
+        timeout_seconds=timeout_seconds,
+        max_steps=max_steps,
+        network_disabled=network_disabled,
+        extra_risk_reasons=extra_risk_reasons,
+        pass_notes=notes,
+    )
+
+
+def grade_external_patch(
+    *,
+    workspace_files: Mapping[str, str],
+    patch_diff: str,
+    test_command: Sequence[str] | str,
+    regression_command: Sequence[str] | str | None = None,
+    sandbox: SandboxProvider,
+    sandbox_provider_name: str = "docker",
+    policy_override: LoadedPolicy | None = None,
+    router: StructuredLLMClient | None = None,
+    flaky_check: bool = True,
+    allow_passing_baseline: bool = False,
+    allow_new_files: bool = False,
+    extra_risk_reasons: Sequence[str] = (),
+    signing_private_key: str | None = None,
+    timeout_seconds: int = 60,
+    max_steps: int = 6,
+    network_disabled: bool = True,
+) -> GradeResult:
+    """Deterministically verify, audit, risk-gate, and seal an external patch diff."""
+    started = time.monotonic()
+    loaded_policy = policy_override or load_policy_from_workspace(workspace_files)
+    test_cmd, reg_cmd = _resolve_grade_commands(
+        workspace_files, test_command, regression_command, loaded_policy
+    )
+    adapter = get_language_adapter(detect_language(workspace_files, test_cmd))
+
+    # 1. Validate & apply external diff strictly BEFORE running untrusted patched code.
+    try:
+        patched_files, canonical_diff, files_touched = apply_external_unified_diff(
+            workspace_files,
+            patch_diff,
+            adapter,
+            loaded_policy.policy,
+            allow_new_files=allow_new_files,
+        )
+    except ExternalPatchError as exc:
+        return GradeResult(
+            verdict="REJECTED",
+            status=exc.code,
+            reasons=[str(exc)],
+            targeted_passed=False,
+            regression_passed=None,
+        )
+
+    merged_workspace = dict(workspace_files)
+    merged_workspace.update(patched_files)
+    return _run_grade_checks(
+        started=started,
+        workspace_files=workspace_files,
+        merged_workspace=merged_workspace,
+        canonical_diff=canonical_diff,
+        files_touched=files_touched,
+        test_cmd=test_cmd,
+        reg_cmd=reg_cmd,
+        adapter=adapter,
+        loaded_policy=loaded_policy,
+        sandbox=sandbox,
+        sandbox_provider_name=sandbox_provider_name,
+        router=router,
+        flaky_check=flaky_check,
+        allow_passing_baseline=allow_passing_baseline,
+        signing_private_key=signing_private_key,
+        timeout_seconds=timeout_seconds,
+        max_steps=max_steps,
+        network_disabled=network_disabled,
+        extra_risk_reasons=extra_risk_reasons,
     )

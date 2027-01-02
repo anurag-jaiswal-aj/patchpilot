@@ -109,6 +109,14 @@ def _check_safe_test_path(raw: str) -> None:
         raise ValueError(f"Unsafe test path in test_command: {raw!r}")
 
 
+def _check_safe_ignore_path(raw: str) -> None:
+    if not raw or any(ch.isspace() for ch in raw) or raw.startswith("~"):
+        raise ValueError(f"Unsafe pytest --ignore path: {raw!r}")
+    if any(ch in _SHELL_META_CHARS for ch in raw):
+        raise ValueError(f"Unsafe pytest --ignore path: {raw!r}")
+    _check_safe_test_path(raw)
+
+
 def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
@@ -291,6 +299,17 @@ def validate_test_command(raw: str | Sequence[str]) -> list[str]:
             if not value.isdigit() or int(value) < 1:
                 raise ValueError(f"Invalid --maxfail value: {value!r}")
             idx += 1
+            continue
+        if token.startswith("--ignore="):
+            ignore_path = token.split("=", 1)[1]
+            _check_safe_ignore_path(ignore_path)
+            idx += 1
+            continue
+        if token == "--ignore":
+            if idx + 1 >= len(args):
+                raise ValueError("Flag --ignore requires an argument")
+            _check_safe_ignore_path(args[idx + 1])
+            idx += 2
             continue
         if token in {"-k", "-m", "--maxfail"}:
             if idx + 1 >= len(args):

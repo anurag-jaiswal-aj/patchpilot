@@ -4,7 +4,7 @@ import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
@@ -349,6 +349,47 @@ def _collect_requirements_file(
         entries.append(line)
 
 
+_IGNORED_MANIFEST_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules"})
+_MAX_MANIFEST_PART_COUNT = 3  # root + depth <= 2 subdirs (e.g. apps/api/pyproject.toml)
+_NODE_CI_RUNNER_DEPS = frozenset(
+    {
+        "@cloudflare/vitest-pool-workers",
+        "@cloudflare/vitest-plugin",
+        "workerd",
+        "better-sqlite3",
+        "sharp",
+        "prisma",
+        "canvas",
+        "bcrypt",
+    }
+)
+
+
+def _is_nested_python_manifest(norm_path: str) -> bool:
+    parts = PurePosixPath(norm_path).parts
+    if not (2 <= len(parts) <= _MAX_MANIFEST_PART_COUNT):
+        return False
+    if any(part in _IGNORED_MANIFEST_DIRS for part in parts[:-1]):
+        return False
+    name = parts[-1]
+    if name == "pyproject.toml":
+        return True
+    return name.startswith("requirements") and name.endswith(".txt")
+
+
+def _collect_nested_manifest_paths(file_index: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    pyprojects: list[str] = []
+    req_files: list[str] = []
+    for path in sorted(file_index):
+        if not _is_nested_python_manifest(path):
+            continue
+        if path.endswith("/pyproject.toml"):
+            pyprojects.append(path)
+        else:
+            req_files.append(path)
+    return pyprojects, req_files
+
+
 def extract_dependency_plan(workspace_files: Mapping[str, str]) -> DependencyPlan:
     """Parse Python dependencies purely statically from in-memory workspace files."""
     file_index: dict[str, str] = {}
@@ -360,6 +401,7 @@ def extract_dependency_plan(workspace_files: Mapping[str, str]) -> DependencyPla
     raw_entries: list[str] = []
     skipped: list[str] = []
     sources: list[str] = []
+    nested_pyprojects, nested_reqs = _collect_nested_manifest_paths(file_index)
 
     pyproject_content = file_index.get("pyproject.toml")
     if pyproject_content is not None:
@@ -373,6 +415,24 @@ def extract_dependency_plan(workspace_files: Mapping[str, str]) -> DependencyPla
         if req_file in file_index and req_file not in visited_reqs:
             _collect_requirements_file(
                 req_file,
+                file_index,
+                visited=visited_reqs,
+                depth=0,
+                entries=raw_entries,
+                skipped=skipped,
+                sources=sources,
+            )
+
+    for nested_pyproject in nested_pyprojects:
+        sources.append(nested_pyproject)
+        pyproject_entries, pyproject_skipped = _parse_pyproject_toml(file_index[nested_pyproject])
+        raw_entries.extend(pyproject_entries)
+        skipped.extend(pyproject_skipped)
+
+    for nested_req in nested_reqs:
+        if nested_req not in visited_reqs:
+            _collect_requirements_file(
+                nested_req,
                 file_index,
                 visited=visited_reqs,
                 depth=0,
@@ -617,6 +677,50 @@ def detect_native_addon_failure(output: str) -> str | None:
             "(--ignore-scripts) for sandbox safety."
         )
     return None
+
+
+def requires_ci_runner_for_node(
+    workspace_files: Mapping[str, str],
+    *,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True when a Node workspace needs pre-installed runner node_modules (pnpm/native)."""
+    if repo_root is not None and (repo_root / "pnpm-lock.yaml").is_file():
+        return True
+
+    for raw_path, content in workspace_files.items():
+        normalized = _normalize_workspace_path(raw_path)
+        if normalized is None:
+            continue
+        parts = PurePosixPath(normalized).parts
+        if len(parts) > _MAX_MANIFEST_PART_COUNT or any(
+            part in _IGNORED_MANIFEST_DIRS for part in parts[:-1]
+        ):
+            continue
+        name = parts[-1]
+        if name == "pnpm-lock.yaml":
+            return True
+        if name != "package.json":
+            continue
+        try:
+            parsed = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        for section in (
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+        ):
+            table = parsed.get(section)
+            if not isinstance(table, Mapping):
+                continue
+            for pkg_name in table:
+                if isinstance(pkg_name, str) and pkg_name.strip().lower() in _NODE_CI_RUNNER_DEPS:
+                    return True
+    return False
 
 
 def build_synthetic_package_json(plan: DependencyPlan) -> str:

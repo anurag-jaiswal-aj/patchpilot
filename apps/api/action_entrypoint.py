@@ -26,8 +26,8 @@ from integrations.github_pr import GitHubPRPublisher, PRPublisher
 from integrations.proof_bundle import render_proof_card_markdown
 from observability.langfuse_tracer import build_tracer
 from sandbox.base import SandboxProvider
-from sandbox.ci_runner_impl import TARGET_PYTHON_ENV
-from sandbox.deps import extract_dependency_plan
+from sandbox.ci_runner_impl import TARGET_PYTHON_ENV, _detect_git_root
+from sandbox.deps import extract_dependency_plan, requires_ci_runner_for_node
 from sandbox.docker_impl import DockerSandboxProvider
 from sandbox.factory import build_sandbox_provider
 
@@ -393,6 +393,7 @@ def _resolve_sandbox_provider_name(
     test_command: Sequence[str],
     *,
     docker_available: bool | None = None,
+    repo_root: Path | None = None,
 ) -> Literal["docker", "vercel", "ci_runner"]:
     """Prefer zero-host-FS Docker when available for Node or zero-dep Python repos."""
     if requested != "auto":
@@ -402,6 +403,8 @@ def _resolve_sandbox_provider_name(
         py_plan = extract_dependency_plan(workspace_files)
         if py_plan.packages or py_plan.skipped:
             return "ci_runner"
+    elif requires_ci_runner_for_node(workspace_files, repo_root=repo_root):
+        return "ci_runner"
     is_docker_up = (
         docker_available
         if docker_available is not None
@@ -443,6 +446,7 @@ def run_action(
         settings_overrides["github_token"] = inputs.github_token
 
     workspace = load_workspace(working_dir, repo_id=inputs.github_repository or working_dir.name)
+    repo_root = _detect_git_root(working_dir) or inputs.github_workspace.resolve()
     test_command = resolve_npm_test_command(test_command, workspace.files)
     if regression_command is not None:
         regression_command = resolve_npm_test_command(regression_command, workspace.files)
@@ -456,7 +460,12 @@ def run_action(
         else (
             "ci_runner"
             if sandbox is not None
-            else _resolve_sandbox_provider_name(inputs.sandbox, workspace.files, test_command)
+            else _resolve_sandbox_provider_name(
+                inputs.sandbox,
+                workspace.files,
+                test_command,
+                repo_root=repo_root,
+            )
         )
     )
     settings_overrides["sandbox_provider"] = effective_sandbox
@@ -469,6 +478,8 @@ def run_action(
         python_bin=inputs.python_bin or None,
         base_env=source,
         auto_build_docker=True,
+        working_dir=working_dir,
+        repo_root=repo_root,
     )
     if not active_sandbox.is_available():
         raise RuntimeError(

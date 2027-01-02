@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from config import Settings
 from sandbox.base import SandboxConfig, SandboxProvider
@@ -17,6 +18,8 @@ def build_sandbox_provider(
     python_bin: str | None = None,
     base_env: Mapping[str, str] | None = None,
     auto_build_docker: bool = False,
+    working_dir: Path | None = None,
+    repo_root: Path | None = None,
 ) -> SandboxProvider:
     config = SandboxConfig(
         image=settings.sandbox_image,
@@ -46,6 +49,8 @@ def build_sandbox_provider(
             require_network_isolation=require_network_isolation,
             python_bin=python_bin,
             base_env=base_env,
+            working_dir=working_dir,
+            repo_root=repo_root,
         )
     return DockerSandboxProvider(
         config,

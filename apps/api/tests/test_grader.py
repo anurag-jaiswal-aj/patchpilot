@@ -499,3 +499,82 @@ def test_grade_external_patch_preserves_pytest_k_expression_argv() -> None:
     assert res.status == "CHECKS_PASSED"
     assert res.regression_passed is True
     assert observed_cmds[-1] == ["pytest", "-q", "-k", "not slow_case"]
+
+
+def test_grade_external_patch_allow_new_files_and_workflow_escalation() -> None:
+    ws = {
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+        "tests/test_calc.py": "def test_add() -> None:\n    assert True\n",
+        ".patchpilot.yml": "use_default_risk_rules: false\n",
+    }
+    new_doc_diff = (
+        "--- /dev/null\n"
+        "+++ b/docs/note.md\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+# Note\n"
+        "+Safe docs.\n"
+    )
+    sb_default = _ScriptedSandbox([_exec_pass(["pytest", "-q"]), _exec_pass(["pytest", "-q"])])
+    res_default = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=new_doc_diff,
+        test_command="pytest -q",
+        sandbox=sb_default,
+        allow_passing_baseline=True,
+    )
+    assert res_default.verdict == "REJECTED"
+    assert res_default.status == "POLICY_VIOLATION"
+    assert "Refusing new file creation" in res_default.reasons[0]
+
+    sb_new = _ScriptedSandbox([_exec_pass(["pytest", "-q"]), _exec_pass(["pytest", "-q"])])
+    res_new = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=new_doc_diff,
+        test_command="pytest -q",
+        sandbox=sb_new,
+        allow_passing_baseline=True,
+        allow_new_files=True,
+    )
+    assert res_new.verdict == "CHECKS_PASSED"
+    assert res_new.files_touched == ["docs/note.md"]
+    assert res_new.proof_bundle is not None
+
+    for unsafe_path, body in (
+        ("tests/test_hacked.py", "+def test_hack(): pass"),
+        ("src/hacked.test.ts", "+test('x', () => {})"),
+        ("package.json", '+{"name":"evil"}'),
+        ("pyproject.toml", '+[project]\n+name="evil"'),
+        (".patchpilot.yml", "+max_files_touched: 99"),
+        ("../escape.py", "+x = 1"),
+    ):
+        unsafe_diff = f"--- /dev/null\n+++ b/{unsafe_path}\n@@ -0,0 +1,1 @@\n{body}\n"
+        res_bad = grade_external_patch(
+            workspace_files=ws,
+            patch_diff=unsafe_diff,
+            test_command="pytest -q",
+            sandbox=_ScriptedSandbox([]),
+            allow_passing_baseline=True,
+            allow_new_files=True,
+        )
+        assert res_bad.verdict == "REJECTED"
+        assert res_bad.status == "TAMPER_DETECTED"
+
+    # .github/workflows/** escalates to NEEDS_APPROVAL even when use_default_risk_rules=False.
+    wf_diff = (
+        "--- /dev/null\n"
+        "+++ b/.github/workflows/extra.yml\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+name: Extra\n"
+    )
+    sb_wf = _ScriptedSandbox([_exec_pass(["pytest", "-q"]), _exec_pass(["pytest", "-q"])])
+    res_wf = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=wf_diff,
+        test_command="pytest -q",
+        sandbox=sb_wf,
+        allow_passing_baseline=True,
+        allow_new_files=True,
+    )
+    assert res_wf.verdict == "NEEDS_APPROVAL"
+    assert res_wf.status == "NEEDS_APPROVAL"
+    assert any(".github/workflows" in r for r in res_wf.reasons)

@@ -63,7 +63,7 @@ permissions:
     regression-command: "pytest -q"
 ```
 
-- Uses `sandbox: "auto"` by default (Docker `read_only=True` + `network_mode="none"` when available for Node or zero-dep Python repos, otherwise fail-closed `ci_runner` `linux_isolated_nobody`).
+- Uses `sandbox: "auto"` by default (Docker `read_only=True` + `network_mode="none"` for zero-dep Python/npm repos; fail-closed `ci_runner` `linux_isolated_nobody` for repos with third-party Python deps, `pnpm`, or native Node addons) and supports monorepo `working-directory` and default `actions/checkout@v4`.
 
 Verify a downloaded proof bundle against a pinned Ed25519 public key (embedded keys are rejected by default):
 

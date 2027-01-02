@@ -85,9 +85,11 @@ def build_unified_diff(
 ) -> str:
     chunks: list[str] = []
     for path in sorted(patched_files):
-        old_lines = workspace_files[path].splitlines(keepends=True)
+        is_new = path not in workspace_files
+        old_lines = [] if is_new else workspace_files[path].splitlines(keepends=True)
         new_lines = patched_files[path].splitlines(keepends=True)
-        diff = difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{path}", tofile=f"b/{path}")
+        fromfile = "/dev/null" if is_new else f"a/{path}"
+        diff = difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=f"b/{path}")
         chunks.extend(diff)
     return "".join(chunks)
 

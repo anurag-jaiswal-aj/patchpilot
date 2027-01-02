@@ -2,23 +2,39 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
 
 from agent.dedup import normalize_repo_key
-from agent.grader import GradeResult, grade_external_patch
+from agent.grader import GradeResult, grade_baseline_only, grade_external_patch
+from agent.languages import is_any_test_path
+from agent.policy import (
+    RepoPolicy,
+    is_policy_file,
+    load_policy_from_workspace,
+    matches_any_glob,
+    normalize_policy_path,
+)
+from agent.risk_gate import (
+    _is_auth_or_security,
+    _is_env_config_or_ci,
+    _is_github_workflow,
+    _is_migration,
+)
 from agent.router import StructuredLLMClient
 from agent.workspace import load_workspace
 from integrations.proof_bundle import render_proof_card_markdown
-from sandbox.base import SandboxProvider
+from sandbox.base import SandboxPathError, SandboxProvider
+from sandbox.docker_impl import validate_relative_path
 
 GRADE_CARD_MARKER = "<!-- patchpilot-grade-card -->"
 _DEFAULT_PROOF_REL_PATH = ".patchpilot/proof-bundle.json"
@@ -32,6 +48,22 @@ class PRGradeContext:
     head_sha: str
     diff: str
     base_workspace_files: dict[str, str]
+    rel_workdir: str = ""
+    raw_diff: str = ""
+    out_of_workdir_files: tuple[str, ...] = ()
+    out_of_workdir_risk_reasons: tuple[str, ...] = ()
+    out_of_workdir_tamper: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class ScopedDiffResult:
+    scoped_diff: str
+    out_of_workdir_files: tuple[str, ...] = ()
+    out_of_workdir_risk_reasons: tuple[str, ...] = ()
+    out_of_workdir_tamper: tuple[str, str] | None = None
+
+
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
 
 
 def _github_headers(token: str, *, accept: str = "application/vnd.github+json") -> dict[str, str]:
@@ -52,14 +84,261 @@ def _split_repo_slug(repo_slug: str) -> tuple[str, str]:
 
 
 def _run_git(
-    args: Sequence[str], *, cwd: Path, check: bool = True
+    args: Sequence[str], *, cwd: Path, check: bool = True, timeout: int = 30
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
         capture_output=True,
         check=check,
-        timeout=30,
+        timeout=timeout,
+    )
+
+
+def _resolve_repo_root_and_rel_workdir(working_dir: Path) -> tuple[Path, str]:
+    resolved_wd = working_dir.resolve()
+    res = _run_git(["rev-parse", "--show-toplevel"], cwd=resolved_wd, check=False)
+    if res.returncode == 0:
+        top_text = res.stdout.decode("utf-8", errors="replace").strip()
+        if top_text:
+            top = Path(top_text).resolve()
+            if top.is_dir():
+                if resolved_wd == top:
+                    return top, ""
+                if resolved_wd.is_relative_to(top):
+                    rel = resolved_wd.relative_to(top).as_posix().strip("/")
+                    return top, ("" if rel == "." else rel)
+    return resolved_wd, ""
+
+
+def _split_diff_sections(raw_diff: str) -> list[list[str]]:
+    lines = raw_diff.replace("\r\n", "\n").splitlines()
+    if not lines:
+        return []
+    if any(line.startswith("diff --git ") for line in lines):
+        sections: list[list[str]] = []
+        current: list[str] = []
+        for line in lines:
+            if line.startswith("diff --git ") and current:
+                sections.append(current)
+                current = [line]
+            else:
+                current.append(line)
+        if current:
+            sections.append(current)
+        return sections
+
+    # Synthetic unified diffs without `diff --git` headers split cleanly on `--- ` / `+++ `.
+    sections = []
+    current = []
+    for idx, line in enumerate(lines):
+        if (
+            line.startswith("--- ")
+            and idx + 1 < len(lines)
+            and lines[idx + 1].startswith("+++ ")
+            and current
+        ):
+            sections.append(current)
+            current = []
+        current.append(line)
+    if current:
+        sections.append(current)
+    return sections
+
+
+def _clean_diff_header_path(raw: str) -> str:
+    cleaned = raw.strip().split("\t", 1)[0]
+    if cleaned == "/dev/null":
+        return cleaned
+    if cleaned.startswith(("a/", "b/")):
+        return cleaned[2:]
+    return cleaned
+
+
+def _extract_section_paths(section: Sequence[str]) -> tuple[str, str]:
+    old_path = ""
+    new_path = ""
+    for line in section:
+        if line.startswith("--- "):
+            old_path = _clean_diff_header_path(line[4:])
+        elif line.startswith("+++ "):
+            new_path = _clean_diff_header_path(line[4:])
+            break
+    if old_path or new_path:
+        return old_path or new_path, new_path or old_path
+    first = section[0] if section else ""
+    match = _DIFF_GIT_RE.match(first)
+    if match:
+        return match.group(1), match.group(2)
+    return "", ""
+
+
+def _strip_prefix_from_path(raw: str, prefix: str) -> str:
+    if raw == "/dev/null":
+        return raw
+    normalized = normalize_policy_path(raw)
+    if normalized.startswith(prefix):
+        return normalized[len(prefix) :]
+    return normalized
+
+
+def _rewrite_section_strip_prefix(section: Sequence[str], prefix: str) -> str:
+    rewritten: list[str] = []
+    for line in section:
+        if line.startswith("diff --git "):
+            match = _DIFF_GIT_RE.match(line)
+            if match:
+                old_p = _strip_prefix_from_path(match.group(1), prefix)
+                new_p = _strip_prefix_from_path(match.group(2), prefix)
+                rewritten.append(f"diff --git a/{old_p} b/{new_p}")
+                continue
+        if line.startswith("--- "):
+            raw_p = line[4:].split("\t", 1)[0].strip()
+            if raw_p == "/dev/null":
+                rewritten.append(line)
+            else:
+                stripped = _strip_prefix_from_path(
+                    raw_p[2:] if raw_p.startswith("a/") else raw_p, prefix
+                )
+                rewritten.append(f"--- a/{stripped}")
+            continue
+        if line.startswith("+++ "):
+            raw_p = line[4:].split("\t", 1)[0].strip()
+            if raw_p == "/dev/null":
+                rewritten.append(line)
+            else:
+                stripped = _strip_prefix_from_path(
+                    raw_p[2:] if raw_p.startswith("b/") else raw_p, prefix
+                )
+                rewritten.append(f"+++ b/{stripped}")
+            continue
+        for hdr in ("rename from ", "rename to ", "copy from ", "copy to "):
+            if line.startswith(hdr):
+                rewritten.append(f"{hdr}{_strip_prefix_from_path(line[len(hdr):], prefix)}")
+                break
+        else:
+            rewritten.append(line)
+    return "\n".join(rewritten)
+
+
+def _inspect_outside_path(
+    raw_path: str,
+    rel_workdir: str,
+    policy: RepoPolicy,
+) -> tuple[tuple[str, str] | None, list[str]]:
+    if not raw_path or raw_path == "/dev/null":
+        return None, []
+    try:
+        rel_obj = validate_relative_path(raw_path)
+    except SandboxPathError:
+        return (
+            "TAMPER_DETECTED",
+            f"Unsafe path traversal outside working-directory '{rel_workdir}': {raw_path!r}",
+        ), []
+
+    norm = normalize_policy_path(rel_obj.as_posix())
+    posix = PurePosixPath(norm)
+    if is_policy_file(norm):
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external edit to policy file outside working-directory "
+            f"'{rel_workdir}': {norm}",
+        ), []
+    if policy.forbidden_paths:
+        matched_forbidden = matches_any_glob(norm, policy.forbidden_paths)
+        if matched_forbidden is not None:
+            return (
+                "POLICY_VIOLATION",
+                f"External diff touches forbidden path outside working-directory "
+                f"'{rel_workdir}': {norm} (matched {matched_forbidden})",
+            ), []
+    if is_any_test_path(norm):
+        return (
+            "TAMPER_DETECTED",
+            f"Refusing external edit to test file outside working-directory "
+            f"'{rel_workdir}': {norm}",
+        ), []
+
+    reasons: list[str] = []
+    if _is_github_workflow(posix) or (
+        policy.use_default_risk_rules and _is_env_config_or_ci(posix)
+    ):
+        reasons.append(
+            f"Out-of-working-directory '{rel_workdir}' diff touches env/config/CI file: {norm}"
+        )
+    elif policy.use_default_risk_rules and _is_auth_or_security(posix):
+        reasons.append(
+            f"Out-of-working-directory '{rel_workdir}' diff touches auth/security file: {norm}"
+        )
+    elif policy.use_default_risk_rules and _is_migration(posix):
+        reasons.append(
+            f"Out-of-working-directory '{rel_workdir}' diff touches migration/SQL file: {norm}"
+        )
+    if policy.require_approval_paths:
+        matched_req = matches_any_glob(norm, policy.require_approval_paths)
+        if matched_req is not None:
+            reasons.append(
+                f"Out-of-working-directory '{rel_workdir}' diff touches policy-protected "
+                f"path {norm} (matched {matched_req})"
+            )
+    return None, reasons
+
+
+def scope_diff_to_workdir(
+    raw_diff: str,
+    rel_workdir: str,
+    *,
+    policy: RepoPolicy | None = None,
+) -> ScopedDiffResult:
+    """Filter a repo-root PR diff to `rel_workdir`, guarding out-of-workdir edits."""
+    cleaned_wd = rel_workdir.strip("/")
+    if not cleaned_wd or not raw_diff.strip():
+        return ScopedDiffResult(scoped_diff=raw_diff)
+
+    prefix = f"{cleaned_wd}/"
+    active_policy = policy or RepoPolicy()
+    scoped_sections: list[str] = []
+    outside_files: list[str] = []
+    outside_reasons: list[str] = []
+    first_tamper: tuple[str, str] | None = None
+
+    for section in _split_diff_sections(raw_diff):
+        old_path, new_path = _extract_section_paths(section)
+        candidates = [
+            normalize_policy_path(p)
+            for p in (old_path, new_path)
+            if p and p != "/dev/null"
+        ]
+        in_workdir = any(p.startswith(prefix) for p in candidates)
+        all_in_workdir = bool(candidates) and all(p.startswith(prefix) for p in candidates)
+        if all_in_workdir:
+            scoped_sections.append(_rewrite_section_strip_prefix(section, prefix))
+            continue
+
+        # Cross-boundary or out-of-workdir change: inspect every path outside `prefix`.
+        for candidate in candidates:
+            if candidate.startswith(prefix):
+                continue
+            if candidate not in outside_files:
+                outside_files.append(candidate)
+            tamper, reasons = _inspect_outside_path(candidate, cleaned_wd, active_policy)
+            if tamper is not None and first_tamper is None:
+                first_tamper = tamper
+            for reason in reasons:
+                if reason not in outside_reasons:
+                    outside_reasons.append(reason)
+        if in_workdir and not all_in_workdir and first_tamper is None:
+            first_tamper = (
+                "POLICY_VIOLATION",
+                f"Refusing cross-boundary move/rename across working-directory '{cleaned_wd}'",
+            )
+
+    scoped_text = ("\n".join(scoped_sections) + "\n") if scoped_sections else ""
+    return ScopedDiffResult(
+        scoped_diff=scoped_text,
+        out_of_workdir_files=tuple(outside_files),
+        out_of_workdir_risk_reasons=tuple(outside_reasons),
+        out_of_workdir_tamper=first_tamper,
     )
 
 
@@ -202,18 +481,56 @@ def extract_pr_context(
             repo_slug, pr_number, github_token, client=github_client
         )
 
-    has_base = _try_fetch_commit(base_sha, cwd=working_dir) if base_sha else False
-    has_head = _try_fetch_commit(head_sha, cwd=working_dir) if head_sha else False
+    repo_root, rel_workdir = _resolve_repo_root_and_rel_workdir(working_dir)
+    has_base = _try_fetch_commit(base_sha, cwd=repo_root) if base_sha else False
+    has_head = _try_fetch_commit(head_sha, cwd=repo_root) if head_sha else False
 
     diff_text = ""
     if has_base and has_head:
-        diff_res = _run_git(
-            ["diff", "--no-ext-diff", f"{base_sha}...{head_sha}"],
-            cwd=working_dir,
-            check=True,
-        )
-        diff_text = diff_res.stdout.decode("utf-8", errors="replace")
+        try:
+            diff_res = _run_git(
+                ["diff", "--no-ext-diff", f"{base_sha}...{head_sha}"],
+                cwd=repo_root,
+                check=True,
+                timeout=20,
+            )
+            diff_text = diff_res.stdout.decode("utf-8", errors="replace")
+        except subprocess.CalledProcessError:
+            _run_git(
+                ["fetch", "--no-tags", "--depth=1", "origin", base_sha, head_sha],
+                cwd=repo_root,
+                check=False,
+                timeout=20,
+            )
+            has_base = _git_commit_exists(base_sha, cwd=repo_root)
+            has_head = _git_commit_exists(head_sha, cwd=repo_root)
+            two_dot = (
+                _run_git(
+                    ["diff", "--no-ext-diff", base_sha, head_sha],
+                    cwd=repo_root,
+                    check=False,
+                    timeout=20,
+                )
+                if (has_base and has_head)
+                else None
+            )
+            if two_dot is not None and two_dot.returncode == 0:
+                diff_text = two_dot.stdout.decode("utf-8", errors="replace")
+            elif pr_number is not None and github_token and repo_slug:
+                diff_text = _fetch_pr_diff_api(
+                    repo_slug, pr_number, github_token, client=github_client
+                )
+            else:
+                raise
     elif pr_number is not None and github_token and repo_slug:
+        if base_sha and head_sha:
+            _run_git(
+                ["fetch", "--no-tags", "--depth=1", "origin", base_sha, head_sha],
+                cwd=repo_root,
+                check=False,
+                timeout=20,
+            )
+            has_base = _git_commit_exists(base_sha, cwd=repo_root)
         diff_text = _fetch_pr_diff_api(
             repo_slug, pr_number, github_token, client=github_client
         )
@@ -229,12 +546,20 @@ def extract_pr_context(
     else:
         base_files = load_workspace(working_dir, repo_id=repo_id).files
 
+    loaded_policy = load_policy_from_workspace(base_files)
+    scoped = scope_diff_to_workdir(diff_text, rel_workdir, policy=loaded_policy.policy)
+
     return PRGradeContext(
         pr_number=pr_number,
         base_sha=base_sha,
         head_sha=head_sha,
-        diff=diff_text,
+        diff=scoped.scoped_diff,
         base_workspace_files=base_files,
+        rel_workdir=rel_workdir,
+        raw_diff=diff_text,
+        out_of_workdir_files=scoped.out_of_workdir_files,
+        out_of_workdir_risk_reasons=scoped.out_of_workdir_risk_reasons,
+        out_of_workdir_tamper=scoped.out_of_workdir_tamper,
     )
 
 
@@ -399,14 +724,41 @@ def execute_grade_pr(
         pr_number_override=pr_number_override,
         github_client=github_client,
     )
-    if not pr_ctx.diff.strip():
+    if pr_ctx.out_of_workdir_tamper is not None:
+        tamper_code, tamper_reason = pr_ctx.out_of_workdir_tamper
         result = GradeResult(
             verdict="REJECTED",
-            status="PATCH_APPLY_FAILED",
-            reasons=["PR diff is empty; nothing to grade"],
+            status=tamper_code,
+            reasons=[tamper_reason, *pr_ctx.out_of_workdir_risk_reasons],
             targeted_passed=False,
             regression_passed=None,
+            files_touched=list(pr_ctx.out_of_workdir_files),
         )
+    elif not pr_ctx.diff.strip():
+        if pr_ctx.rel_workdir and pr_ctx.raw_diff.strip():
+            result = grade_baseline_only(
+                workspace_files=pr_ctx.base_workspace_files,
+                test_command=test_command,
+                regression_command=regression_command,
+                sandbox=sandbox,
+                sandbox_provider_name=sandbox_provider_name,
+                signing_private_key=signing_private_key,
+                timeout_seconds=timeout_seconds,
+                network_disabled=(sandbox_provider_name != "ci_runner"),
+                extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
+                notes=[
+                    f"No files modified inside working-directory '{pr_ctx.rel_workdir}'; "
+                    "verified baseline suite cleanly"
+                ],
+            )
+        else:
+            result = GradeResult(
+                verdict="REJECTED",
+                status="PATCH_APPLY_FAILED",
+                reasons=["PR diff is empty; nothing to grade"],
+                targeted_passed=False,
+                regression_passed=None,
+            )
     else:
         result = grade_external_patch(
             workspace_files=pr_ctx.base_workspace_files,
@@ -418,6 +770,8 @@ def execute_grade_pr(
             router=router,
             flaky_check=flaky_check,
             allow_passing_baseline=True,
+            allow_new_files=True,
+            extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
             signing_private_key=signing_private_key,
             timeout_seconds=timeout_seconds,
             network_disabled=(sandbox_provider_name != "ci_runner"),

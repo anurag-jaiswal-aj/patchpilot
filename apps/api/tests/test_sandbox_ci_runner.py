@@ -402,3 +402,82 @@ def test_ci_runner_masks_runner_temp_and_rejects_newline_rebind(
         assert all("\n" not in item for item in rebinds)
         assert str(nl_venv) not in rebinds
 
+
+def test_ci_runner_monorepo_node_modules_mounts_keep_mask_and_nnp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from typing import Any
+
+    repo = tmp_path / "mono"
+    api = repo / "api"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "config").write_text("SECRET_TOKEN\n", encoding="utf-8")
+    (repo / "node_modules" / ".pnpm").mkdir(parents=True)
+    (api / "node_modules" / ".bin").mkdir(parents=True)
+    (api / "src").mkdir(parents=True)
+    (api / "src" / "app.ts").write_text("export const x = 1\n", encoding="utf-8")
+
+    popen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _ok_probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 0)
+
+    class _FakeProc:
+        pid = 8888
+        returncode = 0
+
+        def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+            del timeout
+            return b"1 passed\n", b""
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        popen_calls.append((cmd, dict(kwargs["env"])))
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    provider = CIRunnerSandboxProvider(
+        base_env={
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_WORKSPACE": str(repo),
+            "PATH": "/usr/bin",
+            "HOME": "/tmp",
+            "GITHUB_TOKEN": "gh-secret",
+        },
+        working_dir=api,
+        repo_root=repo,
+        platform="linux",
+        probe_runner=_ok_probe,
+    )
+    res = provider.run(
+        {"src/app.ts": "export const x = 1\n"},
+        ["npx", "--no-install", "vitest", "run"],
+    )
+    assert res.isolation_mode == "linux_isolated_nobody"
+    assert res.fs_isolated is True
+    assert res.network_disabled is True
+    wrapped, env_map = popen_calls[0]
+    assert wrapped[:9] == [
+        "sudo",
+        "-n",
+        "unshare",
+        "--net",
+        "--pid",
+        "--mount",
+        "--fork",
+        "--mount-proc",
+        "--",
+    ]
+    assert "mount -o remount,ro,bind" in wrapped[11]
+    assert "setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs" in wrapped[11]
+    assert "/mnt/ws/api" in wrapped
+    assert str((api / "node_modules").resolve()) in wrapped
+    assert "/mnt/ws/api/node_modules" in wrapped
+    assert str((repo / "node_modules").resolve()) in wrapped
+    assert "/mnt/ws/node_modules" in wrapped
+    assert not any(".git" in tok or "src/app.ts" in tok for tok in wrapped)
+    assert env_map["PYTHONPATH"] == "/mnt/ws/api"
+    assert "GITHUB_WORKSPACE" not in env_map
+    assert "GITHUB_TOKEN" not in env_map
+

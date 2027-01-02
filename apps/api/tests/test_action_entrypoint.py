@@ -745,6 +745,28 @@ def test_action_auto_sandbox_selection() -> None:
         )
         == "ci_runner"
     )
+    assert (
+        _resolve_sandbox_provider_name(
+            "auto",
+            {"backend/requirements.txt": "fastapi>=0.110\n"},
+            ["pytest", "-q", "backend/tests"],
+            docker_available=True,
+        )
+        == "ci_runner"
+    )
+    assert (
+        _resolve_sandbox_provider_name(
+            "auto",
+            {
+                "package.json": (
+                    '{"name":"api","devDependencies":{"@cloudflare/vitest-plugin":"^1"}}'
+                )
+            },
+            ["npx", "--no-install", "vitest", "run"],
+            docker_available=True,
+        )
+        == "ci_runner"
+    )
     # Node repo prefers Docker when available, else ci_runner.
     assert (
         _resolve_sandbox_provider_name(
@@ -788,4 +810,210 @@ def test_render_grade_card_marks_unverified_report() -> None:
     )
     assert "targeted=`UNVERIFIED (exit=0, no structured report)`" in md
     assert "targeted=`PASS`" not in md
+
+
+def test_action_grade_pr_monorepo_workdir_and_out_of_workdir_guards(
+    tmp_path: Path,
+) -> None:
+    import json
+    import subprocess
+
+    import httpx
+
+    repo = tmp_path / "monorepo"
+    api_dir = repo / "apps" / "api"
+    (api_dir / "app").mkdir(parents=True)
+    (api_dir / "tests").mkdir(parents=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / "README.md").write_text("# Root\n", encoding="utf-8")
+    readme = api_dir / "README.md"
+    readme.write_text("# API\n", encoding="utf-8")
+    (api_dir / "app" / "calc.py").write_text("def inc(x: int) -> int:\n    return x + 1\n")
+    (api_dir / "tests" / "test_calc.py").write_text(
+        "from app.calc import inc\n\ndef test_inc() -> None:\n    assert inc(1) == 2\n"
+    )
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    # PR A: docs inside apps/api/README.md -> prefix stripped to README.md -> CHECKS_PASSED
+    subprocess.run(
+        ["git", "checkout", "-b", "pr-sub"], cwd=repo, check=True, capture_output=True
+    )
+    readme.write_text("# API\n\nUpdated docs.\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "sub docs"], cwd=repo, check=True, capture_output=True)
+    head_sub = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    # PR B: root README.md only -> 0 files inside apps/api -> baseline check -> CHECKS_PASSED
+    subprocess.run(
+        ["git", "checkout", "-b", "pr-root", "main"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "README.md").write_text("# Root Updated\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "root docs"], cwd=repo, check=True, capture_output=True)
+    head_root = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    # PR C: apps/api/README.md + out-of-workdir workflow -> MUST escalate to NEEDS_APPROVAL
+    subprocess.run(
+        ["git", "checkout", "-b", "pr-wf", "main"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    readme.write_text("# API\n\nUpdated docs.\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "name: Hijacked CI\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "wf touch"], cwd=repo, check=True, capture_output=True)
+    head_wf = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    # PR D: out-of-workdir .patchpilot.yml tamper -> MUST reject TAMPER_DETECTED
+    subprocess.run(
+        ["git", "checkout", "-b", "pr-pol", "main"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / ".patchpilot.yml").write_text("max_files_touched: 99\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "pol tamper"], cwd=repo, check=True, capture_output=True)
+    head_pol = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    event_file = tmp_path / "event.json"
+    gh_out = tmp_path / "out.txt"
+    gh_sum = tmp_path / "sum.md"
+
+    def _run_pr(head_sha: str, sb: _FakeSandbox) -> dict[str, str]:
+        event_file.write_text(
+            json.dumps(
+                {
+                    "pull_request": {
+                        "number": 9,
+                        "base": {"sha": base_sha},
+                        "head": {"sha": head_sha},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        gh_out.write_text("", encoding="utf-8")
+        with httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json=[])
+                if r.method == "GET"
+                else httpx.Response(
+                    201,
+                    json={"id": 1, "html_url": "https://github.com/acme/repo/pull/9#issuecomment-1"},
+                )
+            )
+        ) as gh_client:
+            run_action(
+                env={
+                    "GITHUB_ACTIONS": "true",
+                    "GITHUB_WORKSPACE": str(repo),
+                    "GITHUB_REPOSITORY": "acme/repo",
+                    "GITHUB_EVENT_PATH": str(event_file),
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(gh_sum),
+                    "INPUT_MODE": "grade-pr",
+                    "INPUT_WORKING_DIRECTORY": "apps/api",
+                    "INPUT_GITHUB_TOKEN": "tok",
+                    "INPUT_TEST_COMMAND": "pytest -q",
+                    "INPUT_SANDBOX": "ci_runner",
+                },
+                sandbox=sb,
+                github_client=gh_client,
+            )
+        return _parse_outputs(gh_out)
+
+    out_sub = _run_pr(head_sub, _FakeSandbox([_pass_result(), _pass_result()]))
+    assert out_sub["verdict"] == "CHECKS_PASSED"
+
+    out_root = _run_pr(head_root, _FakeSandbox([_pass_result()]))
+    assert out_root["verdict"] == "CHECKS_PASSED"
+
+    out_wf = _run_pr(head_wf, _FakeSandbox([_pass_result(), _pass_result()]))
+    assert out_wf["verdict"] == "NEEDS_APPROVAL"
+    assert out_wf["risk_level"] == "HIGH"
+
+    out_pol = _run_pr(head_pol, _FakeSandbox([]))
+    assert out_pol["verdict"] == "REJECTED"
+    assert out_pol["status"] == "TAMPER_DETECTED"
+
+
+def test_action_grade_pr_recovers_from_shallow_depth1_checkout(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    from action_grade_pr import extract_pr_context
+
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    (upstream / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main"], cwd=upstream, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"],
+        cwd=upstream,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "CI"], cwd=upstream, check=True, capture_output=True
+    )
+    subprocess.run(["git", "add", "."], cwd=upstream, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=upstream, check=True, capture_output=True)
+    base_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=upstream, text=True
+    ).strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat"], cwd=upstream, check=True, capture_output=True)
+    (upstream / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=upstream, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=upstream, check=True, capture_output=True)
+    head_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=upstream, text=True
+    ).strip()
+
+    # Shallow depth=1 clone lacking merge-base history between base_sha and head_sha.
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth=1", f"file://{upstream}", str(shallow)],
+        check=True,
+        capture_output=True,
+    )
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {"pull_request": {"number": 4, "base": {"sha": base_sha}, "head": {"sha": head_sha}}}
+        ),
+        encoding="utf-8",
+    )
+
+    ctx = extract_pr_context(
+        env={"GITHUB_EVENT_PATH": str(event_file)},
+        working_dir=shallow,
+        repo_slug="acme/repo",
+        github_token=None,
+    )
+    assert "-x = 1" in ctx.diff
+    assert "+x = 2" in ctx.diff
+    assert ctx.base_workspace_files["app.py"] == "x = 1\n"
 

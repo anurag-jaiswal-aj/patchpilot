@@ -134,11 +134,25 @@ set -eu
 umask 022
 mount --make-rprivate /
 mount -t tmpfs -o mode=0755,size=8m tmpfs /mnt
-mkdir -p /mnt/work /mnt/report
-mount --bind "$1" /mnt/work
-mount --bind "$2" /mnt/report
-chmod 0777 /mnt/work /mnt/report
-shift 2
+HOST_WORK="$1"; CHILD_WORK="$2"; HOST_REPORT="$3"; shift 3
+mkdir -p "$CHILD_WORK" /mnt/report
+if [ -d /mnt/ws ]; then
+  chmod -R 0755 /mnt/ws
+fi
+mount --bind "$HOST_WORK" "$CHILD_WORK"
+mount --bind "$HOST_REPORT" /mnt/report
+chmod 0777 "$CHILD_WORK" /mnt/report
+
+NM_N="$1"; shift
+ni=0
+while [ "$ni" -lt "$NM_N" ]; do
+  nm_src="$1"; nm_dst="$2"; shift 2
+  mkdir -p "/mnt/nm_$ni"
+  mount --bind "$nm_src" "/mnt/nm_$ni"
+  mount -o remount,ro,bind "/mnt/nm_$ni"
+  eval "NM_DST_$ni=\$nm_dst"
+  ni=$((ni + 1))
+done
 
 RO_N="$1"; shift
 i=0
@@ -176,6 +190,15 @@ while [ "$k" -lt "$RO_N" ]; do
   k=$((k + 1))
 done
 
+nk=0
+while [ "$nk" -lt "$NM_N" ]; do
+  eval "nm_dst=\$NM_DST_$nk"
+  mkdir -p "$nm_dst"
+  mount --bind "/mnt/nm_$nk" "$nm_dst"
+  mount -o remount,ro,bind "$nm_dst"
+  nk=$((nk + 1))
+done
+
 m=0
 while [ "$m" -lt "$M_N" ]; do
   eval "mp=\$MASK_PATH_$m"
@@ -185,7 +208,7 @@ while [ "$m" -lt "$M_N" ]; do
   m=$((m + 1))
 done
 
-cd /mnt/work
+cd "$CHILD_WORK"
 exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- env -i "$@"
 """.strip()
 
@@ -299,6 +322,70 @@ def _collect_ro_rebinds(
     return [str(p) for p in out]
 
 
+def _resolve_child_workdir(
+    working_dir: Path | None,
+    repo_root: Path | None,
+) -> tuple[str, Path | None, Path | None]:
+    if working_dir is None:
+        return _CHILD_WORKDIR, None, repo_root
+    resolved_wd = working_dir.resolve()
+    resolved_root = repo_root.resolve() if repo_root is not None else _detect_git_root(resolved_wd)
+    if (
+        resolved_root is not None
+        and resolved_wd != resolved_root
+        and resolved_wd.is_relative_to(resolved_root)
+    ):
+        rel = resolved_wd.relative_to(resolved_root).as_posix()
+        if (
+            rel
+            and rel != "."
+            and "\x00" not in rel
+            and "\n" not in rel
+            and ".." not in rel.split("/")
+        ):
+            return f"/mnt/ws/{rel}", resolved_wd, resolved_root
+    return _CHILD_WORKDIR, resolved_wd, resolved_root
+
+
+def _collect_node_modules_mounts(
+    cmd0: str,
+    *,
+    working_dir: Path | None,
+    repo_root: Path | None,
+    child_workdir: str,
+) -> list[tuple[str, str]]:
+    if cmd0 not in {"npx", "npm", "node", "vitest", "jest"} and cmd0 not in _NODE_BIN_PATHS:
+        return []
+    if working_dir is None:
+        return []
+    mounts: list[tuple[str, str]] = []
+    seen_srcs: set[Path] = set()
+
+    wd_nm = working_dir / "node_modules"
+    if wd_nm.is_dir():
+        resolved_wd_nm = wd_nm.resolve()
+        if "\x00" not in str(resolved_wd_nm) and "\n" not in str(resolved_wd_nm):
+            seen_srcs.add(resolved_wd_nm)
+            mounts.append((str(resolved_wd_nm), f"{child_workdir}/node_modules"))
+
+    if repo_root is not None:
+        root_nm = repo_root / "node_modules"
+        if root_nm.is_dir():
+            resolved_root_nm = root_nm.resolve()
+            if (
+                resolved_root_nm not in seen_srcs
+                and "\x00" not in str(resolved_root_nm)
+                and "\n" not in str(resolved_root_nm)
+            ):
+                dst = (
+                    "/mnt/ws/node_modules"
+                    if child_workdir.startswith("/mnt/ws/")
+                    else f"{child_workdir}/node_modules"
+                )
+                mounts.append((str(resolved_root_nm), dst))
+    return mounts
+
+
 class CIRunnerSandboxProvider(SandboxProvider):
     """Ephemeral GitHub Actions runner sandbox using linux mount/PID/NET namespaces + nobody."""
 
@@ -310,6 +397,8 @@ class CIRunnerSandboxProvider(SandboxProvider):
         require_network_isolation: bool = False,
         python_bin: str | None = None,
         base_env: Mapping[str, str] | None = None,
+        working_dir: Path | None = None,
+        repo_root: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         platform: str | None = None,
         probe_runner: _ProbeRunner | None = None,
@@ -323,6 +412,9 @@ class CIRunnerSandboxProvider(SandboxProvider):
             env_source = os.environ if base_env is None else base_env
             resolved_python = env_source.get(TARGET_PYTHON_ENV) or None
         self._python_bin = resolved_python
+        self._child_workdir, self._working_dir, self._repo_root = _resolve_child_workdir(
+            working_dir, repo_root
+        )
         self._clock = clock
         self._platform = sys.platform if platform is None else platform
         self._probe_runner: _ProbeRunner = probe_runner or subprocess.run
@@ -542,7 +634,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                         parent = parent.parent
                     os.chmod(target, 0o644)
 
-            child_workdir = _CHILD_WORKDIR if fs_isolated else str(root_path)
+            child_workdir = self._child_workdir if fs_isolated else str(root_path)
             child_report_dir = _CHILD_REPORT_DIR if fs_isolated else str(report_dir_path)
 
             nonce = secrets.token_hex(12)
@@ -557,6 +649,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                 extra_env.setdefault("HOME", "/tmp")
                 extra_env.setdefault("TMPDIR", "/tmp")
                 extra_env.setdefault("XDG_CACHE_HOME", "/tmp")
+                extra_env.setdefault("npm_config_cache", "/tmp/.npm")
             scrubbed_env = build_scrubbed_env(
                 workdir=child_workdir,
                 base_env=self._base_env,
@@ -566,6 +659,13 @@ class CIRunnerSandboxProvider(SandboxProvider):
             if fs_isolated:
                 mask_paths = _collect_mask_paths(env_source)
                 ro_rebinds = _collect_ro_rebinds(mask_paths, env_source, cmd[0])
+                nm_mounts = _collect_node_modules_mounts(
+                    cmd[0],
+                    working_dir=self._working_dir,
+                    repo_root=self._repo_root,
+                    child_workdir=child_workdir,
+                )
+                nm_args = [item for pair in nm_mounts for item in pair]
                 env_pairs = [f"{k}={v}" for k, v in sorted(scrubbed_env.items())]
                 exec_cmd = [
                     "sudo",
@@ -582,7 +682,10 @@ class CIRunnerSandboxProvider(SandboxProvider):
                     _MOUNT_ISOLATION_SCRIPT,
                     "_",
                     str(root_path),
+                    child_workdir,
                     str(report_dir_path),
+                    str(len(nm_mounts)),
+                    *nm_args,
                     str(len(ro_rebinds)),
                     *ro_rebinds,
                     str(len(mask_paths)),

@@ -66,10 +66,14 @@ def _is_migration(path: PurePosixPath) -> bool:
     return lower_name == "schema.sql" or lower_name.endswith(".sql")
 
 
-def _is_env_config_or_ci(path: PurePosixPath) -> bool:
+def _is_github_workflow(path: PurePosixPath) -> bool:
     lower_posix = path.as_posix().lower()
+    return lower_posix.startswith(".github/workflows/") or "/.github/workflows/" in lower_posix
+
+
+def _is_env_config_or_ci(path: PurePosixPath) -> bool:
     lower_name = path.name.lower()
-    if lower_posix.startswith(".github/workflows/") or "/.github/workflows/" in lower_posix:
+    if _is_github_workflow(path):
         return True
     if lower_name == ".env" or lower_name.startswith(".env."):
         return True
@@ -140,6 +144,7 @@ def assess_patch_risk(
     *,
     policy: RepoPolicy | None = None,
     policy_warnings: Sequence[str] = (),
+    extra_reasons: Sequence[str] = (),
     audit_verdict: AuditVerdict | None = None,
     unverified_report: bool = False,
 ) -> RiskAssessment:
@@ -151,6 +156,8 @@ def assess_patch_risk(
 
     if policy_warnings:
         reasons.extend(policy_warnings)
+    if extra_reasons:
+        reasons.extend(extra_reasons)
 
     if active_policy.use_default_risk_rules:
         auth_files = [p for p in unique_files if _is_auth_or_security(PurePosixPath(p))]
@@ -166,6 +173,10 @@ def assess_patch_risk(
         config_files = [p for p in unique_files if _is_env_config_or_ci(PurePosixPath(p))]
         if config_files:
             reasons.append(f"Touches env/config/CI file(s): {', '.join(config_files)}")
+    else:
+        workflow_files = [p for p in unique_files if _is_github_workflow(PurePosixPath(p))]
+        if workflow_files:
+            reasons.append(f"Touches env/config/CI file(s): {', '.join(workflow_files)}")
 
     if active_policy.require_approval_paths:
         for file_path in unique_files:
