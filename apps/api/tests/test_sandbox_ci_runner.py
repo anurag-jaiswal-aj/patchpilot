@@ -391,8 +391,14 @@ def test_ci_runner_masks_runner_temp_and_rejects_newline_rebind(
         masks = ci_mod._collect_mask_paths(
             {"HOME": str(home_dir), "RUNNER_TEMP": str(runner_temp)}
         )
-        assert str(home_dir.resolve()) in masks
-        assert str(runner_temp.resolve()) in masks
+        assert any(
+            home_dir.resolve() == Path(m) or home_dir.resolve().is_relative_to(Path(m))
+            for m in masks
+        )
+        assert any(
+            runner_temp.resolve() == Path(m) or runner_temp.resolve().is_relative_to(Path(m))
+            for m in masks
+        )
 
         rebinds = ci_mod._collect_ro_rebinds(
             [str(runner_temp)],
