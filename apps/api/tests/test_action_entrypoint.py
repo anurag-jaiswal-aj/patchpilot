@@ -531,3 +531,170 @@ def test_action_posts_sanitized_telemetry_and_tolerates_ingest_failure(
         )
     assert code_500 == 0
     assert repo.exists()
+
+
+def test_action_grade_pr_passing_baseline_sticky_comment_and_exit_codes(
+    tmp_path: Path,
+) -> None:
+    import json
+    import subprocess
+
+    import httpx
+
+    from action_grade_pr import GRADE_CARD_MARKER
+
+    repo = tmp_path / "demo_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    src_file = repo / "src" / "calc.py"
+    src_file.write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (repo / "tests" / "test_calc.py").write_text(
+        "from src.calc import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat"], cwd=repo, check=True, capture_output=True)
+    src_file.write_text(
+        "def add(a: int, b: int) -> int:\n    # Explicit sum\n    return a + b\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo, check=True, capture_output=True)
+    head_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {
+                "pull_request": {
+                    "number": 12,
+                    "base": {"sha": base_sha},
+                    "head": {"sha": head_sha},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    gh_out = tmp_path / "grade_out.txt"
+    gh_sum = tmp_path / "grade_sum.md"
+
+    posted_methods: list[tuple[str, str]] = []
+    comments_store: list[dict[str, Any]] = []
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        posted_methods.append((request.method, str(request.url.path)))
+        if request.method == "GET":
+            return httpx.Response(200, json=comments_store)
+        body = json.loads(request.content.decode("utf-8"))
+        if request.method == "POST":
+            item = {
+                "id": 99,
+                "body": body["body"],
+                "html_url": "https://github.com/acme/repo/pull/12#issuecomment-99",
+            }
+            comments_store.append(item)
+            return httpx.Response(201, json=item)
+        if request.method == "PATCH":
+            comments_store[0]["body"] = body["body"]
+            return httpx.Response(200, json=comments_store[0])
+        return httpx.Response(404)
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_WORKSPACE": str(repo),
+        "GITHUB_REPOSITORY": "acme/repo",
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_OUTPUT": str(gh_out),
+        "GITHUB_STEP_SUMMARY": str(gh_sum),
+        "INPUT_MODE": "grade-pr",
+        "INPUT_GITHUB_TOKEN": "ghp_secret_grade_token",
+        "INPUT_TEST_COMMAND": "pytest -q",
+        "INPUT_REGRESSION_COMMAND": "pytest -q",
+        "INPUT_SANDBOX": "ci_runner",
+        "INPUT_FAIL_ON_NEEDS_APPROVAL": "false",
+    }
+
+    # First run creates sticky comment (POST); base already passes -> SAFE_TO_MERGE.
+    with httpx.Client(transport=httpx.MockTransport(_gh_handler)) as gh_client:
+        rc1 = run_action(
+            env=env,
+            sandbox=_FakeSandbox([_pass_result(), _pass_result()]),
+            github_client=gh_client,
+        )
+    assert rc1 == 0
+    assert _parse_outputs(gh_out)["verdict"] == "SAFE_TO_MERGE"
+    assert posted_methods[1][0] == "POST"
+    assert GRADE_CARD_MARKER in comments_store[0]["body"]
+    assert "ghp_secret_grade_token" not in comments_store[0]["body"]
+    assert Path(_parse_outputs(gh_out)["patch_path"]).is_file()
+
+    # Second run updates existing sticky comment in place (PATCH).
+    with httpx.Client(transport=httpx.MockTransport(_gh_handler)) as gh_client:
+        rc2 = run_action(
+            env=env,
+            sandbox=_FakeSandbox([_pass_result(), _pass_result()]),
+            github_client=gh_client,
+        )
+    assert rc2 == 0
+    assert posted_methods[-1] == ("PATCH", "/repos/acme/repo/issues/comments/99")
+
+    # HIGH-risk PR: fail-on-needs-approval false -> 0, true -> 1.
+    auth_file = repo / "src" / "auth" / "tokens.py"
+    subprocess.run(["git", "checkout", "main"], cwd=repo, check=True, capture_output=True)
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    auth_file.write_text("def ok(ttl: int) -> bool:\n    return ttl > 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "auth base"], cwd=repo, check=True, capture_output=True)
+    auth_base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    subprocess.run(["git", "checkout", "-b", "auth-pr"], cwd=repo, check=True, capture_output=True)
+    auth_file.write_text("def ok(ttl: int) -> bool:\n    return ttl >= 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "auth fix"], cwd=repo, check=True, capture_output=True)
+    auth_head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    event_file.write_text(
+        json.dumps(
+            {
+                "pull_request": {
+                    "number": 12,
+                    "base": {"sha": auth_base},
+                    "head": {"sha": auth_head},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(_gh_handler)) as gh_client:
+        rc_warn = run_action(
+            env=env,
+            sandbox=_FakeSandbox([_pass_result(), _pass_result()]),
+            github_client=gh_client,
+        )
+    assert rc_warn == 0
+
+    strict_env = {**env, "INPUT_FAIL_ON_NEEDS_APPROVAL": "true"}
+    with httpx.Client(transport=httpx.MockTransport(_gh_handler)) as gh_client:
+        rc_strict = run_action(
+            env=strict_env,
+            sandbox=_FakeSandbox([_pass_result(), _pass_result()]),
+            github_client=gh_client,
+        )
+    assert rc_strict == 1

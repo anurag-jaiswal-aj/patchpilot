@@ -1,19 +1,32 @@
 name: "PatchPilot"
-description: "Autonomous CI failure remediation with reproduce-before-fix, flaky guard, cross-model audit, policy-as-code, and proof-carrying Draft PRs."
+description: "Autonomous CI failure remediation and zero-network PR verification gate with proof-carrying cards."
 branding:
   icon: "shield"
   color: "green"
 
 inputs:
+  mode:
+    description: "Execution mode: 'repair' (default) or 'grade-pr' (verify an existing PR diff without generating patches)."
+    required: false
+    default: "repair"
+  fail-on-needs-approval:
+    description: "In 'grade-pr' mode, exit 1 on NEEDS_APPROVAL when 'true' (default 'false' warns and exits 0)."
+    required: false
+    default: "false"
+  pr-number:
+    description: "Optional PR number for 'grade-pr' mode (useful with workflow_dispatch)."
+    required: false
+    default: ""
   gemini-api-key:
-    description: "Google AI Studio API key (free tier)."
-    required: true
+    description: "Google AI Studio API key (required for 'repair' mode; optional for cross-model audit in 'grade-pr' mode)."
+    required: false
+    default: ""
   groq-api-key:
     description: "Optional Groq API key for fallback and cross-model auditing."
     required: false
     default: ""
   github-token:
-    description: "GitHub token with contents:write and pull-requests:write to open Draft PRs."
+    description: "GitHub token with contents:write and pull-requests:write (Draft PRs in repair mode; sticky verification comment in grade-pr mode)."
     required: false
     default: ""
   test-command:
@@ -41,7 +54,7 @@ inputs:
     required: false
     default: "true"
   sandbox:
-    description: "Sandbox provider (ci_runner, docker, or e2b)."
+    description: "Sandbox provider (ci_runner, docker, or vercel)."
     required: false
     default: "ci_runner"
   require-network-isolation:
@@ -67,19 +80,22 @@ inputs:
 
 outputs:
   status:
-    description: "Final PatchPilot status (NO_FAILURE, PR_OPENED, READY_FOR_PR, AWAITING_APPROVAL, FLAKY_TEST, or abort status)."
+    description: "Final status (repair: NO_FAILURE, PR_OPENED, READY_FOR_PR, AWAITING_APPROVAL, FLAKY_TEST, or abort; grade-pr: SAFE_TO_MERGE, NEEDS_APPROVAL, or failure code)."
     value: ${{ steps.run_patchpilot.outputs.status }}
+  verdict:
+    description: "PR grading verdict in 'grade-pr' mode (SAFE_TO_MERGE, NEEDS_APPROVAL, or REJECTED)."
+    value: ${{ steps.run_patchpilot.outputs.verdict }}
   risk_level:
     description: "Evaluated risk level (LOW or HIGH)."
     value: ${{ steps.run_patchpilot.outputs.risk_level }}
   pr_url:
-    description: "URL of the opened Draft PR, if any."
+    description: "URL of the opened Draft PR (repair) or posted comment URL (grade-pr), if any."
     value: ${{ steps.run_patchpilot.outputs.pr_url }}
   proof_bundle_sha256:
     description: "Canonical SHA-256 hash of the generated ProofBundle."
     value: ${{ steps.run_patchpilot.outputs.proof_bundle_sha256 }}
   patch_path:
-    description: "Path to the saved .patch artifact when manual review is required or PR publishing is disabled."
+    description: "Path to the saved .patch artifact (repair) or proof-bundle.json path (grade-pr)."
     value: ${{ steps.run_patchpilot.outputs.patch_path }}
 
 runs:
@@ -111,10 +127,13 @@ runs:
       with:
         enable-cache: false
 
-    - name: Run PatchPilot remediation
+    - name: Run PatchPilot
       id: run_patchpilot
       shell: bash
       env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FAIL_ON_NEEDS_APPROVAL: ${{ inputs.fail-on-needs-approval }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         INPUT_GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
         INPUT_GROQ_API_KEY: ${{ inputs.groq-api-key }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}

@@ -8,7 +8,12 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from agent.languages import detect_language
-from sandbox.base import ExecutionResult, SandboxConfig, SandboxProvider
+from sandbox.base import (
+    ExecutionResult,
+    SandboxConfig,
+    SandboxProvider,
+    normalize_python_command,
+)
 from sandbox.deps import (
     DependencyPlan,
     build_synthetic_package_json,
@@ -17,7 +22,6 @@ from sandbox.deps import (
     extract_node_dependency_plan,
 )
 from sandbox.docker_impl import _is_timeout_error, _truncate_output, validate_relative_path
-from sandbox.e2b_impl import normalize_e2b_command
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +261,7 @@ class VercelSandboxProvider(SandboxProvider):
         if not raw_cmd:
             raise ValueError("Sandbox command must not be empty")
         language = detect_language(files, raw_cmd)
-        cmd = normalize_e2b_command(raw_cmd) if language == "python" else raw_cmd
+        cmd = normalize_python_command(raw_cmd) if language == "python" else raw_cmd
         # Validate all paths and parse dependencies statically on the host BEFORE booting a microVM.
         validated_files = [
             (validate_relative_path(raw_path), content)

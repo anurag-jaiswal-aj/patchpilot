@@ -18,8 +18,8 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen
       - run: uv lock --check
-      - run: uv run ruff check agent sandbox retrieval db integrations observability tests config.py resilience.py cli.py main.py action_entrypoint.py
-      - run: uv run mypy --strict agent sandbox retrieval db integrations observability config.py resilience.py cli.py main.py action_entrypoint.py
+      - run: uv run ruff check agent sandbox retrieval db integrations observability routes tests config.py resilience.py cli.py main.py action_entrypoint.py action_grade_pr.py
+      - run: uv run mypy --strict agent sandbox retrieval db integrations observability routes config.py resilience.py cli.py main.py action_entrypoint.py action_grade_pr.py
       - run: uv run pytest -v -m "not pgvector"
 
   frontend:

@@ -114,7 +114,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--sandbox",
-        choices=("docker", "e2b", "vercel", "ci_runner"),
+        choices=("docker", "vercel", "ci_runner"),
         default=None,
         help="Override SANDBOX_PROVIDER for this run.",
     )
@@ -324,7 +324,7 @@ def _run_grade_patch(argv: Sequence[str]) -> int:
     )
     parser.add_argument(
         "--sandbox",
-        choices=("docker", "e2b", "vercel", "ci_runner"),
+        choices=("docker", "vercel", "ci_runner"),
         default=None,
         help="Override SANDBOX_PROVIDER for grading.",
     )

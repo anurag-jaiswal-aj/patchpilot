@@ -43,6 +43,15 @@ class ExecutionResult(BaseModel):
     isolation_mode: Literal["linux_pid_netns", "linux_netns", "host_process"] | None = None
 
 
+def normalize_python_command(command: Sequence[str]) -> list[str]:
+    cmd = list(command)
+    if not cmd:
+        raise ValueError("Sandbox command must not be empty")
+    if cmd[0] == "pytest":
+        return ["python3", "-m", "pytest", *cmd[1:]]
+    return cmd
+
+
 class SandboxProvider(ABC):
     @abstractmethod
     def is_available(self) -> bool:

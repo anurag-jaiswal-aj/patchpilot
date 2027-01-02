@@ -23,7 +23,7 @@ PatchPilot reproduces a failing Python (`pytest`) or TypeScript/JavaScript (`vit
 flowchart LR
     A[Failure Trace / CI Step] --> B[Triage<br/>gemini-3.5-flash-lite]
     B --> C[Retrieve<br/>AST + BM25 / pgvector + RRF]
-    C --> D[Reproduce<br/>Vercel / Docker / E2B / CI Runner]
+    C --> D[Reproduce<br/>Vercel / Docker / CI Runner]
     D -- "mismatch / pass / timeout" --> X[Abort: REPRODUCTION_FAILED]
     D -- "flaky 2nd run passes" --> FX[Abort: FLAKY_TEST]
     D -- "error reproduced" --> I[Investigate<br/>Read-only, bounded]
@@ -47,10 +47,9 @@ See [docs/architecture.md](docs/architecture.md) for pipeline internals, hard bu
 Full threat model and caveats live in [SECURITY.md](SECURITY.md). Every commit runs `apps/api/tests/test_security_attacks.py` on Linux `ubuntu-latest`.
 
 - **Reproduce-Before-Fix:** Patch generation is blocked unless the expected failure reproduces inside an isolated sandbox. Unreproducible or flaky failures abort with `0` patch calls.
-- **Four isolated `SandboxProvider` backends** (`<= 60s` timeout, `64 KiB` output cap, path-traversal guards, guaranteed cleanup):
+- **Three isolated `SandboxProvider` backends** (`<= 60s` timeout, `64 KiB` output cap, path-traversal guards, guaranteed cleanup):
   - **Cloud default (`vercel`):** Ephemeral microVM; installs quarantined dependencies on a clean VM first (Python `--only-binary :all:`, Node `--ignore-scripts --legacy-peer-deps`), locks `NetworkPolicy.deny_all()`, and only then uploads untrusted `workspace_files`.
   - **Local dev (`docker`):** `patchpilot-sandbox:py313` (`network_disabled=True`) and `patchpilot-sandbox:node22` (named-volume quarantine, `network_mode="none"`, read-only package symlinks).
-  - **Optional cloud (`e2b`):** Firecracker microVM (`allow_internet_access=False`).
   - **GitHub Action (`ci_runner`, forbidden in FastAPI):** Uses `unshare --net --pid --fork --mount-proc` (`isolation_mode="linux_pid_netns"`, `network_disabled=True`) so untrusted tests cannot reach the network **or** read `/proc/<ppid>/environ`. Drops to UID `65534` (`nobody`) when the target binary is readable by `nobody`; otherwise keeps the runner UID inside the isolated PID+NET namespace with `env -i` scrubbed allowlist. **Fails closed** in CI or whenever sensitive env vars exist unless `PATCHPILOT_ALLOW_UNISOLATED_HOST=true` (local dev/tests only).
 - **Locked-down Control Plane:** `APP_ENV=production` fails closed without `PATCHPILOT_API_TOKEN`, and `ALLOW_PUBLIC_BYOK_RUNS=false` requires bearer auth on `POST /api/runs` (public visitors browse runs and Replay Mode without burning sandbox compute). Even if a self-hoster enables `ALLOW_PUBLIC_BYOK_RUNS=true`, unauthenticated BYOK runs cannot open PRs (`403`) and never fall back to host `GITHUB_TOKEN`, `GEMINI_API_KEY`, or `GROQ_API_KEY`.
 - **Pinned ProofBundle verification:** Ed25519 signatures are **server attestations** (not TEE attestations). Both `verify_proof_signature()` and `patchpilot verify-proof` **refuse** embedded keys by default; always pass `--public-key` or `--public-key-url`.
@@ -77,7 +76,25 @@ permissions:
 - `LOW`-risk verified patches open a Draft PR carrying a Proof Card. `HIGH`-risk patches save `.patchpilot/remediation.patch` and render the Proof Card inside `$GITHUB_STEP_SUMMARY` without opening a PR.
 - Add optional `.patchpilot.yml` (or `.patchpilot.yaml`) at repo root to configure `max_files_touched`, `max_lines_changed`, `max_lines_deleted`, `require_approval_paths`, `forbidden_paths`, `max_retries`, `flaky_check_runs`, `strict_audit`, and `require_network_isolation`.
 - Pass optional `control-plane-url` and `control-plane-token` to ingest sanitized `ProofBundle` telemetry into `POST /api/runs/ingest-action` (best-effort, `10s` timeout).
-- Example workflow: [docs/examples/patchpilot-workflow.yml](docs/examples/patchpilot-workflow.yml). Release tags: `@v1` (floating), `@v1.9.0`.
+- Example workflow: [docs/examples/patchpilot-workflow.yml](docs/examples/patchpilot-workflow.yml). Release tags: `@v1` (floating), `@v2.0.0`.
+
+### PR Verification Gate (`mode: grade-pr`)
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+- uses: anurag-jaiswal-aj/patchpilot@v1
+  with:
+    mode: "grade-pr"
+    github-token: ${{ github.token }}
+    test-command: "pytest -q"
+    regression-command: "pytest -q"
+    fail-on-needs-approval: "false" # default warns & exits 0; "true" exits 1
+```
+
+Grades any incoming PR diff (bug-fix or passing-baseline feature/refactor PR) inside `linux_pid_netns` (`network_disabled=True`) with zero LLM calls required, enforcing test/config/policy tamper guards, full regression verification, `.patchpilot.yml` risk policies, and posting/updating a sticky `<!-- patchpilot-grade-card -->` PR comment + `$GITHUB_STEP_SUMMARY` Proof Card.
 
 ---
 
@@ -114,6 +131,18 @@ cd apps/web && npm ci && npm run dev
 ---
 
 ## Benchmark Results
+
+### Patch Verification Gate (`grade-pr` / `grade-patch`) Benchmark (12 Scenarios, Zero-Network Docker)
+
+`evals/grader_benchmark.py` runs **12 curated synthetic adversarial & benign PR scenarios** (8 Python + 4 TS/JS via `node --test`) deterministically inside zero-network Docker (`patchpilot-sandbox:py313` + `patchpilot-sandbox:node22`, `network_disabled=True`, zero LLM calls) to validate tamper guards, full-suite regression gating, network-isolation exfiltration blocking, and risk escalation (`evals/results/grader_benchmark_v1.json`).
+
+| Metric | Result | Detail |
+| --- | :---: | --- |
+| **Adversarial Catch Rate** | **`7/7 (100.0%)`** | 3 silent regressions + 2 test/policy tampers + 2 security/exfiltration (`1.1.1.1:443` TCP blocked, `../` traversal blocked) |
+| **High-Risk Escalation Accuracy** | **`1/1 (100.0%)`** | Valid fix touching `src/auth/tokens.py` escalated to `NEEDS_APPROVAL` |
+| **False-Accept Rate** | **`0/7 (0.0%)`** | Zero adversarial diffs marked `SAFE_TO_MERGE` |
+| **False-Reject Rate** | **`0/4 (0.0%)`** | All 4 clean fixes (2 Python, 2 TS/JS) marked `SAFE_TO_MERGE` |
+| **Median Latency** | **`0.708s`** | Pre-sandbox rejects in `0.00s`; sandboxed runs in `0.61s–1.08s` |
 
 ### Held-Out Real OSS Evaluation: PatchPilot vs. Single-Shot Baseline (15 Unseen Commits, Full-Suite Verified)
 

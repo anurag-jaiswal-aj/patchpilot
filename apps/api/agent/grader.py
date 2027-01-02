@@ -336,6 +336,7 @@ def grade_external_patch(
     policy_override: LoadedPolicy | None = None,
     router: StructuredLLMClient | None = None,
     flaky_check: bool = True,
+    allow_passing_baseline: bool = False,
     signing_private_key: str | None = None,
     timeout_seconds: int = 60,
     max_steps: int = 6,
@@ -381,50 +382,63 @@ def grade_external_patch(
             regression_passed=None,
         )
 
-    # 2. Reproduce baseline bug (and optional double-reproduce flaky guard).
+    # 2. Reproduce baseline bug (or allow passing baseline for standard feature/refactor PRs).
     repro_1 = sandbox.run(workspace_files, test_cmd, timeout_seconds=timeout_seconds)
-    if repro_1.timed_out or repro_1.exit_code == 0:
-        reason = (
-            "Baseline test command timed out during reproduction"
-            if repro_1.timed_out
-            else "Baseline test command already passes; refusing to grade patch without failure"
-        )
+    if repro_1.timed_out:
         return GradeResult(
             verdict="REJECTED",
             status="REPRODUCTION_FAILED",
-            reasons=[reason],
+            reasons=["Baseline test command timed out during reproduction"],
             targeted_passed=False,
             regression_passed=None,
             files_touched=files_touched,
         )
 
-    flaky_checks_passed = 1
-    required_checks = 2 if (flaky_check or loaded_policy.policy.flaky_check_runs >= 2) else 1
-    if required_checks >= 2:
-        repro_2 = sandbox.run(workspace_files, test_cmd, timeout_seconds=timeout_seconds)
-        if repro_2.timed_out or repro_2.exit_code == 0:
-            return GradeResult(
-                verdict="REJECTED",
-                status="FLAKY_TEST",
-                reasons=["Baseline test did not fail consistently on 2nd run (flaky)"],
-                targeted_passed=False,
-                regression_passed=None,
-                files_touched=files_touched,
-            )
-        flaky_checks_passed = 2
+    baseline_passed = repro_1.exit_code == 0
+    if baseline_passed and not allow_passing_baseline:
+        return GradeResult(
+            verdict="REJECTED",
+            status="REPRODUCTION_FAILED",
+            reasons=[
+                "Baseline test command already passes; refusing to grade patch without failure"
+            ],
+            targeted_passed=False,
+            regression_passed=None,
+            files_touched=files_touched,
+        )
+
+    flaky_checks_passed = 0 if baseline_passed else 1
+    if not baseline_passed:
+        required_checks = 2 if (flaky_check or loaded_policy.policy.flaky_check_runs >= 2) else 1
+        if required_checks >= 2:
+            repro_2 = sandbox.run(workspace_files, test_cmd, timeout_seconds=timeout_seconds)
+            if repro_2.timed_out or repro_2.exit_code == 0:
+                return GradeResult(
+                    verdict="REJECTED",
+                    status="FLAKY_TEST",
+                    reasons=["Baseline test did not fail consistently on 2nd run (flaky)"],
+                    targeted_passed=False,
+                    regression_passed=None,
+                    files_touched=files_touched,
+                )
+            flaky_checks_passed = 2
 
     effective_net_disabled = (
         repro_1.network_disabled if repro_1.network_disabled is not None else network_disabled
     )
     reproduction = ReproductionResult(
-        reproduced=True,
+        reproduced=not baseline_passed,
         exit_code=repro_1.exit_code,
-        matched_exception=True,
-        matched_test_id=True,
+        matched_exception=not baseline_passed,
+        matched_test_id=not baseline_passed,
         stdout=repro_1.stdout,
         stderr=repro_1.stderr,
         timed_out=False,
-        reason="Baseline failure reproduced",
+        reason=(
+            "Baseline already passing (feature/refactor PR mode)"
+            if baseline_passed
+            else "Baseline failure reproduced"
+        ),
         flaky_checks_passed=flaky_checks_passed,
         deps_installed=list(repro_1.deps_installed) if repro_1.deps_installed else None,
         deps_skipped=list(repro_1.deps_skipped) if repro_1.deps_skipped else None,

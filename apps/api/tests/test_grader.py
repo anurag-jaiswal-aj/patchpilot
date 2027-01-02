@@ -314,3 +314,44 @@ def test_legacy_proof_bundle_hash_unchanged_with_regression_fields_none() -> Non
     assert bundle.reproduction.regression_command is None
     assert bundle.reproduction.regression_passed is None
     assert verify_proof_bundle(bundle) is True
+
+
+def test_grade_allow_passing_baseline_for_normal_prs() -> None:
+    ws = {
+        "src/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "tests/test_calc.py": "def test_add() -> None:\n    assert True\n",
+    }
+    # Without allow_passing_baseline, passing base is rejected.
+    sb_strict = _ScriptedSandbox([_exec_pass(["pytest", "-q"])])
+    res_strict = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=_GOOD_DIFF,
+        test_command="pytest -q",
+        sandbox=sb_strict,
+        allow_passing_baseline=False,
+    )
+    assert res_strict.verdict == "REJECTED"
+    assert res_strict.status == "REPRODUCTION_FAILED"
+
+    # With allow_passing_baseline=True, runs full Stage 1 + Stage 2 verification + risk gate.
+    sb_pr = _ScriptedSandbox(
+        [
+            _exec_pass(["pytest", "-q", "tests/test_calc.py"]),
+            _exec_pass(["pytest", "-q", "tests/test_calc.py"]),
+            _exec_pass(["pytest", "-q"]),
+        ]
+    )
+    res_pr = grade_external_patch(
+        workspace_files=ws,
+        patch_diff=_GOOD_DIFF,
+        test_command="pytest -q tests/test_calc.py",
+        regression_command="pytest -q",
+        sandbox=sb_pr,
+        allow_passing_baseline=True,
+    )
+    assert res_pr.verdict == "SAFE_TO_MERGE"
+    assert res_pr.targeted_passed is True
+    assert res_pr.regression_passed is True
+    assert res_pr.proof_bundle is not None
+    assert res_pr.proof_bundle.reproduction.exit_code == 0
+    assert verify_proof_bundle(res_pr.proof_bundle) is True

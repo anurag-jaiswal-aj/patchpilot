@@ -2,6 +2,14 @@
 
 Detailed reference for PatchPilot's internals, \$0 deployment topology, and developer verification commands. For high-level positioning and benchmark results, see [README.md](../README.md); for security boundaries, see [SECURITY.md](../SECURITY.md).
 
+## Module Structure
+
+- `apps/api/agent/` — LangGraph orchestrator (`graph.py`), prompts/context builders (`prompts.py`), prep & patch nodes (`nodes_prep.py`, `nodes_patch.py`), external PR grader (`grader.py`), policy-as-code (`policy.py`), anchored patcher (`patcher.py`), investigator (`investigator.py`), auditor (`auditor.py`), router (`router.py`).
+- `apps/api/routes/` — FastAPI `APIRouter` modules (`health.py`, `metrics.py`, `runs.py`), background run executor (`executor.py`), shared deps/auth/SSE hub (`deps.py`).
+- `apps/api/db/` — Run/event/rate-limit/outcome models & DDL (`schema.py`), Postgres outcome/dedup/circuit-breaker queries (`outcomes.py`), in-memory repo (`memory.py`), Postgres repo (`runs.py`).
+- `apps/api/sandbox/` — `docker_impl.py` (local Python + Node), `vercel_impl.py` (cloud microVM), `ci_runner_impl.py` (GitHub Action `linux_pid_netns`).
+- `apps/api/action_entrypoint.py` & `action_grade_pr.py` — GitHub Action composite entrypoint supporting `mode: repair` (default) and `mode: grade-pr` (sticky PR verification card).
+
 ## Pipeline & Hard Budgets
 
 1. **Ingest & Triage (`gemini-3.5-flash-lite`):** Extracts failing test ID, exception class, error snippet, and suspected files from `<untrusted_test_output>`-delimited logs.
@@ -22,7 +30,7 @@ Detailed reference for PatchPilot's internals, \$0 deployment topology, and deve
 | Fallback / Comparison LLM | Groq (`openai/gpt-oss-120b` / `qwen/qwen3.8-27b`) | \$0 Free Tier |
 | Embeddings | `gemini-embedding-001` (`768` dims, L2-normalized, batched) | \$0 Free Tier |
 | Vector + Run Store | Local `pgvector/pgvector:pg16` / Neon Postgres 18 (pooled `DATABASE_URL` + direct `DATABASE_URL_UNPOOLED` for DDL) | \$0 Free Tier |
-| Local / Cloud Sandbox | Docker (`py313` + `node22`) / Vercel Sandbox / E2B / GitHub Actions `ci_runner` (`linux_pid_netns`) | \$0 Hobby / \$0 local |
+| Local / Cloud Sandbox | Docker (`py313` + `node22`) / Vercel Sandbox / GitHub Actions `ci_runner` (`linux_pid_netns`) | \$0 Hobby / \$0 local |
 | Backend Control Plane | FastAPI + LangGraph + SSE (`uvicorn`) / Render Free | \$0 Free Tier |
 | Frontend Dashboard | Next.js 15 (App Router) + React 19 + Tailwind CSS v4 / Vercel Hobby | \$0 Hobby Tier |
 | Observability | Langfuse (`NoOpTracer` fallback when unset; run/node/gen spans only) | \$0 Hobby (50k/mo) |
@@ -54,8 +62,8 @@ cd apps/api
 uv lock --check
 uv run pytest -v -m "not pgvector"
 uv run pytest -v -m pgvector
-uv run mypy --strict agent sandbox retrieval db integrations observability config.py resilience.py cli.py main.py action_entrypoint.py
-uv run ruff check agent sandbox retrieval db integrations observability tests config.py resilience.py cli.py main.py action_entrypoint.py
+uv run mypy --strict agent sandbox retrieval db integrations observability routes config.py resilience.py cli.py main.py action_entrypoint.py action_grade_pr.py
+uv run ruff check agent sandbox retrieval db integrations observability routes tests config.py resilience.py cli.py main.py action_entrypoint.py action_grade_pr.py
 
 # Frontend strict TypeScript + production build
 cd apps/web

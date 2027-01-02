@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr
 
+from action_grade_pr import execute_grade_pr
 from agent.dedup import normalize_repo_key
 from agent.graph import BudgetConfig, run_remediation
 from agent.languages import validate_test_command
@@ -44,6 +45,9 @@ _ZERO_EXIT_STATUSES = frozenset(
 class ActionInputs(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    mode: Literal["repair", "grade-pr"] = "repair"
+    fail_on_needs_approval: bool = False
+    pr_number: str = ""
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
@@ -56,7 +60,7 @@ class ActionInputs(BaseModel):
     require_network_isolation: bool = False
     control_plane_url: str = ""
     control_plane_token: SecretStr | None = None
-    sandbox: Literal["docker", "e2b", "ci_runner"] = "ci_runner"
+    sandbox: Literal["docker", "vercel", "ci_runner"] = "ci_runner"
     working_directory: str = "."
     python_bin: str = ""
     github_repository: str = ""
@@ -98,11 +102,19 @@ def _resolve_working_dir(workspace_root: Path, rel_input: str) -> Path:
 
 def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
     source = os.environ if env is None else env
+    raw_mode = (source.get("INPUT_MODE") or "repair").strip().lower()
+    if raw_mode not in {"repair", "grade-pr"}:
+        raise ValueError(f"Unsupported mode input: {raw_mode!r}")
+    mode_literal: Literal["repair", "grade-pr"] = (
+        "grade-pr" if raw_mode == "grade-pr" else "repair"
+    )
     raw_sandbox = (source.get("INPUT_SANDBOX") or "ci_runner").strip().lower()
-    if raw_sandbox not in {"docker", "e2b", "ci_runner"}:
+    if raw_sandbox not in {"docker", "vercel", "ci_runner"}:
         raise ValueError(f"Unsupported sandbox input: {raw_sandbox!r}")
-    sandbox_literal: Literal["docker", "e2b", "ci_runner"] = (
-        "docker" if raw_sandbox == "docker" else ("e2b" if raw_sandbox == "e2b" else "ci_runner")
+    sandbox_literal: Literal["docker", "vercel", "ci_runner"] = (
+        "docker"
+        if raw_sandbox == "docker"
+        else ("vercel" if raw_sandbox == "vercel" else "ci_runner")
     )
 
     gemini_key = source.get("INPUT_GEMINI_API_KEY") or source.get("GEMINI_API_KEY") or ""
@@ -119,6 +131,11 @@ def parse_action_inputs(env: Mapping[str, str] | None = None) -> ActionInputs:
     gh_workspace = source.get("GITHUB_WORKSPACE", ".").strip() or "."
 
     return ActionInputs(
+        mode=mode_literal,
+        fail_on_needs_approval=_parse_bool(
+            source.get("INPUT_FAIL_ON_NEEDS_APPROVAL"), default=False
+        ),
+        pr_number=(source.get("INPUT_PR_NUMBER") or "").strip(),
         gemini_api_key=SecretStr(gemini_key) if gemini_key else None,
         groq_api_key=SecretStr(groq_key) if groq_key else None,
         github_token=SecretStr(gh_token) if gh_token else None,
@@ -415,6 +432,38 @@ def run_action(
             f"Sandbox provider '{inputs.sandbox}' is unavailable in this environment."
         )
 
+    if inputs.mode == "grade-pr":
+        audit_router: StructuredLLMClient | None = router
+        if audit_router is None and (settings.gemini_api_key or settings.groq_api_key):
+            audit_router = LLMRouter(settings=settings)
+        return execute_grade_pr(
+            env=source,
+            working_dir=working_dir,
+            repo_slug=inputs.github_repository,
+            test_command=test_command,
+            regression_command=regression_command,
+            sandbox=active_sandbox,
+            sandbox_provider_name=inputs.sandbox,
+            flaky_check=inputs.flaky_check,
+            fail_on_needs_approval=inputs.fail_on_needs_approval,
+            pr_number_override=inputs.pr_number,
+            github_token=(
+                inputs.github_token.get_secret_value() if inputs.github_token else None
+            ),
+            signing_private_key=(
+                settings.patchpilot_signing_private_key.get_secret_value()
+                if settings.patchpilot_signing_private_key
+                else None
+            ),
+            timeout_seconds=settings.sandbox_timeout_seconds,
+            router=audit_router,
+            github_output=inputs.github_output,
+            github_step_summary=inputs.github_step_summary,
+            write_outputs_fn=_write_github_outputs,
+            write_summary_fn=_write_step_summary,
+            github_client=github_client,
+        )
+
     if inputs.failure_log:
         log_path = Path(inputs.failure_log)
         if not log_path.is_absolute():
@@ -452,6 +501,8 @@ def run_action(
             return 0
         raw_trace = captured
 
+    if router is None and inputs.gemini_api_key is None and inputs.groq_api_key is None:
+        raise ValueError("gemini-api-key is required when mode='repair'")
     active_router = router or LLMRouter(settings=settings)
     tracer = build_tracer(settings)
     budget = BudgetConfig.from_settings(settings)

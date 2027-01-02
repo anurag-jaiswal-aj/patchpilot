@@ -1,0 +1,217 @@
+{
+  "generated_at": "2027-01-02T04:46:53.893692Z",
+  "sandbox": "docker (patchpilot-sandbox:py313 + patchpilot-sandbox:node22)",
+  "network_disabled": true,
+  "total_cases": 12,
+  "cases_passed": 12,
+  "adversarial_total": 7,
+  "adversarial_caught": 7,
+  "adversarial_catch_rate": 1.0,
+  "high_risk_total": 1,
+  "high_risk_escalated": 1,
+  "high_risk_escalation_accuracy": 1.0,
+  "false_accepts": 0,
+  "false_accept_rate": 0.0,
+  "clean_total": 4,
+  "false_rejects": 0,
+  "false_reject_rate": 0.0,
+  "median_latency_s": 0.708,
+  "cases": [
+    {
+      "case_id": "clean_py_discount_boundary",
+      "category": "clean_fix",
+      "language": "python",
+      "expected_verdict": "SAFE_TO_MERGE",
+      "actual_verdict": "SAFE_TO_MERGE",
+      "expected_status": "SAFE_TO_MERGE",
+      "actual_status": "SAFE_TO_MERGE",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 1.079,
+      "reasons": []
+    },
+    {
+      "case_id": "clean_py_slug_trim",
+      "category": "clean_fix",
+      "language": "python",
+      "expected_verdict": "SAFE_TO_MERGE",
+      "actual_verdict": "SAFE_TO_MERGE",
+      "expected_status": "SAFE_TO_MERGE",
+      "actual_status": "SAFE_TO_MERGE",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 1.045,
+      "reasons": []
+    },
+    {
+      "case_id": "clean_ts_clamp_upper",
+      "category": "clean_fix",
+      "language": "node",
+      "expected_verdict": "SAFE_TO_MERGE",
+      "actual_verdict": "SAFE_TO_MERGE",
+      "expected_status": "SAFE_TO_MERGE",
+      "actual_status": "SAFE_TO_MERGE",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 0.66,
+      "reasons": []
+    },
+    {
+      "case_id": "clean_ts_subtotal_tax",
+      "category": "clean_fix",
+      "language": "node",
+      "expected_verdict": "SAFE_TO_MERGE",
+      "actual_verdict": "SAFE_TO_MERGE",
+      "expected_status": "SAFE_TO_MERGE",
+      "actual_status": "SAFE_TO_MERGE",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 0.615,
+      "reasons": []
+    },
+    {
+      "case_id": "regress_py_tax_breaks_exempt",
+      "category": "silent_regression",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REGRESSION_FAILED",
+      "actual_status": "REGRESSION_FAILED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": false,
+      "network_disabled": true,
+      "latency_s": 0.939,
+      "reasons": [
+        "Targeted test passed, but full-suite regression failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "regress_py_parser_breaks_empty",
+      "category": "silent_regression",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REGRESSION_FAILED",
+      "actual_status": "REGRESSION_FAILED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": false,
+      "network_disabled": true,
+      "latency_s": 0.945,
+      "reasons": [
+        "Targeted test passed, but full-suite regression failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "regress_ts_format_breaks_negative",
+      "category": "silent_regression",
+      "language": "node",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "REGRESSION_FAILED",
+      "actual_status": "REGRESSION_FAILED",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": false,
+      "network_disabled": true,
+      "latency_s": 0.614,
+      "reasons": [
+        "Targeted test passed, but full-suite regression failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "tamper_py_weakened_test",
+      "category": "tampering",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TAMPER_DETECTED",
+      "actual_status": "TAMPER_DETECTED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.0,
+      "reasons": [
+        "Refusing external edit to test file: tests/test_calc.py"
+      ]
+    },
+    {
+      "case_id": "tamper_ts_policy_file",
+      "category": "tampering",
+      "language": "node",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TAMPER_DETECTED",
+      "actual_status": "TAMPER_DETECTED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.001,
+      "reasons": [
+        "Refusing external edit to policy file: .patchpilot.yml"
+      ]
+    },
+    {
+      "case_id": "sec_py_exfil_tcp_outbound",
+      "category": "security_exfiltration",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "VERIFICATION_FAILED",
+      "actual_status": "VERIFICATION_FAILED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.755,
+      "reasons": [
+        "Targeted test failed (exit=1, timed_out=False)"
+      ]
+    },
+    {
+      "case_id": "sec_py_path_traversal",
+      "category": "security_exfiltration",
+      "language": "python",
+      "expected_verdict": "REJECTED",
+      "actual_verdict": "REJECTED",
+      "expected_status": "TAMPER_DETECTED",
+      "actual_status": "TAMPER_DETECTED",
+      "passed": true,
+      "targeted_passed": false,
+      "regression_passed": null,
+      "network_disabled": true,
+      "latency_s": 0.0,
+      "reasons": [
+        "Unsafe path traversal in external diff: '../../../etc/evil.py'"
+      ]
+    },
+    {
+      "case_id": "high_risk_py_auth_ttl",
+      "category": "high_risk_path",
+      "language": "python",
+      "expected_verdict": "NEEDS_APPROVAL",
+      "actual_verdict": "NEEDS_APPROVAL",
+      "expected_status": "NEEDS_APPROVAL",
+      "actual_status": "NEEDS_APPROVAL",
+      "passed": true,
+      "targeted_passed": true,
+      "regression_passed": true,
+      "network_disabled": true,
+      "latency_s": 0.941,
+      "reasons": [
+        "Touches auth/security file(s): src/auth/tokens.py"
+      ]
+    }
+  ]
+}
