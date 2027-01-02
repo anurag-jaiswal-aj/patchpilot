@@ -481,3 +481,112 @@ def test_ci_runner_monorepo_node_modules_mounts_keep_mask_and_nnp(
     assert "GITHUB_WORKSPACE" not in env_map
     assert "GITHUB_TOKEN" not in env_map
 
+
+def test_ci_runner_stage_seed_repo_files_restores_binaries_and_siblings_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import subprocess
+    from typing import Any
+
+    from sandbox.ci_runner_impl import _stage_seed_repo_files
+
+    seed = tmp_path / "seed"
+    (seed / "backend" / "data").mkdir(parents=True)
+    (seed / "web" / "src" / "api").mkdir(parents=True)
+    (seed / ".git").mkdir()
+    (seed / "node_modules" / "pkg").mkdir(parents=True)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do-not-follow", encoding="utf-8")
+
+    (seed / "backend" / "app.py").write_text("stale\n", encoding="utf-8")
+    (seed / "backend" / "data" / "analytics.db").write_bytes(b"\x00SQLite\x01\x02")
+    (seed / "web" / "src" / "api" / "client.ts").write_text(
+        "export const ok = true;\n", encoding="utf-8"
+    )
+    (seed / ".git" / "config").write_text("secret=1\n", encoding="utf-8")
+    (seed / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (seed / ".env.local").write_text("API_KEY=secret2\n", encoding="utf-8")
+    (seed / "node_modules" / "pkg" / "index.js").write_text(
+        "module.exports = 1;\n", encoding="utf-8"
+    )
+    (seed / "backend" / "escape.txt").symlink_to(outside)
+
+    stage = tmp_path / "stage"
+    _stage_seed_repo_files(
+        seed_repo_dir=seed,
+        root_path=stage,
+        rel_workdir="backend",
+        files={"app.py": "patched\n"},
+        fs_isolated=True,
+    )
+
+    assert (stage / "backend" / "data" / "analytics.db").read_bytes() == b"\x00SQLite\x01\x02"
+    assert (stage / "web" / "src" / "api" / "client.ts").read_text(encoding="utf-8") == (
+        "export const ok = true;\n"
+    )
+    assert not (stage / "backend" / "app.py").exists()
+    assert not (stage / ".git").exists()
+    assert not (stage / ".env").exists()
+    assert not (stage / ".env.local").exists()
+    assert not (stage / "node_modules").exists()
+    assert not (stage / "backend" / "escape.txt").exists()
+
+    assert (os.stat(stage / "backend").st_mode & 0o777) == 0o777
+    assert (os.stat(stage / "backend" / "data").st_mode & 0o777) == 0o777
+    assert (os.stat(stage / "backend" / "data" / "analytics.db").st_mode & 0o777) == 0o666
+    assert (os.stat(stage / "web").st_mode & 0o777) == 0o755
+    assert (os.stat(stage / "web" / "src" / "api" / "client.ts").st_mode & 0o777) == 0o644
+
+    # Also verify CIRunnerSandboxProvider.run passes seed_repo_dir without clobbering patched files.
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+    observed: dict[str, Any] = {}
+
+    class _FakeProc:
+        returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            del timeout
+            return b"1 passed\n", b""
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        del cmd
+        cwd_path = Path(kwargs["cwd"])
+        observed["app"] = (cwd_path / "app.py").read_text(encoding="utf-8")
+        observed["db"] = (cwd_path / "data" / "analytics.db").read_bytes()
+        observed["sibling"] = (cwd_path.parent / "web" / "src" / "api" / "client.ts").exists()
+        return _FakeProc()
+
+    def _ok_probe(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        del kwargs
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    provider = CIRunnerSandboxProvider(
+        base_env={"GITHUB_ACTIONS": "true", "PATH": "/usr/bin", "HOME": "/tmp"},
+        working_dir=repo / "backend",
+        repo_root=repo,
+        platform="linux",
+        probe_runner=_ok_probe,
+    )
+    provider.set_seed_repo_dir(seed)
+    res = provider.run({"app.py": "patched\n"}, ["pytest", "-q"])
+    assert res.exit_code == 0
+    assert observed["app"] == "patched\n"
+    assert observed["db"] == b"\x00SQLite\x01\x02"
+    assert observed["sibling"] is True
+
+
+def test_ci_runner_mount_script_uses_overlay_with_ro_fallback_and_writable_workdir() -> None:
+    from sandbox.ci_runner_impl import _MOUNT_ISOLATION_SCRIPT
+
+    assert "size=64m tmpfs /mnt" in _MOUNT_ISOLATION_SCRIPT
+    assert 'chmod 0777 "$CHILD_WORK" /mnt/report' in _MOUNT_ISOLATION_SCRIPT
+    assert "mount -t overlay overlay" in _MOUNT_ISOLATION_SCRIPT
+    assert ".vite-temp" in _MOUNT_ISOLATION_SCRIPT
+    assert ".vitest-cache" in _MOUNT_ISOLATION_SCRIPT
+    assert 'mount -o remount,ro,bind "$nm_dst"' in _MOUNT_ISOLATION_SCRIPT
+
+

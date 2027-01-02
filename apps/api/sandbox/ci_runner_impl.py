@@ -133,13 +133,12 @@ _MOUNT_ISOLATION_SCRIPT = r"""
 set -eu
 umask 022
 mount --make-rprivate /
-mount -t tmpfs -o mode=0755,size=8m tmpfs /mnt
-HOST_WORK="$1"; CHILD_WORK="$2"; HOST_REPORT="$3"; shift 3
-mkdir -p "$CHILD_WORK" /mnt/report
-if [ -d /mnt/ws ]; then
-  chmod -R 0755 /mnt/ws
-fi
-mount --bind "$HOST_WORK" "$CHILD_WORK"
+mount -t tmpfs -o mode=0755,size=64m tmpfs /mnt
+HOST_ROOT="$1"; MOUNT_DST="$2"; CHILD_WORK="$3"; HOST_REPORT="$4"; shift 4
+mkdir -p "$MOUNT_DST" /mnt/report
+chmod 0755 "$MOUNT_DST"
+mount --bind "$HOST_ROOT" "$MOUNT_DST"
+mkdir -p "$CHILD_WORK"
 mount --bind "$HOST_REPORT" /mnt/report
 chmod 0777 "$CHILD_WORK" /mnt/report
 
@@ -193,9 +192,19 @@ done
 nk=0
 while [ "$nk" -lt "$NM_N" ]; do
   eval "nm_dst=\$NM_DST_$nk"
-  mkdir -p "$nm_dst"
-  mount --bind "/mnt/nm_$nk" "$nm_dst"
-  mount -o remount,ro,bind "$nm_dst"
+  mkdir -p "/mnt/ov_u_$nk" "/mnt/ov_w_$nk" "$nm_dst"
+  if mount -t overlay overlay \
+    -o "lowerdir=/mnt/nm_$nk,upperdir=/mnt/ov_u_$nk,workdir=/mnt/ov_w_$nk" \
+    "$nm_dst" 2>/dev/null; then
+    chmod 0755 "$nm_dst"
+    mkdir -p "$nm_dst/.vite-temp" "$nm_dst/.vite" "$nm_dst/.mf" \
+      "$nm_dst/.vitest-cache" "$nm_dst/.cache"
+    chmod 0777 "$nm_dst/.vite-temp" "$nm_dst/.vite" "$nm_dst/.mf" \
+      "$nm_dst/.vitest-cache" "$nm_dst/.cache"
+  else
+    mount --bind "/mnt/nm_$nk" "$nm_dst"
+    mount -o remount,ro,bind "$nm_dst"
+  fi
   nk=$((nk + 1))
 done
 
@@ -325,9 +334,9 @@ def _collect_ro_rebinds(
 def _resolve_child_workdir(
     working_dir: Path | None,
     repo_root: Path | None,
-) -> tuple[str, Path | None, Path | None]:
+) -> tuple[str, str, Path | None, Path | None]:
     if working_dir is None:
-        return _CHILD_WORKDIR, None, repo_root
+        return _CHILD_WORKDIR, "", None, repo_root
     resolved_wd = working_dir.resolve()
     resolved_root = repo_root.resolve() if repo_root is not None else _detect_git_root(resolved_wd)
     if (
@@ -343,8 +352,72 @@ def _resolve_child_workdir(
             and "\n" not in rel
             and ".." not in rel.split("/")
         ):
-            return f"/mnt/ws/{rel}", resolved_wd, resolved_root
-    return _CHILD_WORKDIR, resolved_wd, resolved_root
+            return f"/mnt/ws/{rel}", rel, resolved_wd, resolved_root
+    return _CHILD_WORKDIR, "", resolved_wd, resolved_root
+
+
+_SEED_SKIP_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules", "__pycache__"})
+_WRITABLE_DATA_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+
+
+def _stage_seed_repo_files(
+    *,
+    seed_repo_dir: Path,
+    root_path: Path,
+    rel_workdir: str,
+    files: Mapping[str, str],
+    fs_isolated: bool,
+) -> None:
+    resolved_seed = seed_repo_dir.resolve()
+    resolved_root = root_path.resolve()
+    if not resolved_seed.is_dir():
+        return
+    clean_workdir = rel_workdir.strip("/")
+    work_prefix = f"{clean_workdir}/" if clean_workdir else ""
+    work_root = (resolved_root / clean_workdir) if clean_workdir else resolved_root
+    work_root.mkdir(parents=True, exist_ok=True)
+    if fs_isolated:
+        cur = work_root
+        while cur != resolved_root:
+            os.chmod(cur, 0o777 if cur == work_root else 0o755)
+            cur = cur.parent
+
+    for entry in resolved_seed.rglob("*"):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        rel = entry.relative_to(resolved_seed)
+        if any(
+            part in _SEED_SKIP_DIRS
+            or part == ".env"
+            or part.startswith(".env.")
+            for part in rel.parts
+        ):
+            continue
+        rel_posix = rel.as_posix()
+        if work_prefix and rel_posix.startswith(work_prefix):
+            inner_rel = rel_posix[len(work_prefix) :]
+            if inner_rel in files:
+                continue
+        elif not work_prefix and rel_posix in files:
+            continue
+
+        dest = (resolved_root / rel).resolve()
+        if not dest.is_relative_to(resolved_root):
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(entry, dest)
+        if fs_isolated:
+            inside_work = dest.is_relative_to(work_root)
+            parent = dest.parent
+            while parent != resolved_root:
+                os.chmod(parent, 0o777 if parent.is_relative_to(work_root) else 0o755)
+                parent = parent.parent
+            file_mode = (
+                0o666
+                if (inside_work and dest.suffix.lower() in _WRITABLE_DATA_SUFFIXES)
+                else 0o644
+            )
+            os.chmod(dest, file_mode)
 
 
 def _collect_node_modules_mounts(
@@ -412,13 +485,20 @@ class CIRunnerSandboxProvider(SandboxProvider):
             env_source = os.environ if base_env is None else base_env
             resolved_python = env_source.get(TARGET_PYTHON_ENV) or None
         self._python_bin = resolved_python
-        self._child_workdir, self._working_dir, self._repo_root = _resolve_child_workdir(
-            working_dir, repo_root
-        )
+        (
+            self._child_workdir,
+            self._rel_workdir,
+            self._working_dir,
+            self._repo_root,
+        ) = _resolve_child_workdir(working_dir, repo_root)
+        self._seed_repo_dir: Path | None = None
         self._clock = clock
         self._platform = sys.platform if platform is None else platform
         self._probe_runner: _ProbeRunner = probe_runner or subprocess.run
         self._isolation_cache: dict[str, _ProbeKind | None] = {}
+
+    def set_seed_repo_dir(self, seed_repo_dir: Path | None) -> None:
+        self._seed_repo_dir = seed_repo_dir.resolve() if seed_repo_dir is not None else None
 
     def _run_probe(self, cmd: list[str], env: Mapping[str, str]) -> bool:
         try:
@@ -617,24 +697,37 @@ class CIRunnerSandboxProvider(SandboxProvider):
         ):
             root_path = Path(tmpdir).resolve()
             report_dir_path = Path(report_dir).resolve()
+            work_root = (root_path / self._rel_workdir) if self._rel_workdir else root_path
+            work_root.mkdir(parents=True, exist_ok=True)
             if fs_isolated:
-                os.chmod(root_path, 0o777)
+                os.chmod(root_path, 0o777 if not self._rel_workdir else 0o755)
+                if self._rel_workdir:
+                    os.chmod(work_root, 0o777)
                 os.chmod(report_dir_path, 0o777)
+            if self._seed_repo_dir is not None:
+                _stage_seed_repo_files(
+                    seed_repo_dir=self._seed_repo_dir,
+                    root_path=root_path,
+                    rel_workdir=self._rel_workdir,
+                    files=files,
+                    fs_isolated=fs_isolated,
+                )
             for raw_path, content in sorted(files.items()):
                 rel_path = validate_relative_path(raw_path)
-                target = (root_path / rel_path).resolve()
-                if not target.is_relative_to(root_path) or target == root_path:
+                target = (work_root / rel_path).resolve()
+                if not target.is_relative_to(work_root) or target == work_root:
                     raise SandboxPathError(f"Unsafe sandbox target path: {raw_path!r}")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
                 if fs_isolated:
                     parent = target.parent
-                    while parent != root_path:
-                        os.chmod(parent, 0o755)
+                    while parent != work_root:
+                        os.chmod(parent, 0o777)
                         parent = parent.parent
                     os.chmod(target, 0o644)
 
-            child_workdir = self._child_workdir if fs_isolated else str(root_path)
+            child_workdir = self._child_workdir if fs_isolated else str(work_root)
+            mount_dst = "/mnt/ws" if self._rel_workdir else _CHILD_WORKDIR
             child_report_dir = _CHILD_REPORT_DIR if fs_isolated else str(report_dir_path)
 
             nonce = secrets.token_hex(12)
@@ -682,6 +775,7 @@ class CIRunnerSandboxProvider(SandboxProvider):
                     _MOUNT_ISOLATION_SCRIPT,
                     "_",
                     str(root_path),
+                    mount_dst,
                     child_workdir,
                     str(report_dir_path),
                     str(len(nm_mounts)),
@@ -693,10 +787,10 @@ class CIRunnerSandboxProvider(SandboxProvider):
                     *env_pairs,
                     *run_cmd,
                 ]
-                popen_cwd = str(root_path)
+                popen_cwd = str(work_root)
             else:
                 exec_cmd = run_cmd
-                popen_cwd = str(root_path)
+                popen_cwd = str(work_root)
 
             proc = subprocess.Popen(
                 exec_cmd,

@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
+import pytest
 import yaml
 from pydantic import BaseModel
 
@@ -1016,4 +1017,164 @@ def test_action_grade_pr_recovers_from_shallow_depth1_checkout(tmp_path: Path) -
     assert "-x = 1" in ctx.diff
     assert "+x = 2" in ctx.diff
     assert ctx.base_workspace_files["app.py"] == "x = 1\n"
+
+
+def test_action_grade_pr_seeds_base_archive_for_binaries_and_siblings(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    from action_entrypoint import _write_github_outputs, _write_step_summary
+    from action_grade_pr import execute_grade_pr
+
+    repo = tmp_path / "mono"
+    (repo / "backend" / "src").mkdir(parents=True)
+    (repo / "backend" / "tests").mkdir(parents=True)
+    (repo / "backend" / "data").mkdir(parents=True)
+    (repo / "web" / "src").mkdir(parents=True)
+    (repo / "backend" / "src" / "mod.py").write_text("VAL = 1\n", encoding="utf-8")
+    (repo / "backend" / "tests" / "test_mod.py").write_text(
+        "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "backend" / "data" / "analytics.db").write_bytes(b"\x00BINARY_DB")
+    (repo / "web" / "src" / "helper.ts").write_text("export const h = 1;\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat"], cwd=repo, check=True, capture_output=True)
+    (repo / "backend" / "src" / "mod.py").write_text("VAL = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo, check=True, capture_output=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {"pull_request": {"number": 5, "base": {"sha": base_sha}, "head": {"sha": head_sha}}}
+        ),
+        encoding="utf-8",
+    )
+
+    class _SeedCapturingSandbox(_FakeSandbox):
+        def __init__(self, results: list[ExecutionResult]) -> None:
+            super().__init__(results)
+            self.seed_calls: list[Path | None] = []
+            self.observed_db: bool = False
+            self.observed_sibling: bool = False
+
+        def set_seed_repo_dir(self, seed_repo_dir: Path | None) -> None:
+            self.seed_calls.append(seed_repo_dir)
+            if seed_repo_dir is not None:
+                self.observed_db = (
+                    seed_repo_dir / "backend" / "data" / "analytics.db"
+                ).is_file()
+                self.observed_sibling = (
+                    seed_repo_dir / "web" / "src" / "helper.ts"
+                ).is_file()
+
+    sandbox = _SeedCapturingSandbox([_pass_result(), _pass_result()])
+    rc = execute_grade_pr(
+        env={"GITHUB_EVENT_PATH": str(event_file)},
+        working_dir=repo / "backend",
+        repo_slug="",
+        test_command="pytest -q",
+        regression_command="",
+        sandbox=sandbox,
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+        fail_on_needs_approval=False,
+        pr_number_override="5",
+        github_token=None,
+        signing_private_key=None,
+        timeout_seconds=30,
+        router=None,
+        github_output=tmp_path / "out.txt",
+        github_step_summary=tmp_path / "sum.md",
+        write_outputs_fn=_write_github_outputs,
+        write_summary_fn=_write_step_summary,
+    )
+    assert rc == 0
+    assert sandbox.observed_db is True
+    assert sandbox.observed_sibling is True
+    assert len(sandbox.seed_calls) == 2
+    assert sandbox.seed_calls[0] is not None
+    assert sandbox.seed_calls[1] is None
+    assert not sandbox.seed_calls[0].exists()
+
+
+def test_action_grade_pr_logs_bounded_diagnostic_tails_on_rejection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import subprocess
+
+    from action_entrypoint import _write_github_outputs, _write_step_summary
+    from action_grade_pr import execute_grade_pr
+
+    repo = _setup_repo(tmp_path, "src/app.py")
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat"], cwd=repo, check=True, capture_output=True)
+    (repo / "src" / "app.py").write_text("def calc() -> int:\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo, check=True, capture_output=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {"pull_request": {"number": 8, "base": {"sha": base_sha}, "head": {"sha": head_sha}}}
+        ),
+        encoding="utf-8",
+    )
+
+    noisy_err = "\n".join(f"err_line_{i:02d}" for i in range(40))
+    failing_res = ExecutionResult(
+        command=["pytest", "-q"],
+        exit_code=1,
+        stdout="",
+        stderr=noisy_err,
+        timed_out=False,
+        duration_seconds=0.1,
+    )
+    rc = execute_grade_pr(
+        env={"GITHUB_EVENT_PATH": str(event_file)},
+        working_dir=repo,
+        repo_slug="",
+        test_command="pytest -q",
+        regression_command="",
+        sandbox=_FakeSandbox([_pass_result(), failing_res]),
+        sandbox_provider_name="ci_runner",
+        flaky_check=False,
+        fail_on_needs_approval=False,
+        pr_number_override="8",
+        github_token=None,
+        signing_private_key=None,
+        timeout_seconds=30,
+        router=None,
+        github_output=tmp_path / "out.txt",
+        github_step_summary=tmp_path / "sum.md",
+        write_outputs_fn=_write_github_outputs,
+        write_summary_fn=_write_step_summary,
+    )
+    assert rc == 1
+    captured_err = capsys.readouterr().err
+    assert "--- verification.stderr ---" in captured_err
+    assert "err_line_39" in captured_err
+    assert "err_line_14" not in captured_err
+
 

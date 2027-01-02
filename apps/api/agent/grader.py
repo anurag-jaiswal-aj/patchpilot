@@ -46,7 +46,7 @@ from agent.test_reports import (
     verify_test_report_parity,
 )
 from integrations.proof_bundle import build_proof_bundle
-from sandbox.base import SandboxPathError, SandboxProvider
+from sandbox.base import ExecutionResult, SandboxPathError, SandboxProvider
 from sandbox.docker_impl import validate_relative_path
 
 GradeVerdict = Literal["CHECKS_PASSED", "NEEDS_APPROVAL", "REJECTED"]
@@ -91,6 +91,31 @@ class GradeResult(BaseModel):
     risk_assessment: RiskAssessment | None = None
     audit_verdict: AuditVerdict | None = None
     proof_bundle: ProofBundle | None = None
+    diagnostic_logs: dict[str, str] = Field(default_factory=dict)
+
+
+def _build_diagnostic_logs(
+    *,
+    repro: ExecutionResult | None = None,
+    verify: ExecutionResult | None = None,
+    regression_stdout: str = "",
+    regression_stderr: str = "",
+) -> dict[str, str]:
+    streams: tuple[tuple[str, str], ...] = (
+        ("reproduction.stdout", repro.stdout if repro is not None else ""),
+        ("reproduction.stderr", repro.stderr if repro is not None else ""),
+        ("verification.stdout", verify.stdout if verify is not None else ""),
+        ("verification.stderr", verify.stderr if verify is not None else ""),
+        ("regression.stdout", regression_stdout),
+        ("regression.stderr", regression_stderr),
+    )
+    logs: dict[str, str] = {}
+    for key, text in streams:
+        cleaned = text.strip()
+        if cleaned:
+            tail = "\n".join(cleaned.splitlines()[-25:])
+            logs[key] = tail[-4000:]
+    return logs
 
 
 def _strip_diff_prefix(raw: str) -> str:
@@ -413,6 +438,7 @@ def _run_grade_checks(
             targeted_passed=False,
             regression_passed=None,
             files_touched=files_touched,
+            diagnostic_logs=_build_diagnostic_logs(repro=repro_1),
         )
 
     baseline_passed = repro_1.exit_code == 0
@@ -426,6 +452,7 @@ def _run_grade_checks(
             targeted_passed=False,
             regression_passed=None,
             files_touched=files_touched,
+            diagnostic_logs=_build_diagnostic_logs(repro=repro_1),
         )
 
     flaky_checks_passed = 0 if baseline_passed else 1
@@ -441,6 +468,7 @@ def _run_grade_checks(
                     targeted_passed=False,
                     regression_passed=None,
                     files_touched=files_touched,
+                    diagnostic_logs=_build_diagnostic_logs(repro=repro_2),
                 )
             flaky_checks_passed = 2
 
@@ -650,6 +678,7 @@ def _run_grade_checks(
     )
 
     if not targeted_passed:
+        diag = _build_diagnostic_logs(repro=repro_1, verify=verify_res)
         if parity_status is not None:
             return GradeResult(
                 verdict="REJECTED",
@@ -662,6 +691,7 @@ def _run_grade_checks(
                 risk_assessment=risk,
                 audit_verdict=audit_verdict,
                 proof_bundle=bundle,
+                diagnostic_logs=diag,
             )
         return GradeResult(
             verdict="REJECTED",
@@ -677,9 +707,16 @@ def _run_grade_checks(
             risk_assessment=risk,
             audit_verdict=audit_verdict,
             proof_bundle=bundle,
+            diagnostic_logs=diag,
         )
 
     if regression_failed:
+        diag = _build_diagnostic_logs(
+            repro=repro_1,
+            verify=verify_res,
+            regression_stdout=reg_stdout,
+            regression_stderr=reg_stderr,
+        )
         if reg_parity_status is not None:
             return GradeResult(
                 verdict="REJECTED",
@@ -692,6 +729,7 @@ def _run_grade_checks(
                 risk_assessment=risk,
                 audit_verdict=audit_verdict,
                 proof_bundle=bundle,
+                diagnostic_logs=diag,
             )
         return GradeResult(
             verdict="REJECTED",
@@ -707,6 +745,7 @@ def _run_grade_checks(
             risk_assessment=risk,
             audit_verdict=audit_verdict,
             proof_bundle=bundle,
+            diagnostic_logs=diag,
         )
 
     if risk.level == RiskLevel.HIGH:

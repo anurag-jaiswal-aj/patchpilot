@@ -38,7 +38,7 @@ from sandbox.docker_impl import validate_relative_path
 
 GRADE_CARD_MARKER = "<!-- patchpilot-grade-card -->"
 _DEFAULT_PROOF_REL_PATH = ".patchpilot/proof-bundle.json"
-_MAX_ARCHIVE_BYTES = 30 * 1024 * 1024
+_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,8 @@ class PRGradeContext:
     out_of_workdir_files: tuple[str, ...] = ()
     out_of_workdir_risk_reasons: tuple[str, ...] = ()
     out_of_workdir_tamper: tuple[str, str] | None = None
+    repo_root: Path | None = None
+    has_base: bool = False
 
 
 @dataclass(frozen=True)
@@ -560,6 +562,8 @@ def extract_pr_context(
         out_of_workdir_files=scoped.out_of_workdir_files,
         out_of_workdir_risk_reasons=scoped.out_of_workdir_risk_reasons,
         out_of_workdir_tamper=scoped.out_of_workdir_tamper,
+        repo_root=repo_root,
+        has_base=has_base,
     )
 
 
@@ -724,58 +728,92 @@ def execute_grade_pr(
         pr_number_override=pr_number_override,
         github_client=github_client,
     )
-    if pr_ctx.out_of_workdir_tamper is not None:
-        tamper_code, tamper_reason = pr_ctx.out_of_workdir_tamper
-        result = GradeResult(
-            verdict="REJECTED",
-            status=tamper_code,
-            reasons=[tamper_reason, *pr_ctx.out_of_workdir_risk_reasons],
-            targeted_passed=False,
-            regression_passed=None,
-            files_touched=list(pr_ctx.out_of_workdir_files),
-        )
-    elif not pr_ctx.diff.strip():
-        if pr_ctx.rel_workdir and pr_ctx.raw_diff.strip():
-            result = grade_baseline_only(
+    seed_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    set_seed_fn = getattr(sandbox, "set_seed_repo_dir", None)
+    if (
+        callable(set_seed_fn)
+        and pr_ctx.has_base
+        and pr_ctx.base_sha
+        and pr_ctx.repo_root is not None
+    ):
+        try:
+            archive_res = _run_git(
+                ["archive", "--format=tar", pr_ctx.base_sha],
+                cwd=pr_ctx.repo_root,
+                check=True,
+            )
+            seed_temp_dir = tempfile.TemporaryDirectory(
+                prefix="patchpilot-seed-", ignore_cleanup_errors=True
+            )
+            _safe_extract_tar_bytes(archive_res.stdout, Path(seed_temp_dir.name))
+            set_seed_fn(Path(seed_temp_dir.name))
+        except (subprocess.SubprocessError, ValueError, OSError) as exc:
+            print(
+                f"Warning: Skipping full-repo seed extraction ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+            )
+            if seed_temp_dir is not None:
+                seed_temp_dir.cleanup()
+                seed_temp_dir = None
+
+    try:
+        if pr_ctx.out_of_workdir_tamper is not None:
+            tamper_code, tamper_reason = pr_ctx.out_of_workdir_tamper
+            result = GradeResult(
+                verdict="REJECTED",
+                status=tamper_code,
+                reasons=[tamper_reason, *pr_ctx.out_of_workdir_risk_reasons],
+                targeted_passed=False,
+                regression_passed=None,
+                files_touched=list(pr_ctx.out_of_workdir_files),
+            )
+        elif not pr_ctx.diff.strip():
+            if pr_ctx.rel_workdir and pr_ctx.raw_diff.strip():
+                result = grade_baseline_only(
+                    workspace_files=pr_ctx.base_workspace_files,
+                    test_command=test_command,
+                    regression_command=regression_command,
+                    sandbox=sandbox,
+                    sandbox_provider_name=sandbox_provider_name,
+                    signing_private_key=signing_private_key,
+                    timeout_seconds=timeout_seconds,
+                    network_disabled=(sandbox_provider_name != "ci_runner"),
+                    extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
+                    notes=[
+                        f"No files modified inside working-directory '{pr_ctx.rel_workdir}'; "
+                        "verified baseline suite cleanly"
+                    ],
+                )
+            else:
+                result = GradeResult(
+                    verdict="REJECTED",
+                    status="PATCH_APPLY_FAILED",
+                    reasons=["PR diff is empty; nothing to grade"],
+                    targeted_passed=False,
+                    regression_passed=None,
+                )
+        else:
+            result = grade_external_patch(
                 workspace_files=pr_ctx.base_workspace_files,
+                patch_diff=pr_ctx.diff,
                 test_command=test_command,
                 regression_command=regression_command,
                 sandbox=sandbox,
                 sandbox_provider_name=sandbox_provider_name,
+                router=router,
+                flaky_check=flaky_check,
+                allow_passing_baseline=True,
+                allow_new_files=True,
+                extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
                 signing_private_key=signing_private_key,
                 timeout_seconds=timeout_seconds,
                 network_disabled=(sandbox_provider_name != "ci_runner"),
-                extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
-                notes=[
-                    f"No files modified inside working-directory '{pr_ctx.rel_workdir}'; "
-                    "verified baseline suite cleanly"
-                ],
             )
-        else:
-            result = GradeResult(
-                verdict="REJECTED",
-                status="PATCH_APPLY_FAILED",
-                reasons=["PR diff is empty; nothing to grade"],
-                targeted_passed=False,
-                regression_passed=None,
-            )
-    else:
-        result = grade_external_patch(
-            workspace_files=pr_ctx.base_workspace_files,
-            patch_diff=pr_ctx.diff,
-            test_command=test_command,
-            regression_command=regression_command,
-            sandbox=sandbox,
-            sandbox_provider_name=sandbox_provider_name,
-            router=router,
-            flaky_check=flaky_check,
-            allow_passing_baseline=True,
-            allow_new_files=True,
-            extra_risk_reasons=pr_ctx.out_of_workdir_risk_reasons,
-            signing_private_key=signing_private_key,
-            timeout_seconds=timeout_seconds,
-            network_disabled=(sandbox_provider_name != "ci_runner"),
-        )
+    finally:
+        if callable(set_seed_fn):
+            set_seed_fn(None)
+        if seed_temp_dir is not None:
+            seed_temp_dir.cleanup()
 
     proof_path = write_proof_artifact(working_dir, result)
     card_md = render_grade_card_markdown(
@@ -828,6 +866,11 @@ def execute_grade_pr(
         f"risk={risk_level or 'N/A'} network_disabled={repro_net} "
         f"isolation_mode={repro_iso or 'default'} proof={proof_sha[:12] or 'none'}"
     )
+    if result.verdict == "REJECTED" and result.diagnostic_logs:
+        for label, tail in result.diagnostic_logs.items():
+            cleaned = tail.strip()
+            if cleaned:
+                print(f"--- {label} ---\n{cleaned}", file=sys.stderr)
     if result.verdict == "CHECKS_PASSED":
         return 0
     if result.verdict == "NEEDS_APPROVAL":
