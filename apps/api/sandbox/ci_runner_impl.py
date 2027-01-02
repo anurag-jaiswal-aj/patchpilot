@@ -606,28 +606,52 @@ class CIRunnerSandboxProvider(SandboxProvider):
             try:
                 stdout_raw, stderr_raw = proc.communicate(timeout=effective_timeout)
                 exit_code = int(proc.returncode if proc.returncode is not None else 1)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 timed_out = True
                 exit_code = 124
-                try:
+                partial_out = (
+                    exc.stdout
+                    if isinstance(exc.stdout, bytes)
+                    else (exc.stdout.encode("utf-8", errors="replace") if exc.stdout else b"")
+                )
+                partial_err = (
+                    exc.stderr
+                    if isinstance(exc.stderr, bytes)
+                    else (exc.stderr.encode("utf-8", errors="replace") if exc.stderr else b"")
+                )
+                if fs_isolated:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        self._probe_runner(
+                            [
+                                "sudo",
+                                "-n",
+                                "sh",
+                                "-c",
+                                (
+                                    'kt() { for c in $(pgrep -P "$1" 2>/dev/null); '
+                                    'do kt "$c"; done; '
+                                    'kill -KILL "$1" 2>/dev/null || true; }; '
+                                    'kt "$1"; kill -KILL -"$1" 2>/dev/null || true'
+                                ),
+                                "_",
+                                str(proc.pid),
+                            ],
+                            env=scrubbed_env,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    if fs_isolated:
-                        with contextlib.suppress(OSError):
-                            self._probe_runner(
-                                ["sudo", "-n", "kill", "-9", f"-{proc.pid}"],
-                                env=scrubbed_env,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=5,
-                                check=False,
-                            )
                 try:
                     stdout_raw, stderr_raw = proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
-                    stdout_raw, stderr_raw = b"", b""
+                    stdout_raw, stderr_raw = partial_out, partial_err
+                if not stdout_raw and partial_out:
+                    stdout_raw = partial_out
+                if not stderr_raw and partial_err:
+                    stderr_raw = partial_err
                 logger.warning(
                     "CI runner command timed out after %ds and was killed",
                     effective_timeout,
